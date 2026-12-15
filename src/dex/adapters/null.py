@@ -3,7 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from dex.types import AgentResult, AppInfo, AxNode, FileHit, OpenResult, ProcInfo, ProcResult
+from dex.types import (
+    AgentResult,
+    AppInfo,
+    AxNode,
+    FileHit,
+    OpenResult,
+    ProcInfo,
+    ProcResult,
+    WindowRef,
+)
 
 
 class NullProcesses:
@@ -14,6 +23,12 @@ class NullProcesses:
         return ProcResult(False, "no process adapter")
 
     def close(self, name: str) -> ProcResult:
+        return ProcResult(False, "no process adapter")
+
+    def kill_pid(self, pid: int, force: bool) -> ProcResult:
+        return ProcResult(False, "no process adapter")
+
+    def restart_pid(self, pid: int) -> ProcResult:
         return ProcResult(False, "no process adapter")
 
     def restart(self, name: str) -> ProcResult:
@@ -90,3 +105,35 @@ class NullFiles:
 
     def folder_path(self, name: str) -> Path | None:
         return None
+
+
+class NullUi:
+    def foreground(self) -> WindowRef | None:
+        return None
+
+    def focus(self, win: WindowRef) -> bool:
+        return False
+
+    def wait_window(self, process: str, title: str, timeout: float) -> WindowRef | None:
+        return None
+
+    def ready_for_text(self, win: WindowRef, timeout: float) -> bool:
+        return False
+
+    def type_text(self, text: str) -> ProcResult:
+        return ProcResult(False, "no UI adapter")
+
+    def send_keys(self, combo: str) -> ProcResult:
+        return ProcResult(False, "no UI adapter")
+
+    def snapshot(self, win: WindowRef) -> list[AxNode]:
+        return []
+
+    def click(self, win: WindowRef, node_id: str) -> bool:
+        return False
+
+    def window_op(self, win: WindowRef, action: str) -> ProcResult:
+        return ProcResult(False, "no UI adapter")
+
+    def is_elevated(self, win: WindowRef) -> bool:
+        return False

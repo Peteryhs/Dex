@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from dex.keys import normalize_combo
+
 DEFAULT_NOVEL_TEMPLATE = "https://duckduckgo.com/?q=!ducky+{query}"
 MODEL_NAME = "bge-micro-v2"
 DEFAULT_SEARCH_TEMPLATE = "https://duckduckgo.com/?q={query}"
@@ -97,6 +99,14 @@ class FilesConfig:
 
 
 @dataclass
+class InputConfig:
+    window_wait_s: float = 8
+    click_wait_s: float = 4
+    type_ready_s: float = 6
+    enabled: bool = True
+
+
+@dataclass
 class ContextConfig:
     name: str
     container: str | None = None
@@ -172,6 +182,8 @@ class Config:
     contexts: dict[str, ContextConfig] = field(default_factory=dict)
     folders: dict[str, FolderConfig] = field(default_factory=dict)
     files: FilesConfig = field(default_factory=FilesConfig)
+    input: InputConfig = field(default_factory=InputConfig)
+    keys: dict[str, str] = field(default_factory=dict)
     data_dir: Path = field(default_factory=default_data_dir)
     model_dir: Path | None = None
     source: Path | None = None
@@ -272,6 +284,12 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
             cwd=str(raw.get("cwd", base_agent.cwd)),
             session=str(raw.get("session", base_agent.session)),
         )
+    _overlay(cfg.input, data.get("input", {}))
+    for phrase, combo in data.get("keys", {}).items():
+        try:
+            cfg.keys[" ".join(str(phrase).lower().split())] = normalize_combo(str(combo))
+        except ValueError as exc:
+            raise ValueError(f"[keys] {phrase!r}: {exc}") from exc
     raw_files = data.get("files", {})
     cfg.files = FilesConfig(
         roots=_str_list(raw_files.get("roots"), cfg.files.roots),

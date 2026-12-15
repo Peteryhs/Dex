@@ -103,6 +103,10 @@ utterance
 | CLICK   | click on, click, press, tap, select, hit | in-page |
 | SEARCH  | search for, search, google, look up | web search URL |
 | REVEAL  | reveal, find, show | file request shown in the file manager; "show me" stays OPEN |
+| TYPE    | type, write, enter text, type in | `UI_TYPE(payload)`, verbatim; greedy sink except a trailing key chain |
+| (keys)  | `press`/`hit` + key spec (CLICK verbs) | `UI_KEYS(combo)` when the target is a key spec |
+| (alias) | whole-clause key aliases (`copy`, `paste`, `go back`, ...) | `UI_KEYS` on the current surface |
+| (window)| `close this`, `minimize|maximize|restore [app]`, `snap [this|app] [to the] left|right` | `WINDOW(action, target)` |
 | SYSTEM  | whole-clause patterns, checked before verb parsing (below) | lock, volume, mute, media keys |
 
 Verbs match only when followed by whitespace or the end of the clause, so
@@ -199,7 +203,9 @@ container via workspace name, then container name (case-insensitive).
 `PROC_CLOSE(name)`, `PROC_RESTART(name)`, `FILE_OPEN(path)`, `FILE_REVEAL(path)`,
 `FOLDER_OPEN(path)`, `AGENT_OPEN(agent)`, `AGENT_FOCUS(agent)`,
 `AGENT_SEND(agent, payload)`, `SYSTEM(action, value | name)` (`lock`, `volume_set`,
-`volume_step`, `mute_toggle`, `media` with the key in `name`).
+`volume_step`, `mute_toggle`, `media` with the key in `name`), `UI_TYPE(payload)`,
+`UI_KEYS(combo)`, `UI_CLICK(query)`, `WINDOW(action, name)`. `PROC_KILL` / `PROC_RESTART` carry
+an optional `pid` (set for "kill this", addressed through `kill_pid` / `restart_pid`).
 `Plan(utterance, normalized, steps, errors, trace)`; `StepResult(ok, detail, warning)`;
 `RunResult(plan, results, ok, ms, needs_confirm, log_id)`. All JSON-serializable
 (`to_dict()`).
@@ -297,13 +303,19 @@ when stale, in the background after a command completes.
 ## Adapters (adapters/base.py Protocols)
 - `ProcessAdapter`: `find(name) -> list[ProcInfo]`, `kill(name, force) -> ProcResult`,
   `close(name) -> ProcResult`, `restart(name) -> ProcResult`.
+- `UiAdapter`: `foreground() -> WindowRef | None`, `focus(win) -> bool`,
+  `wait_window(process, title, timeout)`, `ready_for_text(win, timeout)`, `type_text(text)`,
+  `send_keys(combo)`, `snapshot(win) -> list[AxNode]`, `click(win, node_id) -> bool`,
+  `window_op(win, action)`, `is_elevated(win)`.
+- `ProcessAdapter` additionally has `kill_pid(pid, force)` and `restart_pid(pid)` (same
+  protected-process and own-process checks).
 - `FileAdapter`: `search(query, folder, kinds, recent=False) -> list[FileHit]`,
   `open(path)`, `reveal(path)`, `folder_path(name) -> Path | None`.
 - `AppAdapter`: `list_apps()`, `launch(app)`, `focus(name) -> bool`, `running_names()`.
 - `BrowserAdapter` (async): `connected`, `open_url(url, context) -> OpenResult`,
   `snapshot(tab_id)`, `click(tab_id, node_id)`.
 - `AgentAdapter`: `focus() -> bool`, `send(payload) -> AgentResult`.
-- `DictationAdapter`: `start()`, `stop() -> str | None`.
+- `DictationAdapter`: `start()`, `stop() -> str | None`, `cancel()`.
 - `SystemAdapter`: `lock()`, `volume_set(percent)`, `volume_step(delta)`, `mute_toggle()`,
   `media(key)` with key in `play_pause|next|previous`; all return `ProcResult`.
 
@@ -416,6 +428,110 @@ launched by "open <agent>" when no window exists), `strategies` (ordered), `comm
 - `tmux`: `tmux send-keys -t <target> -l <payload>` then Enter (when tmux exists).
 - `window_paste` (opt-in): focus window, clipboard paste, Enter. Windows only.
 
+## Surfaces and input
+In-app input (typing, key presses, clicking inside a native app, window management) acts on
+a *surface*: a window.
+- **Origin**: the window that was in the foreground when the user summoned Dex. The daemon
+  captures it in the hotkey callback (palette and voice) before the palette takes focus,
+  ignoring Dex's own windows, and passes it to `engine.run(..., origin=WindowRef)`.
+  `dex run` from a terminal passes none; `--here` uses the current foreground window. The
+  origin is per run and never persisted across runs.
+- **Surface** during a run starts as the origin. APP_OPEN / APP_FOCUS / AGENT_OPEN /
+  AGENT_FOCUS make it that app's window (after a launch, wait up to `input.window_wait_s`
+  for a visible window of the process/title to appear and take the foreground; the wait only
+  happens when an input step follows). URL_OPEN makes it the browser window. With no origin,
+  a page opened by an earlier run makes the browser the surface for CLICK.
+- Before every input step the engine runs `ui.focus(surface)` and verifies the foreground
+  window, retrying up to 500 ms; failure -> "couldn't bring <title> to the front". The palette
+  hides itself (`engine.on_input_start`) before the first input step. Elevated targets fail
+  with "<title> is running as administrator; Dex can't send input to it". `[input] enabled =
+  false` makes every UI step fail with "in-app input is disabled in dex.toml".
+- Pronouns: `this`, `here`, `this window`, `this app`, `current window`, `active window` mean
+  the origin; `it`/`that` mean the session's active target, else the origin. With neither,
+  planning fails with "nothing is focused: open or switch to an app first".
+- TYPE: the payload is verbatim (only the sentence period is dropped). Typing is a greedy sink
+  except before a trailing chain of `(,|and|then) press|hit <key spec>` clauses and a final
+  `(,|and|then) send|submit [it]` (= Enter), which are split off as separate clauses. "type pull
+  and push the branch" stays one payload. After a launch in the same run `ready_for_text` waits
+  up to `input.type_ready_s` (1 s when the app was already running); on timeout the text is
+  typed anyway with the warning "typed before <app> reported a focused text field".
+- Key specs: a named key alone (`enter`, `escape`, `tab`, `page down`, arrows, `f5` ...) or
+  modifiers + key in any of "ctrl+k", "ctrl k", "control k", "control shift p", "alt f4",
+  "windows d" ("f five" folds to f5). A bare letter/digit is not a key spec, so "press k" is a
+  click. Key aliases are whole-clause commands (`copy`, `paste`, `cut`, `undo`, `redo`, `select
+  all`, `save`, `new tab`, `close tab`, `reopen tab`, `next tab`, `previous tab`, `reload`,
+  `refresh`, `go back`, `go forward`, `zoom in`, `zoom out`, `fullscreen`, `scroll down|up`,
+  `scroll to top|bottom`, `send`, `submit`; an optional trailing "this/it/that") extendable
+  with `[keys] "phrase" = "combo"` in dex.toml. They never shadow "go back to X" or targets
+  like "save the report".
+- CLICK `<name>`: inside a browser span with the extension connected it is `PAGE_CLICK`;
+  otherwise `UI_CLICK` on the surface. When the surface is the browser and the extension is
+  connected, the page is tried first and the UI tree second (browser chrome such as "Back").
+  Ranking reuses `ax_ranker` (digit-lock, two-consecutive-snapshot settle) with timeout
+  `input.click_wait_s`. `click <name> in|on <target>` focuses the target first when it is an
+  exact alias or a running app's exact name.
+- WINDOW: `close this|it|the window` posts WM_CLOSE to the surface window (it is not a
+  process kill); `minimize|maximize|restore [app]`; `snap|move|put [this|app] [to the]
+  left|right [side|half]`. `kill this`, `force kill this` and `restart this` address the
+  origin's process by pid.
+
+### UI Automation (adapters/ui_win.py)
+Windows only; `comtypes` is imported lazily on the first snapshot, click or ready check, so
+COM is not loaded at startup (a test asserts `comtypes` is absent after `import dex.main`
+and after planning). All COM objects live on one
+dedicated worker thread (`CoInitialize`, then a request queue); the engine reaches it through
+`asyncio.to_thread`.
+- `snapshot(win)`: `ElementFromHandle(hwnd).FindAllBuildCache(TreeScope_Descendants,
+  ControlView AND IsOffscreen=False, cache[Name, ControlType, IsOffscreen, IsEnabled,
+  BoundingRectangle])`. Only named, enabled, on-screen elements are kept, mapped to roles
+  (button, link, menuitem, tab, textbox, listitem, checkbox, radio, combobox, treeitem; plain
+  text only if it supports Invoke), capped at 800, with ids `u<index>` valid for the latest
+  snapshot of that window.
+- `click`: InvokePattern, SelectionItem.Select, Toggle, ExpandCollapse.Expand,
+  LegacyIAccessible.DoDefaultAction in that order; otherwise `SetFocus` and a real left click
+  at the centre of the bounding rectangle (absolute `SendInput`, cursor restored). A stale
+  element returns False without side effects.
+- `type_text`: `SendInput` with `KEYEVENTF_UNICODE` per UTF-16 unit, one call per <= 64
+  characters, newline = Enter; over 500 characters it pastes through the clipboard and
+  restores it. Held Ctrl/Alt/Shift/Win keys (the hotkey may still be down) are waited out for
+  up to 300 ms first. `send_keys`: virtual keys, modifiers down, key down/up, modifiers up.
+- `ready_for_text`: polls `GetFocusedElement` every 100 ms until it is an Edit, Document or
+  ComboBox. `is_elevated`: the target process token is elevated and ours is not (or the
+  process cannot be opened at all).
+
+## Preview and choices
+`engine.preview(utterance, origin) -> Preview` is the palette's live plan: sync, cheap
+(well under 5 ms) and side-effect free. It plans with `preview=True`, which means: the
+embedder is never called (the unknown-verb fallback is skipped; in the weak-history regime
+the best lexical candidate, or the novel/search step, is returned with `tentative=True`);
+nothing is written (no log row, no choice or feedback writes, stale choices are only ignored,
+not deleted); the app index is read from the cache (`cached_apps()`) and never refreshed
+through PowerShell. `Preview(steps, errors, alternatives, alt_clause, needs_confirm, alt_key)`
+where each `PreviewStep(text, kind, tentative, warning)` text comes from
+`ui/format.py: describe(step)` (also used by the status line and `dex run`), e.g.
+`open learn.uwaterloo.ca/d2l/home [School]`, `click "math 117"`, `press Ctrl+Enter`,
+`force kill spotify`, `open resume.html (Downloads\Documents)`, `volume 50%`,
+`tell hermes: "push the code to github"`, `search the web for "quarterly llama benchmarks"`.
+`OsFiles` keeps each folder listing for 10 s (expiry is checked on the next call), so a preview
+per keystroke does not re-walk the disk.
+
+`Step.alternatives` is a list of `Alternative(kind app|url|file, value, label, detail, chosen,
+remembered)`; the default pick comes first with `chosen=True`. The preview's `alternatives`
+and `alt_clause` are those of the first step with more than one option (at most 5), and
+`alt_key` is the normalized target query. Labels: app = name / "app"; url = title or host /
+host+path cut at 60 characters; file = basename / parent folder relative to the home folder.
+
+Choices (learning groundwork): `engine.run(..., picks)` takes `{alt_key: "app:<name>" |
+"url:<url>" | "file:<path>"}`. Resolution order is config alias > pick > stored choice (the
+`choices` table, kind `target`, keyed by the same normalized query) > normal resolution. A
+pick or choice whose target no longer exists (app not installed, file missing) is ignored, and
+a stale stored choice is deleted by real plans. After a run, every picked step that succeeded
+is stored with `set_choice` (count + 1); failed steps store nothing. The trace rule is `pick` or
+`choice`, and the matching alternative is marked `chosen` (and `remembered` for a stored one).
+RPC: `dex.run {picks}`, `dex.preview {utterance, origin?}`, `dex.choices {action list|forget|clear,
+query?}`. CLI: `dex choices list [--json]`, `dex choices forget "<query>"`, `dex choices clear
+--yes`.
+
 ## Daemon, CLI, UI
 - `dex daemon [--no-ui]`: main thread = Tk (hidden palette) or, with `--no-ui`,
   just the asyncio loop. Engine + Bridge run on an asyncio loop in a worker
@@ -425,7 +541,7 @@ launched by "open <agent>" when no window exists), `strategies` (ordered), `comm
   daemon (so the extension connection is used); otherwise runs in-process with a
   note that browser features are degraded.
 - `dex repl`, `dex palette` (ask the daemon to show it), `dex doctor`, `dex sync`,
-  `dex extension build`, `dex quit`.
+  `dex extension build`, `dex quit`, `dex choices ...`.
 - `dex feedback list [--bad] [--good] [--since 7d] [--limit N] [--json]`,
   `dex feedback export [--bad] [--since ..] [-o FILE]` (Markdown: utterance, rating, note,
   time, version, plan steps, per-step results and warnings, trace as a JSON block),
@@ -439,17 +555,35 @@ intent/verb/target, the rule that fired (`alias`, `choice`, `app`, `site`, `file
 top-5 URL candidates (url, title[:80], score, source, coverage) or top-5 file hits, typo
 repairs, whether the embedder was used, the resulting step labels and any error. It reuses
 what was already computed (no extra resolver calls) and is stored in `log.trace_json`.
-- Palette (`ui/palette.py`, tkinter, lazy): borderless topmost entry. Enter runs;
-  result line underneath; hides ~2.5 s after success, stays on failure or
-  confirmation (Enter again confirms a novel URL); Esc hides; Up recalls the last
-  utterance; any key press or mouse motion over it cancels the auto-hide.
-  Feedback: under the status line, right-aligned flat `Good` / `Bad` text buttons (Ctrl+G /
-  Ctrl+B) appear for the last run. Good saves, shows "Saved: good" and hides after 600 ms.
-  Bad saves at once, clears the entry and asks "What did you expect? Enter to add a note,
-  Esc to skip"; Enter with text updates the note (it is not run as a command). Summoning
-  the palette again within 10 minutes of an unrated run shows that run's summary dimmed
-  with the buttons until the user types. The palette only calls `on_feedback(log_id,
-  rating, note)`; the daemon wires it to the engine.
+- Palette: a pure state machine (`ui/palette_model.py`, no tkinter, unit-tested) plus a thin
+  Tk view (`ui/palette.py`, lazy) that renders its `PaletteView`. Borderless, topmost, 680 px
+  wide in the upper third of the screen, rounded corners on Windows 11, no animations. Rows,
+  top to bottom, all but the entry collapsing to nothing when empty:
+  1. context (9 pt, dim): left = the origin window as `Zen · <title>` (middle-truncated at 70
+     characters, "no window" when there is none); right = a notice in the warning colour
+     (e.g. "browser extension offline") or "listening…" in the failure colour while dictating;
+  2. the entry (20 pt);
+  3. preview: the planned steps joined with " › " using `describe`, tentative steps suffixed
+     "?", plan errors in the failure colour, "· Enter twice to search the web" for a
+     needs-confirm plan; with an empty entry the dimmed last run (with Good/Bad while it is
+     unrated and under 10 minutes old) or the hint line;
+  4. 0-5 alternative rows (kind tag app/site/file, label, dim detail, a dot on the default,
+     the dim suffix "remembered" for a stored choice; the selected row has the entry
+     background);
+  5. status (results, warnings, failures, confirm prompt) and right-aligned flat `Good` / `Bad`.
+  Keys: Enter runs (ignored while running; the confirm flow, Ctrl+G / Ctrl+B feedback and note
+  mode are as before), Tab / Shift+Tab move the alternative selection (wrapping), Alt+1..5 pick
+  one directly, Up / Down recall the last 50 distinct utterances from the log (Down past the
+  newest restores what was being typed), Esc hides (skips the note in note mode, cancels
+  dictation while listening: the daemon runs `hex dictation cancel`). After a successful run
+  the palette hides after 2.5 s unless a key was pressed or the pointer moved over it; if the
+  run had input steps it is already hidden (see Surfaces and input) and stays hidden.
+  The view requests previews through a single one-shot 60 ms `after` debounce (no repeating
+  timers); results come back through `post()` carrying the request's sequence number and are
+  dropped when stale. The palette only calls `on_run(RunRequest)`, `on_preview(text, seq)`,
+  `on_feedback(log_id, rating, note)` and `on_cancel_listen()`. The daemon runs previews through
+  a `PreviewScheduler` (one worker thread; while a preview is in flight only the newest pending
+  request is kept), takes the history from `log`, and sets the notice from the bridge state.
 - Hotkeys (`ui/hotkey.py`): Windows `RegisterHotKey` via ctypes (no dependency);
   other OSes via optional `pynput`. Defaults: palette `ctrl+alt+space`
   (`cmd+shift+space` on macOS), voice toggle `ctrl+alt+d` (start Hex dictation;
@@ -460,6 +594,8 @@ what was already computed (no extra resolver calls) and is stored in `log.trace_
 Data dir: `$DEX_DATA_DIR` > `%LOCALAPPDATA%\dex` / `~/.local/share/dex` /
 `~/Library/Application Support/dex`. Model dir: `$DEX_MODEL_DIR` > `<data>/models`.
 Auth token: generated once at `<data>/token`.
+Input: `[input] window_wait_s = 8`, `click_wait_s = 4`, `type_ready_s = 6`, `enabled = true`;
+`[keys] "phrase" = "combo"` adds or overrides key aliases.
 Files: `[folders.<name>] path, aliases`; `[files] roots = [desktop, documents, downloads]`,
 `max_depth = 4`, `max_entries = 20000`, `skip = [.git, node_modules, __pycache__, .venv, AppData]`.
 

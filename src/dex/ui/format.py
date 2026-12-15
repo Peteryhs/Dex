@@ -1,10 +1,116 @@
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
-from dex.types import RunResult, Step, StepKind
+from dex.labels import friendly_path, short, url_text
+from dex.types import Preview, PreviewStep, RunResult, Step, StepKind
 
 OK, WARN, FAIL, INFO = "ok", "warn", "fail", "info"
+
+
+_KEY_NAMES = {
+    "pagedown": "Page Down", "pageup": "Page Up", "esc": "Esc", "enter": "Enter",
+    "backspace": "Backspace", "delete": "Delete", "tab": "Tab", "space": "Space",
+    "home": "Home", "end": "End", "insert": "Insert", "left": "Left", "right": "Right",
+    "up": "Up", "down": "Down", "ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win",
+}  # fmt: skip
+_MEDIA = {"play_pause": "play/pause", "next": "next track", "previous": "previous track"}
+
+
+def format_combo(combo: str) -> str:
+    out = []
+    for part in combo.split("+"):
+        if part in _KEY_NAMES:
+            out.append(_KEY_NAMES[part])
+        elif part.startswith("f") and part[1:].isdigit():
+            out.append(part.upper())
+        else:
+            out.append(part.upper() if len(part) == 1 else part.capitalize())
+    return "+".join(out)
+
+
+def describe(step: Step) -> str:
+    """Short human text for a planned step (preview, status line, `dex run`)."""
+    k = step.kind
+    if k is StepKind.URL_OPEN:
+        if step.query:
+            return f'search the web for "{step.query}"'
+        ctx = f" [{step.context}]" if step.context else ""
+        return f"open {url_text(step.url)}{ctx}"
+    if k is StepKind.APP_OPEN:
+        return f"open {step.app or step.name}"
+    if k is StepKind.APP_FOCUS:
+        return f"focus {step.app or step.name}"
+    if k is StepKind.PAGE_GOTO:
+        return f'go to "{step.query}"'
+    if k in (StepKind.PAGE_CLICK, StepKind.UI_CLICK):
+        return f'click "{step.query}"'
+    if k is StepKind.PROC_KILL:
+        return f"{'force kill' if step.force else 'kill'} {step.name}"
+    if k is StepKind.PROC_CLOSE:
+        return f"close {step.name}"
+    if k is StepKind.PROC_RESTART:
+        return f"restart {step.name}"
+    if k is StepKind.AGENT_OPEN:
+        return f"open {step.agent}"
+    if k is StepKind.AGENT_FOCUS:
+        return f"focus {step.agent}"
+    if k is StepKind.AGENT_SEND:
+        return f'tell {step.agent}: "{short(step.payload, 60)}"'
+    if k is StepKind.FILE_OPEN:
+        return f"open {Path(step.path).name} ({friendly_path(str(Path(step.path).parent))})"
+    if k is StepKind.FILE_REVEAL:
+        name = Path(step.path).name
+        return f"show {name} in its folder ({friendly_path(str(Path(step.path).parent))})"
+    if k is StepKind.FOLDER_OPEN:
+        return f"open folder {Path(step.path).name or step.path}"
+    if k is StepKind.UI_TYPE:
+        return f'type "{short(step.payload, 40)}"'
+    if k is StepKind.UI_KEYS:
+        return f"press {format_combo(step.combo)}"
+    if k is StepKind.WINDOW:
+        target = step.name or "this window"
+        if step.action.startswith("snap_"):
+            return f"snap {target} {step.action[5:]}"
+        return f"{step.action} {target}"
+    if k is StepKind.SYSTEM:
+        if step.action == "lock":
+            return "lock the screen"
+        if step.action == "volume_set":
+            return f"volume {step.value}%"
+        if step.action == "volume_step":
+            return f"volume {'up' if step.value > 0 else 'down'} {abs(step.value)}%"
+        if step.action == "mute_toggle":
+            return "toggle mute"
+        if step.action == "media":
+            return _MEDIA.get(step.name, step.name)
+    return step.label()
+
+
+def step_from_dict(raw: dict[str, Any]) -> Step:
+    """Rebuild a Step from `Step.to_dict()` (used to describe results from the daemon)."""
+    names = {f for f in Step.__dataclass_fields__ if f not in ("kind", "alternatives")}
+    kwargs = {k: v for k, v in raw.items() if k in names}
+    return Step(StepKind(raw["kind"]), **kwargs)
+
+
+def preview_step(step: Step) -> PreviewStep:
+    return PreviewStep(describe(step), step.kind.value, step.tentative, "; ".join(step.warnings))
+
+
+def preview_segments(preview: Preview) -> list[tuple[str, str]]:
+    """Preview row: steps joined with ' > ', tentative steps marked with '?'."""
+    segs: list[tuple[str, str]] = []
+    for i, st in enumerate(preview.steps):
+        text = st.text + ("?" if st.tentative else "")
+        segs.append(((" \u203a " if i else "") + text, "text"))
+    for err in preview.errors:
+        segs.append((("  " if segs else "") + err, FAIL))
+    if preview.needs_confirm and not preview.errors:
+        segs.append(("  \u00b7 Enter twice to search the web", INFO))
+    return segs
 
 
 def _describe(step: Step, detail: str) -> str:
@@ -25,7 +131,9 @@ def _describe(step: Step, detail: str) -> str:
         return f"focused {step.agent}"
     if k is StepKind.APP_OPEN:
         return f"opened {step.app}"
-    return f"focused {step.app or step.name}"
+    if k is StepKind.APP_FOCUS:
+        return f"focused {step.app or step.name}"
+    return detail or describe(step)
 
 
 def confirm_prompt(result: RunResult) -> str:

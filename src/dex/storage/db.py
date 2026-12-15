@@ -358,6 +358,32 @@ class Database:
             (query, kind, value, count, time.time()),
         )
 
+    def delete_choice(self, query: str, kind: str | None = None) -> int:
+        with self._lock:
+            if kind is None:
+                cur = self.conn.execute("DELETE FROM choices WHERE query=?", (query,))
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM choices WHERE query=? AND kind=?", (query, kind)
+                )
+            return int(cur.rowcount)
+
+    def choices_list(self) -> list[ChoiceRow]:
+        rows = self._all("SELECT * FROM choices ORDER BY ts DESC")
+        return [ChoiceRow(r["query"], r["kind"], r["value"], r["count"], r["ts"]) for r in rows]
+
+    def choices_clear(self) -> int:
+        with self._lock:
+            return int(self.conn.execute("DELETE FROM choices").rowcount)
+
+    def recent_utterances(self, limit: int = 50) -> list[str]:
+        rows = self._all(
+            "SELECT utterance FROM log WHERE utterance != '' GROUP BY utterance"
+            " ORDER BY MAX(id) DESC LIMIT ?",
+            (limit,),
+        )
+        return [r["utterance"] for r in rows]
+
     # log
     def add_log(
         self,

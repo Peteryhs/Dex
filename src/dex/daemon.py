@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import psutil
@@ -17,19 +18,45 @@ from dex.adapters.files_os import OsFiles
 from dex.adapters.hex_bridge import HexBridge, HexError
 from dex.adapters.os_apps import PsutilProcessAdapter, make_app_adapter
 from dex.adapters.system_win import make_system_adapter
+from dex.adapters.ui_win import make_ui_adapter
 from dex.config import Config
 from dex.engine import DexEngine
 from dex.nlp.embeddings import load_embedder
 from dex.storage import zen_discovery
 from dex.storage.db import Database
-from dex.types import RunResult
+from dex.types import Preview, RunResult, WindowRef
 from dex.ui.hotkey import HotkeyListener, default_hotkeys
+from dex.ui.palette_model import RunRequest, origin_label
+from dex.ui.preview_sched import PreviewScheduler
 
 if TYPE_CHECKING:
     from dex.ui.palette import Palette
 
 log = logging.getLogger("dex.daemon")
+
+
+def _picks_from(raw: Any) -> dict[str, str] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+
+
+def _origin_from(raw: Any) -> WindowRef | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return WindowRef(
+            int(raw["hwnd"]),
+            int(raw["pid"]),
+            str(raw.get("process", "")),
+            str(raw.get("title", "")),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 HEAVY_MODULES = ("numpy", "onnxruntime", "tokenizers", "tkinter")
+HISTORY_LIMIT = 50
 
 
 class Daemon:
@@ -58,7 +85,16 @@ class Daemon:
             OsFiles(config),
         )
         self.hex = HexBridge()
+        self.ui_adapter = make_ui_adapter()
+        self._foreground: Callable[[], WindowRef | None] = self.ui_adapter.foreground
+        self._origin: WindowRef | None = None
+        self.engine.ui = self.ui_adapter
+        self.engine.on_input_start = self._hide_palette_for_input
         self.palette: Palette | None = None
+        self.preview_sched: PreviewScheduler | None = None
+        self.preview_sched = PreviewScheduler(
+            lambda text: self.engine.preview(text, self._origin), self._deliver_preview
+        )
         self.hotkeys: HotkeyListener | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
@@ -94,8 +130,19 @@ class Daemon:
                 str(params.get("utterance", "")),
                 bool(params.get("dry_run", False)),
                 bool(params.get("confirm", False)),
+                _origin_from(params.get("origin")),
+                _picks_from(params.get("picks")),
             )
             return {**result.to_dict(), "served_by": "daemon", "pid": os.getpid()}
+        if method == "dex.preview":
+            preview = await asyncio.to_thread(
+                self.engine.preview,
+                str(params.get("utterance", "")),
+                _origin_from(params.get("origin")),
+            )
+            return preview.to_dict()
+        if method == "dex.choices":
+            return self._choices(str(params.get("action", "list")), params.get("query"))
         if method == "dex.feedback":
             try:
                 row_id = self.engine.feedback(
@@ -109,7 +156,8 @@ class Daemon:
         if method == "dex.palette":
             if self.palette is None:
                 raise BridgeError("unsupported", "daemon is running without a UI")
-            self.palette.post(self.palette.show)
+            self.capture_origin()
+            self.palette.post(self._show_palette)
             return {"shown": True}
         if method == "dex.quit":
             assert self.loop is not None
@@ -117,13 +165,58 @@ class Daemon:
             return {"ok": True}
         raise BridgeError("unsupported", f"unknown method {method}")
 
-    async def run_utterance(self, utterance: str, dry_run: bool, confirm: bool) -> RunResult:
+    async def run_utterance(
+        self,
+        utterance: str,
+        dry_run: bool,
+        confirm: bool,
+        origin: WindowRef | None = None,
+        picks: dict[str, str] | None = None,
+    ) -> RunResult:
         assert self._run_lock is not None
         async with self._run_lock:
-            result = await self.engine.run(utterance, dry_run=dry_run, confirm=confirm)
+            result = await self.engine.run(
+                utterance, dry_run=dry_run, confirm=confirm, origin=origin, picks=picks
+            )
         if not dry_run:
             self.kick_sync()
         return result
+
+    def _choices(self, action: str, query: Any) -> dict[str, Any]:
+        db = self.db
+        if action == "list":
+            rows = db.choices_list()
+            return {
+                "choices": [
+                    {
+                        "query": r.query,
+                        "kind": r.kind,
+                        "value": r.value,
+                        "count": r.count,
+                        "ts": r.ts,
+                    }
+                    for r in rows
+                ]
+            }
+        if action == "forget":
+            if not query:
+                raise BridgeError("bad_params", "forget needs a query")
+            return {"deleted": db.delete_choice(" ".join(str(query).lower().split()))}
+        if action == "clear":
+            return {"deleted": db.choices_clear()}
+        raise BridgeError("bad_params", f"unknown action {action!r}")
+
+    # ---- origin window (what had the focus when Dex was summoned)
+    def capture_origin(self) -> None:
+        """Remember the foreground window; Dex's own windows never count as the origin."""
+        win = self._foreground()
+        if win is None or win.pid != os.getpid():
+            self._origin = win
+
+    def _hide_palette_for_input(self) -> None:
+        if self.palette is not None:
+            pal = self.palette
+            pal.post(pal.hide_for_input)
 
     # ---- sync
     def kick_sync(self, force: bool = False) -> None:
@@ -174,7 +267,12 @@ class Daemon:
             try:
                 from dex.ui.palette import Palette
 
-                self.palette = Palette(self._palette_run, self._palette_feedback)
+                self.palette = Palette(
+                    self._palette_run,
+                    self._palette_feedback,
+                    self._palette_preview,
+                    self._palette_cancel_listen,
+                )
             except Exception as exc:
                 log.warning("UI unavailable (%s); running without it", exc)
                 self.ui = False
@@ -237,25 +335,64 @@ class Daemon:
         defaults = default_hotkeys()
         palette_spec = self.config.hotkeys.palette or defaults["palette"]
         voice_spec = self.config.hotkeys.voice or defaults["voice"]
-        assert self.palette is not None
-        pal = self.palette
         return {
-            "palette": (palette_spec, lambda: pal.post(self._toggle_palette)),
-            "voice": (voice_spec, lambda: pal.post(self._voice_toggle)),
+            "palette": (palette_spec, self._on_palette_hotkey),
+            "voice": (voice_spec, self._on_voice_hotkey),
         }
+
+    def _on_palette_hotkey(self) -> None:
+        assert self.palette is not None
+        self.capture_origin()  # before the palette takes the focus
+        self.palette.post(self._toggle_palette)
+
+    def _on_voice_hotkey(self) -> None:
+        assert self.palette is not None
+        if not self._listening:
+            self.capture_origin()
+        self.palette.post(self._voice_toggle)
+
+    def _show_palette(self) -> None:
+        assert self.palette is not None
+        notice = "" if self.bridge.connected else "browser extension offline"
+        self.palette.show(
+            origin_label(self._origin), notice, self.db.recent_utterances(HISTORY_LIMIT)
+        )
 
     def _toggle_palette(self) -> None:
         assert self.palette is not None
         if self.palette.root.state() == "withdrawn":
-            self.palette.show()
+            self._show_palette()
         else:
             self.palette.hide()
 
-    def _palette_run(self, utterance: str, confirm: bool) -> None:
+    def _palette_preview(self, text: str, seq: int) -> None:
+        assert self.preview_sched is not None
+        self.preview_sched.request(text, seq)
+
+    def _deliver_preview(self, seq: int, preview: Preview) -> None:
+        pal = self.palette
+        if pal is not None:
+            pal.post(lambda: pal.on_preview_result(seq, preview))
+
+    def _palette_cancel_listen(self) -> None:
+        if not self._listening:
+            return
+        self._listening = False
+
+        def cancel() -> None:
+            try:
+                self.hex.cancel()
+            except HexError as exc:
+                log.warning("couldn't cancel dictation: %s", exc)
+
+        threading.Thread(target=cancel, name="dex-hex-cancel", daemon=True).start()
+
+    def _palette_run(self, req: RunRequest) -> None:
         assert self.loop is not None and self.palette is not None
         pal = self.palette
         fut = asyncio.run_coroutine_threadsafe(
-            self.run_utterance(utterance, False, confirm), self.loop
+            self.run_utterance(req.utterance, False, req.confirm, self._origin, req.picks or None),
+            self.loop,
         )
 
         def done(f: Any) -> None:
@@ -290,37 +427,38 @@ class Daemon:
         assert self.palette is not None
         pal = self.palette
         if not self._listening:
-            pal.show()
-            pal.set_status("Starting dictation\u2026", "info")
+            self._show_palette()
+            pal.notice_text("Starting dictation\u2026", "info")
 
             def start() -> None:
                 try:
                     self.hex.start()
                 except HexError as exc:
                     err = str(exc)
-                    pal.post(lambda: pal.set_status(f"\u2717 {err}", "fail"))
+                    pal.post(lambda: pal.show_error(err))
                     return
                 self._listening = True
-                pal.post(lambda: pal.set_status("Listening\u2026 (press again to run)", "info"))
+                pal.post(lambda: pal.set_listening(True))
 
             threading.Thread(target=start, name="dex-hex-start", daemon=True).start()
             return
         self._listening = False
-        pal.set_status("Transcribing\u2026", "info")
+        pal.set_listening(False)
+        pal.notice_text("Transcribing\u2026", "info")
 
         def stop() -> None:
             try:
                 text = self.hex.stop()
             except HexError as exc:
                 err = str(exc)
-                pal.post(lambda: pal.set_status(f"\u2717 {err}", "fail"))
+                pal.post(lambda: pal.show_error(err))
                 return
             if not text:
-                pal.post(lambda: pal.set_status("No speech detected", "warn"))
+                pal.post(lambda: pal.notice_text("No speech detected", "warn"))
                 return
 
             def fill() -> None:
-                pal.show()
+                self._show_palette()
                 pal.set_text(text)
                 pal.submit()
 

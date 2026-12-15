@@ -46,9 +46,14 @@ class UrlResolver:
         self.embedder = embedder
         self._idx: _Indexes | None = None
         self.last_embedded = False
+        self.last_tentative = False
 
     def resolve(
-        self, query: str, host_hint: str | None = None, allow_history: bool = True
+        self,
+        query: str,
+        host_hint: str | None = None,
+        allow_history: bool = True,
+        preview: bool = False,
     ) -> list[UrlCandidate]:
         q = " ".join(tokens(query))
         if not q:
@@ -73,7 +78,7 @@ class UrlResolver:
             add(c)
         strong = any(c.score >= STRONG_SITE and c.source in STRONG_SOURCES for c in found.values())
         if allow_history and not strong:
-            for c in self._history(q, host_hint):
+            for c in self._history(q, host_hint, preview):
                 add(c)
 
         ranked = sorted(
@@ -267,24 +272,29 @@ class UrlResolver:
         scored.sort(key=lambda cf: (-round(cf[0].score, 1), -cf[1], len(cf[0].url)))
         return [c for c, _ in scored]
 
-    def _history(self, q: str, host_hint: str | None) -> list[UrlCandidate]:
+    def _history(self, q: str, host_hint: str | None, preview: bool = False) -> list[UrlCandidate]:
         qtokens = [t for t in tokens(q) if t not in STOPWORDS]
         if not qtokens:
             return []
         qtokens, notes = self._repair(qtokens)
         if notes:
             q = " ".join(qtokens)
-        out = self._history_ranked(q, qtokens)
+        out = self._history_ranked(q, qtokens, preview)
         if notes:
             for c in out:
                 c.note = "; ".join(notes)
         return out
 
-    def _history_ranked(self, q: str, qtokens: list[str]) -> list[UrlCandidate]:
+    def _history_ranked(
+        self, q: str, qtokens: list[str], preview: bool = False
+    ) -> list[UrlCandidate]:
         log_max = math.log1p(self.db.max_frecency()) if self.db.max_frecency() > 0 else 0.0
         lexical = self._history_lexical(q, qtokens, log_max)
         best_cov = max((c.coverage for c in lexical), default=0.0)
         if best_cov >= 1.0 or self.embedder is None:
+            return lexical
+        if preview:
+            self.last_tentative = True  # a real run would consult the embedder here
             return lexical
         return self._history_hybrid(q, qtokens, log_max) or lexical
 

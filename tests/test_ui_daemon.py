@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -73,24 +74,6 @@ def test_format_confirm_prompt() -> None:
     )
     res = RunResult(Plan("u", "u", [step]), [], ok=False, needs_confirm=True)
     assert format_result(res) == [("Open web search for 'llama'? Enter = yes, Esc = cancel", WARN)]
-
-
-def test_palette_smoke_withdrawn() -> None:
-    tk = pytest.importorskip("tkinter")
-    from dex.ui.palette import Palette
-
-    try:
-        pal = Palette(lambda text, confirm: None)
-    except tk.TclError:
-        pytest.skip("no display")
-    try:
-        assert pal.root.state() == "withdrawn"
-        pal.set_text("open gemini")
-        assert pal.get_text() == "open gemini"
-        pal.set_status("hello", "info")
-        pal.post(lambda: None)
-    finally:
-        pal.destroy()
 
 
 def free_port() -> int:
@@ -192,3 +175,115 @@ def test_cli_feedback_add_goes_through_the_daemon(  # type: ignore[no-untyped-de
     assert main(["feedback", "add", "bad", "--note", "wrong tab"]) == 0
     assert "via daemon" in capsys.readouterr().out
     assert daemon.db.feedback_list()[0]["note"] == "wrong tab"
+
+
+def test_daemon_run_rpc_carries_the_origin_window(running_daemon) -> None:  # type: ignore[no-untyped-def]
+    config, daemon, _thread = running_daemon
+    origin = {"hwnd": 4242, "pid": 777, "process": "notepad", "title": "Untitled - Notepad"}
+    res = call_daemon(
+        config, "dex.run", {"utterance": "force kill this", "dry_run": True, "origin": origin}
+    )
+    step = res["plan"]["steps"][0]
+    assert (step["kind"], step["pid"], step["name"], step["force"]) == (
+        "proc_kill", 777, "notepad", True,
+    )  # fmt: skip
+    res = call_daemon(config, "dex.run", {"utterance": "type hi", "dry_run": True})
+    assert res["plan"]["errors"] == ["nothing is focused: open or switch to an app first"]
+
+
+def test_daemon_preview_and_choices_rpc_round_trip(running_daemon) -> None:  # type: ignore[no-untyped-def]
+    config, daemon, _thread = running_daemon
+    pv = call_daemon(config, "dex.preview", {"utterance": "open learn and go to math 117"})
+    assert [s["text"] for s in pv["steps"]] == [
+        "open learn.uwaterloo.ca [School]",
+        'go to "math 117"',
+    ]
+    assert pv["errors"] == [] and pv["alternatives"] == []
+    assert call_daemon(config, "dex.preview", {"utterance": "flibbertigibbet"})["errors"]
+    assert daemon.db._one("SELECT COUNT(*) AS n FROM log")["n"] == 0  # type: ignore[index]
+
+    daemon.db.set_choice("gemini", "target", "url:https://gemini.google.com/")
+    daemon.db.set_choice("open resume", "target", "file:C:/x/resume.pdf")
+    listed = call_daemon(config, "dex.choices", {"action": "list"})["choices"]
+    assert {(c["query"], c["value"]) for c in listed} == {
+        ("gemini", "url:https://gemini.google.com/"),
+        ("open resume", "file:C:/x/resume.pdf"),
+    }
+    assert call_daemon(config, "dex.choices", {"action": "forget", "query": "Gemini"}) == {
+        "deleted": 1
+    }
+    assert call_daemon(config, "dex.choices", {"action": "forget", "query": "gemini"}) == {
+        "deleted": 0
+    }
+    with pytest.raises(DaemonError) as exc:
+        call_daemon(config, "dex.choices", {"action": "forget"})
+    assert exc.value.code == "bad_params"
+    with pytest.raises(DaemonError):
+        call_daemon(config, "dex.choices", {"action": "explode"})
+    assert call_daemon(config, "dex.choices", {"action": "clear"}) == {"deleted": 1}
+    assert call_daemon(config, "dex.choices", {"action": "list"}) == {"choices": []}
+
+
+def test_picks_from_rpc_params() -> None:
+    from dex.daemon import _picks_from
+
+    assert _picks_from({"gemini": "url:https://x/", "bad": 3}) == {"gemini": "url:https://x/"}
+    assert _picks_from(None) is None and _picks_from(["x"]) is None
+
+
+def test_daemon_notice_history_and_label_inputs(config: Config, tmp_path: Path) -> None:
+    config.data_dir = tmp_path / "d2"
+    daemon = Daemon(config, ui=False)
+    daemon.db.add_log("open learn", "{}", True, 1.0)
+    daemon.db.add_log("lock", "{}", True, 1.0)
+    daemon.db.add_log("open learn", "{}", True, 1.0)
+    assert daemon.db.recent_utterances(50) == ["open learn", "lock"]
+    assert daemon.bridge.connected is False
+
+
+def test_daemon_palette_wiring_with_a_fake_palette(config: Config, tmp_path: Path) -> None:
+    from dex.types import Preview, WindowRef
+
+    class FakePalette:
+        def __init__(self) -> None:
+            self.shown: list[tuple[Any, ...]] = []
+            self.previews: list[tuple[int, Preview]] = []
+
+        def show(self, label: str, notice: str, history: list[str]) -> None:
+            self.shown.append((label, notice, history))
+
+        def post(self, fn: Any) -> None:
+            fn()
+
+        def on_preview_result(self, seq: int, preview: Preview) -> None:
+            self.previews.append((seq, preview))
+
+    class FakeHex:
+        cancelled = 0
+
+        def cancel(self) -> None:
+            FakeHex.cancelled += 1
+
+    config.data_dir = tmp_path / "d3"
+    daemon = Daemon(config, ui=False)
+    pal = FakePalette()
+    daemon.palette = pal  # type: ignore[assignment]
+    daemon.hex = FakeHex()  # type: ignore[assignment]
+    daemon._origin = WindowRef(1, 2, "zen", "Homepage")
+    daemon.db.add_log("open learn", "{}", True, 1.0)
+    daemon._show_palette()
+    assert pal.shown == [("Zen \u00b7 Homepage", "browser extension offline", ["open learn"])]
+    daemon._palette_preview("open learn", 5)
+    deadline = time.time() + 5
+    while not pal.previews and time.time() < deadline:
+        time.sleep(0.01)
+    seq, preview = pal.previews[0]
+    assert seq == 5 and preview.steps[0].text == "open learn.uwaterloo.ca [School]"
+    daemon._palette_cancel_listen()
+    assert FakeHex.cancelled == 0  # not listening: nothing to cancel
+    daemon._listening = True
+    daemon._palette_cancel_listen()
+    deadline = time.time() + 5
+    while FakeHex.cancelled == 0 and time.time() < deadline:
+        time.sleep(0.01)
+    assert FakeHex.cancelled == 1 and daemon._listening is False

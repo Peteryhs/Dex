@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -9,13 +11,23 @@ from rapidfuzz import fuzz
 from dex.adapters.null import NullFiles
 from dex.config import Config
 from dex.files import DIR_KIND, query_tokens
+from dex.keys import spoken_to_combo
+from dex.labels import alt_app, alt_file, alt_url
 from dex.nlp.ax_ranker import tokens
 from dex.nlp.files_nl import FileRequest, folder_lookup, parse_file_request
-from dex.nlp.grammar import PRONOUNS, Parsed, literal_url, parse_clause
+from dex.nlp.grammar import (
+    ORIGIN_WORDS,
+    PRONOUNS,
+    Parsed,
+    key_aliases,
+    literal_url,
+    parse_clause,
+    parse_whole_clause,
+)
 from dex.nlp.itn import normalize
 from dex.nlp.splitter import split
 from dex.storage.db import Database
-from dex.types import Intent, Plan, Step, StepKind, UrlCandidate
+from dex.types import Alternative, Intent, Plan, Step, StepKind, UrlCandidate, WindowRef
 
 if TYPE_CHECKING:
     from dex.adapters.base import AppAdapter, FileAdapter
@@ -25,10 +37,19 @@ if TYPE_CHECKING:
 APP_STRONG = 95.0
 APP_WEAK = 88.0
 APP_TOKEN_MATCH = 92.0
+ALT_APP_MIN = 80.0
 STRONG_SITE = 95.0
 STRONG_SOURCES = {"alias", "pin", "bookmark"}
 STRICT_SOURCES = {"alias", "pin", "bookmark", "origin", "literal", "choice"}
 MAX_ALTERNATIVES = 3
+NOTHING_FOCUSED = "nothing is focused: open or switch to an app first"
+SURFACE_KINDS = {
+    StepKind.APP_OPEN,
+    StepKind.APP_FOCUS,
+    StepKind.URL_OPEN,
+    StepKind.AGENT_OPEN,
+    StepKind.AGENT_FOCUS,
+}
 
 
 @dataclass
@@ -49,8 +70,9 @@ class _Resolved:
     kind: str
     name: str
     candidate: UrlCandidate | None = None
-    alternatives: list[str] | None = None
     score: float = 100.0
+    remembered: bool = False
+    pick_value: str = ""
 
 
 def _norm(text: str) -> str:
@@ -86,6 +108,11 @@ class Router:
     ) -> None:
         self.files: FileAdapter = files or NullFiles()
         self._detail: dict[str, Any] = {}
+        self._origin: WindowRef | None = None
+        self._picks: dict[str, str] = {}
+        self._preview = False
+        self._opts: tuple[str, float, list[str], list[UrlCandidate]] | None = None
+        self._key_aliases: dict[str, str] = {}
         self.config = config
         self.db = db
         self.apps = apps
@@ -93,22 +120,36 @@ class Router:
         self.embedder = embedder
 
     # public
-    def plan(self, utterance: str, session: Session | None = None) -> Plan:
+    def plan(
+        self,
+        utterance: str,
+        session: Session | None = None,
+        origin: WindowRef | None = None,
+        picks: dict[str, str] | None = None,
+        preview: bool = False,
+    ) -> Plan:
         session = session or Session()
         normalized = normalize(utterance)
         plan = Plan(utterance=utterance, normalized=normalized)
-        clauses = split(normalized)
+        self._origin = origin
+        self._picks = picks or {}
+        self._preview = preview
+        self._opts = None
+        self._key_aliases = key_aliases(self.config.keys)
+        clauses = split(normalized, lambda t: parse_whole_clause(t, self._key_aliases) is not None)
         if not clauses:
             plan.errors.append("empty command")
             return plan
         agent_aliases = [a for ag in self.config.agents.values() for a in ag.aliases]
         active = session.active_target
         in_span, span_host = False, ""
-        can_click = bool(session.last_host)
+        surface_known = origin is not None or active is not None or bool(session.last_host)
         for clause in clauses:
-            parsed = parse_clause(clause, agent_aliases, self.embedder)
+            parsed = parse_clause(
+                clause, agent_aliases, None if preview else self.embedder, self._key_aliases
+            )
             self._detail = {}
-            steps, error = self._plan_clause(parsed, active, in_span, span_host, can_click)
+            steps, error = self._plan_clause(parsed, active, in_span, span_host, surface_known)
             plan.trace.append(self._trace_entry(clause, parsed, steps, error))
             if error:
                 plan.errors.append(error)
@@ -116,6 +157,7 @@ class Router:
             for step in steps:
                 active = active_from_step(step, active)
             plan.steps.extend(steps)
+            surface_known = surface_known or any(s.kind in SURFACE_KINDS for s in steps)
             in_span, span_host = self._span_after(parsed, steps, in_span, span_host)
         plan.steps = self._collapse(plan.steps)
         return plan
@@ -128,6 +170,9 @@ class Router:
         Intent.RESTART: "process",
         Intent.CLICK: "page",
         Intent.SEARCH: "search",
+        Intent.TYPE: "type",
+        Intent.KEYS: "keys",
+        Intent.WINDOW: "window",
     }
 
     def _trace_entry(self, clause: str, p: Parsed, steps: list[Step], error: str) -> dict[str, Any]:
@@ -190,11 +235,23 @@ class Router:
         active: ActiveTarget | None,
         in_span: bool,
         span_host: str,
-        can_click: bool = False,
+        surface_known: bool = False,
     ) -> tuple[list[Step], str]:
         intent = p.intent
         if intent is Intent.SYSTEM:
             return [self._system_step(p)], ""
+        if intent is Intent.TYPE:
+            if not p.payload:
+                return [], "nothing to type"
+            if not surface_known:
+                return [], NOTHING_FOCUSED
+            return [Step(StepKind.UI_TYPE, payload=p.payload)], ""
+        if intent is Intent.KEYS:
+            if not surface_known:
+                return [], NOTHING_FOCUSED
+            return [Step(StepKind.UI_KEYS, combo=p.combo)], ""
+        if intent is Intent.WINDOW:
+            return self._plan_window(p, active, surface_known)
         if intent in (Intent.OPEN, Intent.REVEAL) and not p.implicit:
             filed = self._plan_file(p)
             if filed is not None:
@@ -216,14 +273,62 @@ class Router:
         if intent in (Intent.CLOSE, Intent.KILL, Intent.RESTART):
             return self._plan_proc(p, active)
         if intent is Intent.CLICK:
-            if not in_span and not can_click:
-                return [], "nothing to click on: no page is open"
-            return [Step(StepKind.PAGE_CLICK, query=p.target.casefold())], ""
+            combo = spoken_to_combo(p.target) if p.verb in ("press", "hit") else None
+            if combo is not None:
+                if not surface_known:
+                    return [], NOTHING_FOCUSED
+                return [Step(StepKind.UI_KEYS, combo=combo)], ""
+            return self._plan_click(p, in_span, surface_known)
         if intent is Intent.GOTO and in_span and span_host:
             return [
                 Step(StepKind.PAGE_GOTO, query=p.target.casefold(), fallback_host=span_host)
             ], ""
         return self._plan_target(p, active, in_span)
+
+    def _plan_click(self, p: Parsed, in_span: bool, surface_known: bool) -> tuple[list[Step], str]:
+        query = p.target
+        steps: list[Step] = []
+        m = re.match(r"^(?P<q>.+?)\s+(?:in|on)\s+(?P<t>.+)$", query, re.I)
+        if m:
+            host = self._click_host_step(m.group("t"))
+            if host is not None:
+                steps.append(host)
+                query = m.group("q")
+                surface_known = True
+        query = re.sub(r"\s+(?:on|in)(?:\s+the)?$", "", query, flags=re.I)
+        if not surface_known and not in_span:
+            return [], NOTHING_FOCUSED
+        kind = StepKind.PAGE_CLICK if in_span and not steps else StepKind.UI_CLICK
+        steps.append(Step(kind, query=query.casefold()))
+        return steps, ""
+
+    def _click_host_step(self, target: str) -> Step | None:
+        key = _norm(target)
+        hits = self._alias_hits(key)
+        if "app" in hits:
+            return Step(StepKind.APP_FOCUS, app=hits["app"], name=hits["app"])
+        if "agent" in hits:
+            return Step(StepKind.AGENT_FOCUS, agent=hits["agent"])
+        for name in self.apps.running_names():
+            if _norm(name) == key:
+                return Step(StepKind.APP_FOCUS, app=name, name=name)
+        return None
+
+    def _plan_window(
+        self, p: Parsed, active: ActiveTarget | None, surface_known: bool
+    ) -> tuple[list[Step], str]:
+        name = ""
+        target = p.target
+        if target:
+            res = self._resolve(target, Intent.FOCUS, False, allow_history=False)
+            if res is None or res.kind == "site":
+                return [], f"I can't {p.action.replace('_', ' ')} '{target}': no such app"
+            name = res.name
+        elif p.verb == "it" and active is not None and active.kind in ("app", "proc"):
+            name = active.name
+        elif not surface_known:
+            return [], NOTHING_FOCUSED
+        return [Step(StepKind.WINDOW, action=p.action, name=name)], ""
 
     def _plan_file(self, p: Parsed) -> tuple[list[Step], str] | None:
         folders = folder_lookup({f.name: f.aliases for f in self.config.folders.values()})
@@ -257,19 +362,46 @@ class Router:
         self._detail["hits"] = [
             {"path": h.path, "score": round(h.score, 1), "mtime": h.mtime} for h in hits[:5]
         ]
-        if not hits:
+        key = _norm(p.target)
+        picked = self._picked_file(key)
+        if not hits and picked is None:
             what = req.query or "that kind of file"
             where = req.folder.capitalize() if req.folder else "your folders"
             return [], f"no file matching '{what}' in {where}"
-        best = hits[0]
-        is_dir = req.kinds == {DIR_KIND}
+        remembered = False
+        pick_value = ""
+        if picked is not None:
+            best_path, remembered, via = picked
+            self._detail["rule"] = via
+            if via == "pick":
+                pick_value = f"file:{best_path}"
+        else:
+            best_path = hits[0].path
+        is_dir = req.kinds == {DIR_KIND} or os.path.isdir(best_path)
         if reveal:
             kind = StepKind.FILE_REVEAL
         else:
             kind = StepKind.FOLDER_OPEN if is_dir else StepKind.FILE_OPEN
-        step = Step(kind, path=best.path, name=best.name, query=req.query)
-        step.alternatives = [h.path for h in hits[1 : 1 + MAX_ALTERNATIVES + 2]]
+        step = Step(kind, path=best_path, name=os.path.basename(best_path), query=req.query)
+        step.alternatives = [alt_file(best_path, chosen=True, remembered=remembered)]
+        step.alternatives += [alt_file(h.path) for h in hits if h.path != best_path][
+            : MAX_ALTERNATIVES + 1
+        ]
+        step.alt_key = key
+        step.pick_value = pick_value
         return [step], ""
+
+    def _picked_file(self, key: str) -> tuple[str, bool, str] | None:
+        pick = self._picks.get(key)
+        if pick and pick.startswith("file:") and os.path.exists(pick[5:]):
+            return pick[5:], False, "pick"
+        choice = self.db.get_choice(key, "target")
+        if choice is not None and choice.value.startswith("file:"):
+            if os.path.exists(choice.value[5:]):
+                return choice.value[5:], True, "choice"
+            if not self._preview:
+                self.db.delete_choice(key, "target")
+        return None
 
     @staticmethod
     def _system_step(p: Parsed) -> Step:
@@ -286,9 +418,12 @@ class Router:
 
     def _plan_proc(self, p: Parsed, active: ActiveTarget | None) -> tuple[list[Step], str]:
         target = p.target
-        if target.casefold() in PRONOUNS:
-            if active is None or active.kind not in ("app", "proc", "agent"):
-                return [], f"don't know what '{target}' refers to"
+        low = target.casefold()
+        usable = active is not None and active.kind in ("app", "proc", "agent")
+        if low in ORIGIN_WORDS or (low in PRONOUNS and not usable):
+            return self._plan_origin_proc(p)
+        if low in PRONOUNS:
+            assert active is not None
             target = active.name
         if not target:
             return [], f"didn't understand '{p.raw}'"
@@ -298,6 +433,16 @@ class Router:
         if p.intent is Intent.CLOSE:
             return [Step(StepKind.PROC_CLOSE, name=name)], ""
         return [Step(StepKind.PROC_KILL, name=name, force=p.force)], ""
+
+    def _plan_origin_proc(self, p: Parsed) -> tuple[list[Step], str]:
+        origin = self._origin
+        if origin is None:
+            return [], NOTHING_FOCUSED
+        if p.intent is Intent.CLOSE:
+            return [Step(StepKind.WINDOW, action="close")], ""
+        if p.intent is Intent.RESTART:
+            return [Step(StepKind.PROC_RESTART, name=origin.process, pid=origin.pid)], ""
+        return [Step(StepKind.PROC_KILL, name=origin.process, pid=origin.pid, force=p.force)], ""
 
     def _plan_tell(self, p: Parsed, active: ActiveTarget | None) -> tuple[list[Step], str]:
         key = _norm(p.agent)
@@ -317,16 +462,23 @@ class Router:
         self, p: Parsed, active: ActiveTarget | None, in_span: bool
     ) -> tuple[list[Step], str]:
         target = p.target
-        if target.casefold() in PRONOUNS:
-            if active is None:
-                return [], f"don't know what '{target}' refers to"
-            return [self._step_for_active(active, p.intent)], ""
+        low = target.casefold()
+        if low in ORIGIN_WORDS or low in PRONOUNS:
+            if active is not None and low not in ORIGIN_WORDS:
+                return [self._step_for_active(active, p.intent)], ""
+            origin = self._origin
+            if origin is None:
+                return [], NOTHING_FOCUSED
+            return [Step(StepKind.APP_FOCUS, app=origin.process, name=origin.process)], ""
         if not target:
             return [], f"didn't understand '{p.raw}'"
         res = self._resolve(target, p.intent, in_span, allow_history=not p.implicit)
         if res is None or (p.implicit and not self._strict_ok(res)):
             return [], f"didn't understand '{p.raw}'"
-        return [self._build_step(res, p.intent)], ""
+        step = self._build_step(res, p.intent)
+        step.alt_key = _norm(target)
+        step.pick_value = res.pick_value
+        return [step], ""
 
     @staticmethod
     def _strict_ok(res: _Resolved) -> bool:
@@ -353,8 +505,29 @@ class Router:
         kind = StepKind.APP_FOCUS if intent is Intent.FOCUS else StepKind.APP_OPEN
         return Step(kind, app=active.name, name=active.name)
 
+    def _make_alternatives(self, res: _Resolved) -> list[Alternative]:
+        opts = self._opts
+        if opts is None:
+            return []
+        app_name, app_score, app_alts, cands = opts
+        if res.kind == "app":
+            default = alt_app(res.name, True, res.remembered)
+        elif res.candidate is not None:
+            default = alt_url(res.candidate.url, res.candidate.title, True, res.remembered)
+        else:
+            return []
+        alts = [default]
+        others: list[Alternative] = []
+        names = ([app_name] if app_score >= ALT_APP_MIN else []) + app_alts
+        others += [alt_app(n) for n in names if n]
+        others += [alt_url(c.url, c.title) for c in cands if not c.novel]
+        for alt in others:
+            if all((a.kind, a.value) != (alt.kind, alt.value) for a in alts):
+                alts.append(alt)
+        return alts[: MAX_ALTERNATIVES + 2]
+
     def _build_step(self, res: _Resolved, intent: Intent) -> Step:
-        alts = res.alternatives or []
+        alts = self._make_alternatives(res)
         if res.kind == "agent":
             kind = StepKind.AGENT_FOCUS if intent is Intent.FOCUS else StepKind.AGENT_OPEN
             return Step(kind, agent=res.name, alternatives=alts)
@@ -371,6 +544,8 @@ class Router:
             query=cand.title if cand.novel else "",
             alternatives=alts,
         )
+        if self._preview and self.resolver.last_tentative and cand.source in ("history", "novel"):
+            step.tentative = True
         if cand.note:
             step.warnings.append(cand.note)
         if cand.context:
@@ -398,7 +573,8 @@ class Router:
 
     def _app_pool(self) -> dict[str, str]:
         pool: dict[str, str] = {}
-        for info in self.apps.list_apps():
+        lister = getattr(self.apps, "cached_apps", None) if self._preview else None
+        for info in (lister or self.apps.list_apps)():
             pool[_norm(info.name)] = info.name
         for name in self.apps.running_names():
             pool.setdefault(_norm(name), name)
@@ -423,6 +599,8 @@ class Router:
         self, target: str, intent: Intent, in_span: bool, allow_history: bool = True
     ) -> _Resolved | None:
         self.resolver.last_embedded = False
+        self.resolver.last_tentative = False
+        self._opts = None
         res = self._resolve_inner(target, intent, in_span, allow_history)
         d = self._detail
         if res is None:
@@ -449,41 +627,34 @@ class Router:
                     self._detail["rule"] = "alias"
                     self._detail["alias_kind"] = kind
                     if kind == "site":
-                        cands = self.resolver.resolve(target)
+                        cands = self.resolver.resolve(target, preview=self._preview)
                         self._record_candidates(cands)
                         return _Resolved("site", hits[kind], cands[0])
                     return _Resolved(kind, hits[kind])
 
+        pick = self._picks.get(q)
+        if pick:
+            res = self._from_value(pick, target, remembered=False)
+            if res is not None:
+                self._detail["rule"] = "pick"
+                res.pick_value = pick
+                return res
         choice = self.db.get_choice(q, "target")
         if choice is not None:
-            self._detail["rule"] = "choice"
-            if choice.value.startswith("app:"):
-                return _Resolved("app", choice.value[4:])
-            if choice.value.startswith("url:"):
-                return _Resolved(
-                    "site", "", UrlCandidate(choice.value[4:], score=100.0, source="choice")
-                )
+            res = self._from_value(choice.value, target, remembered=True)
+            if res is not None:
+                self._detail["rule"] = "choice"
+                return res
+            if not self._preview and not choice.value.startswith("file:"):
+                self.db.delete_choice(q, "target")
 
-        pool = self._app_pool()
-        app_name, app_score = "", 0.0
-        for key, display in pool.items():
-            score = float(fuzz.WRatio(q, key)) if key else 0.0
-            if key and q and set(q.split()) <= set(key.split()):
-                score = max(score, APP_TOKEN_MATCH)
-            if score > app_score:
-                app_name, app_score = display, score
-        app_alts = [d for k, d in pool.items() if d != app_name and fuzz.WRatio(q, k) >= 80]
-
-        cands = self.resolver.resolve(target, allow_history=allow_history)
+        app_name, app_score, app_alts, cands = self._gather(target, allow_history)
+        self._opts = (app_name, app_score, app_alts, cands)
         self._record_candidates(cands)
         self._detail["app"] = {"name": app_name, "score": round(app_score, 1)}
         site = cands[0] if cands and not cands[0].novel else None
-        site_alts = [c.url for c in cands[1 : 1 + MAX_ALTERNATIVES] if not c.novel]
-
-        app_res = _Resolved(
-            "app", app_name, alternatives=app_alts[:MAX_ALTERNATIVES], score=app_score
-        )
-        site_res = _Resolved("site", "", site, site_alts, site.score) if site else None
+        app_res = _Resolved("app", app_name, score=app_score)
+        site_res = _Resolved("site", "", site, site.score) if site else None
 
         if in_span or intent is Intent.GOTO:
             if site_res:
@@ -497,10 +668,7 @@ class Router:
                     site is not None and site.source in STRONG_SOURCES and site.score >= STRONG_SITE
                 )
                 if site_res is not None and strong_site and _norm(app_name) not in running:
-                    site_res.alternatives = [app_name, *(site_res.alternatives or [])]
                     return site_res
-                if site is not None:
-                    app_res.alternatives = [site.url, *(app_res.alternatives or [])]
                 return app_res
             if site_res:
                 return site_res
@@ -509,3 +677,37 @@ class Router:
         if intent is Intent.OPEN and cands and cands[0].novel:
             return _Resolved("site", "", cands[0])
         return None
+
+    def _gather(
+        self, target: str, allow_history: bool
+    ) -> tuple[str, float, list[str], list[UrlCandidate]]:
+        q = _norm(target)
+        pool = self._app_pool()
+        app_name, app_score = "", 0.0
+        for key, display in pool.items():
+            score = float(fuzz.WRatio(q, key)) if key else 0.0
+            if key and q and set(q.split()) <= set(key.split()):
+                score = max(score, APP_TOKEN_MATCH)
+            if score > app_score:
+                app_name, app_score = display, score
+        app_alts = [d for k, d in pool.items() if d != app_name and fuzz.WRatio(q, k) >= 80]
+        cands = self.resolver.resolve(target, allow_history=allow_history, preview=self._preview)
+        return app_name, app_score, app_alts[:MAX_ALTERNATIVES], cands
+
+    def _from_value(self, value: str, target: str, remembered: bool) -> _Resolved | None:
+        """A pick / remembered choice, if what it names still exists."""
+        if value.startswith("app:"):
+            name = value[4:]
+            known = set(self._app_pool().values()) | set(self.config.apps)
+            if name not in known:
+                return None
+            res = _Resolved("app", name, remembered=remembered)
+        elif value.startswith("url:"):
+            cand = UrlCandidate(value[4:], title="", score=100.0, source="choice")
+            res = _Resolved("site", "", cand, remembered=remembered)
+        else:
+            return None
+        app_name, app_score, app_alts, cands = self._gather(target, True)
+        self._opts = (app_name, app_score, app_alts, cands)
+        self._record_candidates(cands)
+        return res

@@ -7,6 +7,7 @@ dependencies = [
     "rapidfuzz>=3.9",
     "psutil>=5.9",
     "websockets>=12",
+    "comtypes>=1.4; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

@@ -15,10 +15,24 @@ from tests.fixtures.build import build_profile_root
 
 
 def test_import_main_is_lean() -> None:
-    code = (
-        "import sys, dex.main, dex.engine; "
-        "print([m for m in ('numpy','onnxruntime','tokenizers','tkinter') if m in sys.modules])"
-    )
+    code = """
+import sys, tempfile
+from pathlib import Path
+import dex.main, dex.engine, dex.daemon
+from dex.adapters.ui_win import WindowsUi
+from dex.adapters.null import NullApps, NullBrowser, NullProcesses
+from dex.config import Config
+from dex.storage.db import Database
+from dex.types import WindowRef
+WindowsUi()
+cfg = Config(data_dir=Path(tempfile.mkdtemp()))
+engine = dex.engine.DexEngine(cfg, Database(), NullApps(), NullProcesses(), NullBrowser(), {})
+origin = WindowRef(1, 2, 'notepad', 'Untitled')
+for text in ('type hello and press enter', 'click save', 'minimize', 'open spotify'):
+    engine.plan(text, origin)
+heavy = ('numpy', 'onnxruntime', 'tokenizers', 'tkinter', 'comtypes')
+print([m for m in heavy if m in sys.modules])
+"""
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
 
@@ -48,7 +62,7 @@ def test_cli_sync_and_dry_run(
     assert data["plan"]["steps"][0]["kind"] == "url_open"
     assert main(["--config", cfg, "run", "open learn, go to math 117", "--dry-run"]) == 0
     text = capsys.readouterr().out
-    assert "page_goto(math 117)" in text and "context=School container=2" in text
+    assert 'go to "math 117"' in text and "open learn.uwaterloo.ca [School]" in text
 
 
 def test_load_embedder_none_without_model(tmp_path: Path) -> None:

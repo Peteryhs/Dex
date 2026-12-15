@@ -17,6 +17,9 @@ class Intent(StrEnum):
     CLICK = "click"
     SEARCH = "search"
     REVEAL = "reveal"
+    TYPE = "type"
+    KEYS = "keys"
+    WINDOW = "window"
     SYSTEM = "system"
 
 
@@ -35,6 +38,10 @@ class StepKind(StrEnum):
     FILE_OPEN = "file_open"
     FILE_REVEAL = "file_reveal"
     FOLDER_OPEN = "folder_open"
+    UI_TYPE = "ui_type"
+    UI_KEYS = "ui_keys"
+    UI_CLICK = "ui_click"
+    WINDOW = "window"
     SYSTEM = "system"
 
 
@@ -68,6 +75,14 @@ class UrlCandidate(_Dictable):
     coverage: float = 1.0
     title_coverage: float = 0.0
     note: str = ""
+
+
+@dataclass
+class WindowRef(_Dictable):
+    hwnd: int
+    pid: int
+    process: str = ""
+    title: str = ""
 
 
 @dataclass
@@ -124,6 +139,22 @@ class AgentResult(_Dictable):
 
 
 @dataclass
+class Alternative(_Dictable):
+    """One option for an ambiguous target; the default pick comes first with chosen=True."""
+
+    kind: str  # "app" | "url" | "file"
+    value: str  # app name, URL or path
+    label: str = ""
+    detail: str = ""
+    chosen: bool = False
+    remembered: bool = False
+
+    @property
+    def pick(self) -> str:
+        return f"{self.kind}:{self.value}"
+
+
+@dataclass
 class Step(_Dictable):
     kind: StepKind
     app: str = ""
@@ -141,11 +172,27 @@ class Step(_Dictable):
     action: str = ""
     value: int = 0
     path: str = ""
-    alternatives: list[str] = field(default_factory=list)
+    combo: str = ""
+    pid: int = 0
+    tentative: bool = False
+    alt_key: str = ""
+    pick_value: str = ""
+    alternatives: list[Alternative] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def label(self) -> str:
-        target = self.url or self.path or self.app or self.name or self.agent or self.query
+        target = (
+            self.url
+            or self.path
+            or self.app
+            or self.name
+            or self.agent
+            or self.query
+            or self.combo
+            or self.payload
+        )
+        if self.kind is StepKind.WINDOW:
+            return f"window({self.action}{', ' + self.name if self.name else ''})"
         if self.kind is StepKind.SYSTEM:
             arg = self.name or (str(self.value) if self.action.startswith("volume") else "")
             return f"system({self.action}{', ' + arg if arg else ''})"
@@ -181,3 +228,21 @@ class RunResult(_Dictable):
     ms: float = 0.0
     needs_confirm: bool = False
     log_id: int = 0
+
+
+@dataclass
+class PreviewStep(_Dictable):
+    text: str
+    kind: str
+    tentative: bool = False
+    warning: str = ""
+
+
+@dataclass
+class Preview(_Dictable):
+    steps: list[PreviewStep] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    alternatives: list[Alternative] = field(default_factory=list)
+    alt_clause: int | None = None
+    needs_confirm: bool = False
+    alt_key: str = ""

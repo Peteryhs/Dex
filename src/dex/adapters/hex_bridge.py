@@ -75,6 +75,10 @@ class HexBridge:
         text = res.stdout.strip()
         return text or None
 
+    def cancel(self) -> None:
+        """Abort a dictation in progress without transcribing it."""
+        self._check(self._run(["dictation", "cancel"], START_TIMEOUT_S))
+
     def status_line(self) -> str:
         res = self._run(["status"], START_TIMEOUT_S)
         lines = (res.stdout or res.stderr).strip().splitlines()

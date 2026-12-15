@@ -51,3 +51,17 @@ def db() -> Database:
 def synced_db(config: Config, db: Database) -> Database:
     assert zen_discovery.sync(db, config)
     return db
+
+
+@pytest.fixture(scope="session")
+def tk_root():  # type: ignore[no-untyped-def]
+    """One withdrawn Tk root for the whole run (creating and destroying roots repeatedly in a
+    single process is what made the palette tests flaky)."""
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:  # no display at all
+        pytest.skip(f"no display: {exc}")
+    root.withdraw()
+    yield root
+    root.destroy()

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 from rapidfuzz import fuzz
@@ -20,6 +22,7 @@ EXTRA_TOKEN_PENALTY = 5.0
 MAX_EXTRA_TOKENS = 4
 MAX_HITS = 50
 HIDDEN_ATTRIBUTE = 0x2
+MAX_CACHED_DIRS = 5000
 
 _NAME_TOKENS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 _QUERY_TOKENS = re.compile(r"[a-z0-9]+")
@@ -76,12 +79,62 @@ def _hidden(entry: os.DirEntry[str]) -> bool:
     return bool(attrs & HIDDEN_ATTRIBUTE)
 
 
+@dataclass(frozen=True)
+class Entry:
+    name: str
+    path: str
+    is_dir: bool
+    mtime: float
+    hidden: bool
+
+
+def scan_dir(path: str) -> list[Entry]:
+    try:
+        with os.scandir(path) as it:
+            raw = list(it)
+    except OSError:
+        return []
+    out: list[Entry] = []
+    for e in raw:
+        try:
+            is_dir = e.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        try:
+            mtime = e.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        out.append(Entry(e.name, e.path, is_dir, mtime, _hidden(e)))
+    return out
+
+
+class CachedScan:
+    """Directory listings cached for `ttl` seconds; expiry is checked on the next call."""
+
+    def __init__(self, ttl: float = 10.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl = ttl
+        self.clock = clock
+        self._cache: dict[str, tuple[float, list[Entry]]] = {}
+
+    def __call__(self, path: str) -> list[Entry]:
+        now = self.clock()
+        hit = self._cache.get(path)
+        if hit is not None and now - hit[0] < self.ttl:
+            return hit[1]
+        if len(self._cache) > MAX_CACHED_DIRS:
+            self._cache = {k: v for k, v in self._cache.items() if now - v[0] < self.ttl}
+        entries = scan_dir(path)
+        self._cache[path] = (now, entries)
+        return entries
+
+
 def search_tree(
     roots: Iterable[Path],
     query: str,
     kinds: set[str] | None,
     recent: bool,
     cfg: FilesConfig,
+    scan: Callable[[str], list[Entry]] = scan_dir,
 ) -> list[FileHit]:
     qtokens = query_tokens(query)
     skip = {s.casefold() for s in cfg.skip}
@@ -91,37 +144,24 @@ def search_tree(
     queue: deque[tuple[str, int]] = deque((str(r), 0) for r in roots if r.is_dir())
     while queue and seen < cfg.max_entries:
         current, depth = queue.popleft()
-        try:
-            with os.scandir(current) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for entry in entries:
+        for entry in scan(current):
             seen += 1
             if seen > cfg.max_entries:
                 break
-            if entry.name.casefold() in skip or _hidden(entry):
+            if entry.name.casefold() in skip or entry.hidden:
                 continue
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                continue
-            if is_dir and depth < cfg.max_depth:
+            if entry.is_dir and depth < cfg.max_depth:
                 queue.append((entry.path, depth + 1))
-            if is_dir != dirs_only:
+            if entry.is_dir != dirs_only:
                 continue
-            if not is_dir and kinds is not None:
+            if not entry.is_dir and kinds is not None:
                 ext = entry.name.rsplit(".", 1)[-1].lower() if "." in entry.name else ""
                 if ext not in kinds:
                     continue
             score = _match(qtokens, name_tokens(entry.name)) if qtokens else 100.0
             if score is None:
                 continue
-            try:
-                mtime = entry.stat().st_mtime
-            except OSError:
-                mtime = 0.0
-            hits.append(FileHit(entry.path, entry.name, score, mtime))
+            hits.append(FileHit(entry.path, entry.name, score, entry.mtime))
     if recent:
         hits.sort(key=lambda h: -h.mtime)
     else:

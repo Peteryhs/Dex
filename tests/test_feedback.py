@@ -5,7 +5,6 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,7 +14,6 @@ from dex.config import Config
 from dex.engine import DexEngine
 from dex.main import main
 from dex.storage.db import Database, HistoryRow, OriginRow
-from dex.types import Plan, RunResult, Step, StepKind, StepResult
 from dex.version import _git_sha, version_string
 from tests.fakes import (
     FakeAgent,
@@ -256,113 +254,3 @@ def test_cli_feedback_commands(
     assert main(["feedback", "clear"]) == 2
     assert main(["feedback", "clear", "--yes"]) == 0
     assert Database(data / "dex.db").feedback_list() == []
-
-
-# ---- palette logic (withdrawn Tk root only)
-@pytest.fixture
-def palette() -> Any:
-    tk = pytest.importorskip("tkinter")
-    from dex.ui.palette import Palette
-
-    calls: list[tuple[Any, ...]] = []
-    runs: list[tuple[str, bool]] = []
-    try:
-        pal = Palette(
-            lambda text, confirm: runs.append((text, confirm)), lambda *a: calls.append(a)
-        )
-    except tk.TclError:
-        pytest.skip("no display")
-    pal.calls, pal.runs = calls, runs  # type: ignore[attr-defined]
-    yield pal
-    pal.destroy()
-
-
-def ok_result(log_id: int = 7) -> RunResult:
-    plan = Plan("open gemini", "open gemini", [Step(StepKind.URL_OPEN, url="https://g.test/")])
-    return RunResult(plan, [StepResult(True, "opened")], ok=True, log_id=log_id)
-
-
-def test_palette_good_flow(palette: Any) -> None:
-    palette._running = True
-    palette.show_result(ok_result())
-    assert palette.feedback_state["buttons"] and palette.feedback_state["log_id"] == 7
-    assert palette._hide_job is not None
-    palette.rate("good")
-    assert palette.calls == [(7, "good", "")]
-    state = palette.feedback_state
-    assert state["saved"] == "Saved: good" and not state["buttons"] and state["rated"] == "good"
-    assert not state["awaiting_note"] and palette._hide_job is not None
-    palette.rate("bad")  # already rated: ignored
-    assert palette.calls == [(7, "good", "")]
-
-
-def test_palette_bad_flow_collects_note_without_running_it(palette: Any) -> None:
-    palette.show_result(ok_result(9))
-    palette.rate("bad")
-    assert palette.calls == [(9, "bad", "")]
-    state = palette.feedback_state
-    assert state["awaiting_note"] and state["saved"] == "Saved: bad"
-    assert "What did you expect?" in palette.status.get("1.0", "end")
-    assert palette.get_text() == ""
-    palette.set_text("should open the repo")
-    palette._on_enter(None)
-    assert palette.calls[-1] == (9, "bad", "should open the repo")
-    assert palette.runs == [] and not palette.feedback_state["awaiting_note"]
-    palette.show_result(ok_result(10))
-    palette.rate("bad")
-    palette._on_enter(None)  # empty note just hides
-    assert palette.calls[-1] == (10, "bad", "") and palette.runs == []
-
-
-def test_palette_ctrl_keys_and_failed_runs(palette: Any) -> None:
-    palette.show_result(ok_result(3))
-    assert palette._key_rate("bad") == "break"
-    assert palette.calls == [(3, "bad", "")] and palette._awaiting_note
-    assert palette._key_rate("good") == "break"
-    assert len(palette.calls) == 1
-    failed = RunResult(Plan("x", "x", errors=["didn't understand"]), ok=False, log_id=4)
-    palette.show_result(failed)
-    assert palette.feedback_state["buttons"] and palette._hide_job is None  # failures stay
-    palette.show_result(ok_result(0))
-    assert not palette.feedback_state["row"]
-
-
-def test_palette_resummon_shows_recent_unrated_run_dimmed(palette: Any) -> None:
-    palette.show_result(ok_result(5))
-    palette.hide()
-    palette.show()
-    state = palette.feedback_state
-    assert state["dim_summary"] and state["buttons"]
-    assert "opened g.test" in palette.status.get("1.0", "end")
-    palette._on_key(SimpleNamespace(keysym="a", char="a", state=0))
-    assert not palette.feedback_state["dim_summary"] and not palette.feedback_state["row"]
-    palette.hide()
-    palette.show()
-    assert not palette.feedback_state["row"]
-    palette.hide()
-
-
-def test_palette_old_or_rated_runs_are_not_resummoned(palette: Any) -> None:
-    palette.show_result(ok_result(6))
-    palette._last_run.ts -= 3600
-    palette.hide()
-    palette.show()
-    assert not palette.feedback_state["dim_summary"]
-    palette.hide()
-    palette.show_result(ok_result(8))
-    palette.rate("good")
-    palette.hide()
-    palette.show()
-    assert not palette.feedback_state["row"]
-    palette.hide()
-
-
-def test_palette_activity_cancels_autohide_and_new_run_clears_row(palette: Any) -> None:
-    palette.show_result(ok_result(11))
-    assert palette._hide_job is not None
-    palette._on_key(SimpleNamespace(keysym="Shift_L", char="", state=0))
-    assert palette._hide_job is None
-    palette.set_text("open learn")
-    palette._on_enter(None)
-    assert palette.runs == [("open learn", False)] and not palette.feedback_state["row"]
-    assert palette.feedback_state["log_id"] is None

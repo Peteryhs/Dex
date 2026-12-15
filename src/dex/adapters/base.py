@@ -3,7 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, Protocol
 
-from dex.types import AgentResult, AppInfo, AxNode, FileHit, OpenResult, ProcInfo, ProcResult
+from dex.types import (
+    AgentResult,
+    AppInfo,
+    AxNode,
+    FileHit,
+    OpenResult,
+    ProcInfo,
+    ProcResult,
+    WindowRef,
+)
 
 
 class ProcessAdapter(Protocol):
@@ -12,6 +21,10 @@ class ProcessAdapter(Protocol):
     def kill(self, name: str, force: bool) -> ProcResult: ...
 
     def close(self, name: str) -> ProcResult: ...
+
+    def kill_pid(self, pid: int, force: bool) -> ProcResult: ...
+
+    def restart_pid(self, pid: int) -> ProcResult: ...
 
     def restart(self, name: str) -> ProcResult: ...
 
@@ -50,6 +63,8 @@ class DictationAdapter(Protocol):
 
     def stop(self) -> str | None: ...
 
+    def cancel(self) -> None: ...
+
 
 class SystemAdapter(Protocol):
     def lock(self) -> ProcResult: ...
@@ -77,3 +92,28 @@ class FileAdapter(Protocol):
     def reveal(self, path: str) -> ProcResult: ...
 
     def folder_path(self, name: str) -> Path | None: ...
+
+
+WindowAction = Literal["close", "minimize", "maximize", "restore", "snap_left", "snap_right"]
+
+
+class UiAdapter(Protocol):
+    def foreground(self) -> WindowRef | None: ...
+
+    def focus(self, win: WindowRef) -> bool: ...
+
+    def wait_window(self, process: str, title: str, timeout: float) -> WindowRef | None: ...
+
+    def ready_for_text(self, win: WindowRef, timeout: float) -> bool: ...
+
+    def type_text(self, text: str) -> ProcResult: ...
+
+    def send_keys(self, combo: str) -> ProcResult: ...
+
+    def snapshot(self, win: WindowRef) -> list[AxNode]: ...
+
+    def click(self, win: WindowRef, node_id: str) -> bool: ...
+
+    def window_op(self, win: WindowRef, action: WindowAction) -> ProcResult: ...
+
+    def is_elevated(self, win: WindowRef) -> bool: ...

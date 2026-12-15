@@ -8,7 +8,7 @@ from pathlib import Path
 
 from dex.config import Config
 from dex.env import clean_env
-from dex.files import search_tree
+from dex.files import CachedScan, search_tree
 from dex.types import FileHit, ProcResult
 
 _KNOWN_FOLDER_IDS = {
@@ -84,8 +84,9 @@ def _spawn(args: list[str]) -> ProcResult:
 
 
 class OsFiles:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, scan: CachedScan | None = None) -> None:
         self.config = config
+        self._scan = scan or CachedScan()
 
     def folder_path(self, name: str) -> Path | None:
         key = name.lower()
@@ -103,7 +104,7 @@ class OsFiles:
     ) -> list[FileHit]:
         names = [folder] if folder else list(self.config.files.roots)
         roots = [p for p in (self.folder_path(n) for n in names) if p is not None]
-        return search_tree(roots, query, kinds, recent, self.config.files)
+        return search_tree(roots, query, kinds, recent, self.config.files, self._scan)
 
     def open(self, path: str) -> ProcResult:
         if not os.path.exists(path):

@@ -374,7 +374,8 @@ def test_pinned_site_beats_installed_app_that_is_not_running(make_rig: Any) -> N
     rig.apps.apps.append("Gemini")
     step = rig.engine.plan("open gemini").steps[0]
     assert (step.kind, step.url) == (StepKind.URL_OPEN, GEMINI)
-    assert "Gemini" in step.alternatives
+    assert ("app", "Gemini") in [(a.kind, a.value) for a in step.alternatives]
+    assert step.alternatives[0].chosen and step.alternatives[0].value == GEMINI
 
 
 def test_running_app_beats_pinned_site(make_rig: Any) -> None:
@@ -383,7 +384,8 @@ def test_running_app_beats_pinned_site(make_rig: Any) -> None:
     rig.apps.running = ["Gemini"]
     step = rig.engine.plan("open gemini").steps[0]
     assert (step.kind, step.app) == (StepKind.APP_OPEN, "Gemini")
-    assert GEMINI in step.alternatives
+    assert ("url", GEMINI) in [(a.kind, a.value) for a in step.alternatives]
+    assert step.alternatives[0].kind == "app" and step.alternatives[0].chosen
 
 
 def test_config_app_alias_beats_pinned_site(make_rig: Any, config: Config) -> None:

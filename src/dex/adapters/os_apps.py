@@ -349,10 +349,29 @@ class PsutilProcessAdapter:
                     return cfg_name
         return None
 
+    def kill_pid(self, pid: int, force: bool) -> ProcResult:
+        try:
+            proc = psutil.Process(pid)
+            label = proc.name()
+        except psutil.Error:
+            return ProcResult(False, f"process {pid} is gone")
+        return _terminate([proc], force, label)
+
+    def restart_pid(self, pid: int) -> ProcResult:
+        try:
+            proc = psutil.Process(pid)
+            label = proc.name()
+        except psutil.Error:
+            return ProcResult(False, f"process {pid} is gone")
+        return self._restart_procs([proc], stem(label))
+
     def restart(self, name: str) -> ProcResult:
         matched, err = self.resolve(name)
         if err:
             return ProcResult(False, err)
+        return self._restart_procs(matched, name)
+
+    def _restart_procs(self, matched: list[Any], name: str) -> ProcResult:
         remembered: _Remembered | None = None
         if matched:
             pids = {p.pid for p in matched}
@@ -511,6 +530,10 @@ class WindowsApps(_AppsBase):
             self.db.replace_apps([(a.name, a.app_id, a.source) for a in apps])
             self.db.set_meta("apps_refreshed", str(time.time()))
         return apps
+
+    def cached_apps(self) -> list[AppInfo]:
+        """The app index as last stored; never runs PowerShell."""
+        return self._cached()
 
     def list_apps(self) -> list[AppInfo]:
         cached = self._cached()

@@ -1,111 +1,180 @@
-"""Tk command palette. Imported only by the daemon's UI path (tkinter is not a startup cost)."""
+"""Tk command palette view. Thin: all state lives in `PaletteModel`; this renders `PaletteView`.
+
+Imported only by the daemon's UI path (tkinter is not a startup cost).
+"""
 
 from __future__ import annotations
 
 import queue
 import sys
-import time
 import tkinter as tk
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from tkinter import font as tkfont
 from typing import Any
 
-from dex.types import RunResult
-from dex.ui.format import FAIL, INFO, OK, WARN, format_result
+from dex.types import Preview, RunResult
+from dex.ui.format import FAIL, INFO, OK, WARN
+from dex.ui.palette_model import (
+    FeedbackRequest,
+    NoteRequest,
+    PaletteModel,
+    PaletteView,
+    RunRequest,
+)
 
 BG = "#1b1d23"
 ENTRY_BG = "#23262e"
 FG = "#e8eaed"
-COLORS = {OK: "#7fd18b", WARN: "#f0b24a", FAIL: "#f06a6a", INFO: "#9aa0aa"}
-WIDTH = 640
-HIDE_AFTER_MS = 2500
-GOOD_HIDE_MS = 600
-CHARS_PER_LINE = 68
-RECENT_RUN_S = 600
-NOTE_PROMPT = "What did you expect? Enter to add a note, Esc to skip"
+COLORS = {OK: "#7fd18b", WARN: "#f0b24a", FAIL: "#f06a6a", INFO: "#9aa0aa", "text": FG}
+WIDTH = 680
+DEBOUNCE_MS = 60
+CHARS_PER_LINE = 78
+MAX_ALT_ROWS = 5
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_ROUND = 2
 
-RunCallback = Callable[[str, bool], None]
+# tk.Variable.__del__ talks to Tcl, which blocks when the collector runs on a thread that is not
+# the Tk thread; entry variables are therefore kept alive for the life of the process.
+_KEEPALIVE: list[tk.Variable] = []
+
+RunCallback = Callable[[RunRequest], None]
 FeedbackCallback = Callable[[int, str, str], None]
+PreviewCallback = Callable[[str, int], None]
 
 
-def _ignore_feedback(log_id: int, rating: str, note: str) -> None:
+def _ignore(*_args: object) -> None:
     return None
 
 
-@dataclass
-class _LastRun:
-    log_id: int
-    segments: list[tuple[str, str]]
-    ts: float
-    rated: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
+def _noop() -> None:
+    return None
 
 
 class Palette:
-    def __init__(self, on_run: RunCallback, on_feedback: FeedbackCallback | None = None) -> None:
+    def __init__(
+        self,
+        on_run: RunCallback,
+        on_feedback: FeedbackCallback | None = None,
+        on_preview: PreviewCallback | None = None,
+        on_cancel_listen: Callable[[], None] | None = None,
+        root: tk.Tk | None = None,
+    ) -> None:
         self.on_run = on_run
-        self.on_feedback: FeedbackCallback = on_feedback or _ignore_feedback
-        self.root = tk.Tk()
+        self.on_feedback: FeedbackCallback = on_feedback or _ignore
+        self.on_preview: PreviewCallback = on_preview or _ignore
+        self.on_cancel_listen: Callable[[], None] = on_cancel_listen or _noop
+        self.model = PaletteModel()
+        self._owns_root = root is None
+        self.root = root or tk.Tk()
         self.root.withdraw()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=BG)
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
-        self._running = False
-        self._awaiting_confirm = False
-        self._awaiting_note = False
-        self._dim_summary = False
-        self._last = ""
-        self._pending_utterance = ""
         self._hide_job: str | None = None
-        self._last_run: _LastRun | None = None
-        self._saved_text = ""
+        self._debounce_job: str | None = None
+        self._programmatic = False
+        self._hidden_for_input = False
+        self._rounded = False
+        families = set(tkfont.families(self.root))
+        family = "Segoe UI Variable Text" if "Segoe UI Variable Text" in families else "Segoe UI"
+        self.fonts = {
+            "ctx": (family, 9),
+            "entry": (family, 20),
+            "body": (family, 11),
+        }
 
-        frame = tk.Frame(self.root, bg=BG, padx=16, pady=14, highlightthickness=1)
-        frame.configure(highlightbackground="#3a3f4b", highlightcolor="#3a3f4b")
-        frame.pack(fill="both", expand=True)
+        self.frame = tk.Frame(self.root, bg=BG, padx=16, pady=12, highlightthickness=1)
+        self.frame.configure(highlightbackground="#3a3f4b", highlightcolor="#3a3f4b")
+        self.frame.pack(fill="both", expand=True)
+
+        ctx = tk.Frame(self.frame, bg=BG)
+        ctx.pack(fill="x")
+        self.ctx_left = tk.Label(ctx, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO])
+        self.ctx_left.pack(side="left")
+        self.ctx_right = tk.Label(ctx, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[WARN])
+        self.ctx_right.pack(side="right")
+
+        self.var = tk.StringVar()
+        _KEEPALIVE.append(self.var)
         self.entry = tk.Entry(
-            frame, font=("Segoe UI", 20), bg=ENTRY_BG, fg=FG, insertbackground=FG,
-            relief="flat", borderwidth=0, highlightthickness=0,
+            self.frame, textvariable=self.var, font=self.fonts["entry"], bg=ENTRY_BG, fg=FG,
+            insertbackground=FG, relief="flat", borderwidth=0, highlightthickness=0,
         )  # fmt: skip
-        self.entry.pack(fill="x", ipady=8)
-        self.status = tk.Text(
-            frame, font=("Segoe UI", 11), bg=BG, fg=FG, height=1, width=1, wrap="word",
+        self.entry.pack(fill="x", ipady=8, pady=(4, 0))
+
+        self.preview_box = self._text_box()
+        self.alt_frame = tk.Frame(self.frame, bg=BG)
+        self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_ALT_ROWS)]
+        self.status_box = self._text_box()
+        self.fb_row = tk.Frame(self.frame, bg=BG)
+        self.fb_saved = tk.Label(
+            self.fb_row, text="", font=self.fonts["body"], bg=BG, fg=COLORS[OK]
+        )
+        self.btn_bad = self._flat_button("Bad", lambda: self.rate("bad"))
+        self.btn_good = self._flat_button("Good", lambda: self.rate("good"))
+
+        self.var.trace_add("write", self._on_var)
+        self.entry.bind("<Return>", self._on_enter)
+        self.entry.bind("<Escape>", self._on_escape)
+        self.entry.bind("<Up>", lambda e: self._history(-1))
+        self.entry.bind("<Down>", lambda e: self._history(1))
+        self.entry.bind("<Tab>", lambda e: self._move_alt(1))
+        self.entry.bind("<Shift-Tab>", lambda e: self._move_alt(-1))
+        self.entry.bind("<ISO_Left_Tab>", lambda e: self._move_alt(-1))
+        for n in range(1, MAX_ALT_ROWS + 1):
+            self.entry.bind(f"<Alt-Key-{n}>", self._alt_binder(n - 1))
+        self.entry.bind("<Control-g>", lambda e: self._key_rate("good"))
+        self.entry.bind("<Control-b>", lambda e: self._key_rate("bad"))
+        self.entry.bind("<Key>", lambda e: self._activity(), add="+")
+        self.root.bind("<<DexWake>>", self._drain)
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<Motion>", lambda e: self._activity())
+        self.root.bind("<Enter>", lambda e: self._activity())
+        self.render()
+
+    def _alt_binder(self, index: int) -> Callable[[object], str]:
+        def handler(_event: object) -> str:
+            return self._pick(index)
+
+        return handler
+
+    # ---- widget factories
+    def _text_box(self) -> tk.Text:
+        box = tk.Text(
+            self.frame, font=self.fonts["body"], bg=BG, fg=FG, height=1, width=1, wrap="word",
             relief="flat", borderwidth=0, highlightthickness=0, state="disabled",
             cursor="arrow", takefocus=0,
         )  # fmt: skip
-        self.status.pack(fill="x", pady=(8, 0))
         for level, color in COLORS.items():
-            self.status.tag_configure(level, foreground=color)
+            box.tag_configure(level, foreground=color)
+        return box
 
-        self.fb_row = tk.Frame(frame, bg=BG)
-        font = ("Segoe UI", 11)
-        self.fb_saved = tk.Label(self.fb_row, text="", font=font, bg=BG, fg=COLORS[OK])
-        self.btn_bad = self._flat_button("Bad", lambda: self.rate("bad"), font)
-        self.btn_good = self._flat_button("Good", lambda: self.rate("good"), font)
-        self.btn_bad.pack(side="right", padx=(10, 0))
-        self.btn_good.pack(side="right")
-        self.fb_saved.pack(side="right")
+    def _alt_row(self, index: int) -> dict[str, Any]:
+        row = tk.Frame(self.alt_frame, bg=BG)
+        font = self.fonts["body"]
+        tag = tk.Label(row, text="", font=font, bg=BG, fg=COLORS[INFO], width=5, anchor="w")
+        dot = tk.Label(row, text="", font=font, bg=BG, fg=COLORS[OK], width=1)
+        label = tk.Label(row, text="", font=font, bg=BG, fg=FG, anchor="w")
+        detail = tk.Label(row, text="", font=font, bg=BG, fg=COLORS[INFO], anchor="w")
+        tag.pack(side="left")
+        dot.pack(side="left")
+        label.pack(side="left")
+        detail.pack(side="left", padx=(8, 0))
+        for widget in (row, tag, dot, label, detail):
+            widget.bind("<Button-1>", self._alt_binder(index))
+        return {"row": row, "tag": tag, "dot": dot, "label": label, "detail": detail}
 
-        self.entry.bind("<Return>", self._on_enter)
-        self.entry.bind("<Escape>", lambda e: self.hide())
-        self.entry.bind("<Up>", self._recall)
-        self.entry.bind("<Key>", self._on_key, add="+")
-        self.entry.bind("<Control-g>", lambda e: self._key_rate("good"))
-        self.entry.bind("<Control-b>", lambda e: self._key_rate("bad"))
-        self.root.bind("<<DexWake>>", self._drain)
-        self.root.bind("<Escape>", lambda e: self.hide())
-        self.root.bind("<Motion>", lambda e: self._cancel_hide(), add="+")
-        self.root.bind("<Enter>", lambda e: self._cancel_hide(), add="+")
-
-    def _flat_button(self, text: str, command: Callable[[], None], font: Any) -> tk.Label:
-        label = tk.Label(self.fb_row, text=text, font=font, bg=BG, fg=COLORS[INFO], cursor="hand2")
+    def _flat_button(self, text: str, command: Callable[[], None]) -> tk.Label:
+        label = tk.Label(
+            self.fb_row, text=text, font=self.fonts["body"], bg=BG, fg=COLORS[INFO], cursor="hand2"
+        )
         label.bind("<Button-1>", lambda e: command())
         label.bind("<Enter>", lambda e: label.configure(fg=FG))
         label.bind("<Leave>", lambda e: label.configure(fg=COLORS[INFO]))
         return label
 
-    # cross-thread
+    # ---- cross-thread
     def post(self, fn: Callable[[], None]) -> None:
         self._queue.put(fn)
         try:
@@ -121,10 +190,120 @@ class Palette:
                 return
             fn()
 
-    # visibility
-    def show(self) -> None:
+    # ---- rendering
+    def render(self) -> PaletteView:
+        view = self.model.view()
+        self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, FG))
+        self.ctx_right.configure(text=view.notice, fg=COLORS.get(view.notice_level, FG))
+        if view.entry_text is not None:
+            self._set_entry(view.entry_text)
+        segments = view.preview or ([(view.hint, INFO)] if view.hint else [])
+        self._fill(self.preview_box, segments, dim=view.preview_dim)
+        self._fill(self.status_box, view.status)
+        self.preview_box.pack_forget()
+        self.alt_frame.pack_forget()
+        self.status_box.pack_forget()
+        self.fb_row.pack_forget()
+        if segments:
+            self.preview_box.pack(fill="x", pady=(8, 0))
+        if view.alts:
+            self.alt_frame.pack(fill="x", pady=(4, 0))
+        for i, parts in enumerate(self.alt_rows):
+            row = parts["row"]
+            if i >= len(view.alts):
+                row.pack_forget()
+                continue
+            alt = view.alts[i]
+            bg = ENTRY_BG if alt.selected else BG
+            row.configure(bg=bg)
+            row.pack(fill="x")
+            parts["tag"].configure(text=alt.kind, bg=bg)
+            parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
+            parts["label"].configure(text=alt.label, bg=bg)
+            detail = alt.detail + ("   remembered" if alt.remembered else "")
+            parts["detail"].configure(text=detail, bg=bg)
+        if view.status:
+            self.status_box.pack(fill="x", pady=(8, 0))
+        if view.feedback != "hidden":
+            self.fb_row.pack(fill="x", pady=(2, 0))
+            for w in (self.btn_good, self.btn_bad, self.fb_saved):
+                w.pack_forget()
+            if view.feedback == "buttons":
+                self.btn_bad.pack(side="right", padx=(10, 0))
+                self.btn_good.pack(side="right")
+            else:
+                self.fb_saved.configure(text=f"Saved: {view.feedback.split(':', 1)[1]}")
+                self.fb_saved.pack(side="right")
+        self._resize()
+        return view
+
+    def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> None:
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        for text, level in segments:
+            box.insert("end", text, "info" if dim else level)
+        chars = sum(len(t) for t, _ in segments)
+        lines = max(1, -(-chars // CHARS_PER_LINE)) if segments else 1
+        box.configure(height=min(lines, 3 if box is self.status_box else 2), state="disabled")
+
+    def _resize(self) -> None:
+        self.root.update_idletasks()
+        self.root.geometry(f"{WIDTH}x{self.root.winfo_reqheight()}")
+
+    def _set_entry(self, text: str) -> None:
+        self._programmatic = True
+        try:
+            self.var.set(text)
+            self.entry.icursor("end")
+        finally:
+            self._programmatic = False
+
+    # test/inspection helpers
+    def rendered_alts(self) -> list[tuple[str, str, str, bool]]:
+        out = []
+        for parts in self.alt_rows:
+            if parts["row"].winfo_manager():
+                out.append(
+                    (
+                        str(parts["tag"].cget("text")),
+                        str(parts["label"].cget("text")),
+                        str(parts["detail"].cget("text")),
+                        str(parts["row"].cget("bg")) == ENTRY_BG,
+                    )
+                )
+        return out
+
+    def rendered_preview(self) -> str:
+        return (
+            str(self.preview_box.get("1.0", "end")).strip()
+            if self.preview_box.winfo_manager()
+            else ""
+        )
+
+    def rendered_status(self) -> str:
+        return (
+            str(self.status_box.get("1.0", "end")).strip()
+            if self.status_box.winfo_manager()
+            else ""
+        )
+
+    # ---- visibility
+    def show(
+        self,
+        origin_label: str | None = None,
+        notice: str | None = None,
+        history: list[str] | None = None,
+    ) -> None:
         self._cancel_hide()
-        self._show_recent_run_or_clear()
+        self.model.on_show(
+            self.model.origin_label if origin_label is None else origin_label,
+            self.model.notice if notice is None else notice,
+            self.model.history if history is None else history,
+        )
+        self.render()
+        self._present()
+
+    def _present(self) -> None:
         self.root.update_idletasks()
         height = self.root.winfo_reqheight()
         x = (self.root.winfo_screenwidth() - WIDTH) // 2
@@ -133,7 +312,25 @@ class Palette:
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
+        self._round_corners()
         self._grab_focus()
+
+    def _round_corners(self) -> None:
+        if self._rounded or sys.platform != "win32":
+            return
+        self._rounded = True
+        try:
+            import ctypes
+
+            from dex.adapters import winutil
+
+            hwnd = winutil.tk_toplevel_hwnd(self.root.winfo_id())
+            pref = ctypes.c_int(DWMWCP_ROUND)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+            )
+        except Exception:
+            pass
 
     def _grab_focus(self) -> None:
         if sys.platform == "win32":
@@ -148,184 +345,144 @@ class Palette:
 
     def hide(self) -> None:
         self._cancel_hide()
-        self._awaiting_confirm = False
-        self._awaiting_note = False
+        self._cancel_debounce()
         self.root.withdraw()
+
+    def hide_for_input(self) -> None:
+        """Get out of the way so the target window can receive typed input."""
+        self._hidden_for_input = True
+        self.hide()
 
     def _cancel_hide(self) -> None:
         if self._hide_job is not None:
             self.root.after_cancel(self._hide_job)
             self._hide_job = None
 
-    # content
-    def set_text(self, text: str) -> None:
-        self.entry.delete(0, "end")
-        self.entry.insert(0, text)
+    def _cancel_debounce(self) -> None:
+        if self._debounce_job is not None:
+            self.root.after_cancel(self._debounce_job)
+            self._debounce_job = None
 
-    def get_text(self) -> str:
-        return self.entry.get().strip()
-
-    def set_segments(self, segments: list[tuple[str, str]]) -> None:
-        self.status.configure(state="normal")
-        self.status.delete("1.0", "end")
-        for i, (text, level) in enumerate(segments):
-            self.status.insert("end", ("  " if i else "") + text, level)
-        chars = sum(len(t) + 2 for t, _ in segments)
-        lines = -(-chars // CHARS_PER_LINE) if segments else 1
-        self.status.configure(height=max(1, min(3, lines)), state="disabled")
-        self._resize()
-
-    def _resize(self) -> None:
-        self.root.update_idletasks()
-        self.root.geometry(f"{WIDTH}x{self.root.winfo_reqheight()}")
-
-    def set_status(self, text: str, level: str = INFO) -> None:
-        self.set_segments([(text, level)] if text else [])
-
-    # feedback row
-    def _show_buttons(self) -> None:
-        self._saved_text = ""
-        self.fb_saved.configure(text="")
-        self.btn_good.pack_forget()
-        self.btn_bad.pack_forget()
-        self.btn_bad.pack(side="right", padx=(10, 0))
-        self.btn_good.pack(side="right")
-        if not self.fb_row.winfo_ismapped():
-            self.fb_row.pack(fill="x", pady=(2, 0))
-        self._resize()
-
-    def _show_saved(self, text: str) -> None:
-        self._saved_text = text
-        self.btn_good.pack_forget()
-        self.btn_bad.pack_forget()
-        self.fb_saved.configure(text=text, fg=COLORS[OK])
-        self.fb_row.pack(fill="x", pady=(2, 0))
-        self._resize()
-
-    def _hide_feedback_row(self) -> None:
-        self._saved_text = ""
-        self.fb_row.pack_forget()
-        self._resize()
-
-    @property
-    def feedback_state(self) -> dict[str, Any]:
-        return {
-            "buttons": self.btn_good.winfo_manager() != "",
-            "saved": self._saved_text,
-            "row": self.fb_row.winfo_manager() != "",
-            "awaiting_note": self._awaiting_note,
-            "dim_summary": self._dim_summary,
-            "log_id": self._last_run.log_id if self._last_run else None,
-            "rated": self._last_run.rated if self._last_run else None,
-        }
-
-    def rate(self, rating: str) -> None:
-        run = self._last_run
-        if run is None or run.log_id <= 0 or self._running or run.rated is not None:
-            return
+    def _arm_hide(self) -> None:
         self._cancel_hide()
-        run.rated = rating
-        self._dim_summary = False
-        self.on_feedback(run.log_id, rating, "")
-        self._show_saved(f"Saved: {rating}")
-        if rating == "good":
-            self._hide_job = self.root.after(GOOD_HIDE_MS, self.hide)
-            return
-        self._awaiting_note = True
-        self.set_text("")
-        self.set_status(NOTE_PROMPT, INFO)
-        self.entry.focus_set()
+        ms = self.model.should_autohide_ms()
+        if ms is not None:
+            self._hide_job = self.root.after(ms, self.hide)
 
-    def _key_rate(self, rating: str) -> str:
-        if self._last_run is not None and self._last_run.rated is None and not self._awaiting_note:
-            self.rate(rating)
-        return "break"
-
-    def _show_recent_run_or_clear(self) -> None:
-        run = self._last_run
-        fresh = run is not None and time.time() - run.ts < RECENT_RUN_S
-        if run is not None and fresh and run.rated is None and run.log_id > 0 and not self._running:
-            self._dim_summary = True
-            self.set_segments([(text, INFO) for text, _ in run.segments])
-            self._show_buttons()
-            return
-        self._dim_summary = False
-        if not self._running:
-            self.set_status("")
-            self._hide_feedback_row()
-
-    # behaviour
-    def _on_key(self, event: Any) -> None:
-        if event.keysym not in ("Return", "Escape", "Up") and self._awaiting_confirm:
-            self._awaiting_confirm = False
-        printable = bool(event.char) and event.char.isprintable() and not (event.state & 0x4)
-        if printable and self._dim_summary:
-            self._dim_summary = False
-            self._last_run = None
-            self.set_status("")
-            self._hide_feedback_row()
+    def _activity(self) -> None:
+        self.model.on_activity()
         self._cancel_hide()
 
-    def _recall(self, _event: object) -> str:
-        if self._last:
-            self.set_text(self._last)
-            self.entry.icursor("end")
+    # ---- input handlers
+    def _on_var(self, *_args: object) -> None:
+        if self._programmatic:
+            return
+        seq = self.model.on_text(self.var.get())
+        self._cancel_hide()
+        self.render()
+        self._schedule_preview(seq)
+
+    def _schedule_preview(self, seq: int) -> None:
+        self._cancel_debounce()
+        if self.model.wants_preview():
+            self._debounce_job = self.root.after(DEBOUNCE_MS, lambda: self._fire_preview(seq))
+
+    def _fire_preview(self, seq: int) -> None:
+        self._debounce_job = None
+        if seq == self.model.seq and self.model.wants_preview():
+            self.on_preview(self.model.text, seq)
+
+    def on_preview_result(self, seq: int, preview: Preview) -> None:
+        if self.model.on_preview(seq, preview):
+            self.render()
+
+    def _history(self, direction: int) -> str:
+        seq = self.model.history_prev() if direction < 0 else self.model.history_next()
+        if seq is not None:
+            self.render()
+            self._schedule_preview(seq)
         return "break"
 
-    def _on_enter(self, _event: object) -> str:
-        if self._awaiting_note:
-            note = self.get_text()
-            run = self._last_run
-            if note and run is not None:
-                self.on_feedback(run.log_id, "bad", note)
-            self.set_text("")
+    def _move_alt(self, delta: int) -> str:
+        self.model.move_alt(delta)
+        self.render()
+        return "break"
+
+    def _pick(self, index: int) -> str:
+        self.model.pick_alt(index)
+        self.render()
+        return "break"
+
+    def _on_enter(self, _event: object = None) -> str:
+        req = self.model.submit()
+        self._cancel_debounce()
+        if isinstance(req, RunRequest):
+            self._cancel_hide()
+            self.render()
+            self.on_run(req)
+        elif isinstance(req, NoteRequest):
+            if req.note and req.log_id:
+                self.on_feedback(req.log_id, "bad", req.note)
             self.hide()
-            return "break"
-        if self._running:
-            return "break"
-        if self._awaiting_confirm:
-            self._awaiting_confirm = False
-            self._start(self._pending_utterance, True)
-            return "break"
-        text = self.get_text()
-        if text:
-            self._start(text, False)
         return "break"
 
     def submit(self) -> None:
         self._on_enter(None)
 
-    def _start(self, utterance: str, confirm: bool) -> None:
-        self._running = True
-        self._pending_utterance = utterance
-        self._last = utterance
-        self._last_run = None
-        self._dim_summary = False
-        self._hide_feedback_row()
-        self.set_status("\u2026", INFO)
-        self.on_run(utterance, confirm)
+    def _on_escape(self, _event: object = None) -> str:
+        action = self.model.on_escape()
+        if action == "cancel_listen":
+            self.on_cancel_listen()
+        self.hide()
+        return "break"
 
+    def _key_rate(self, rating: str) -> str:
+        self.rate(rating)
+        return "break"
+
+    def rate(self, rating: str) -> None:
+        req: FeedbackRequest | None = self.model.rate(rating)
+        if req is None:
+            return
+        self.on_feedback(req.log_id, req.rating, req.note)
+        self.render()
+        self._arm_hide()
+        if req.rating == "bad":
+            self.entry.focus_set()
+
+    # ---- results from the daemon
     def show_result(self, result: RunResult) -> None:
-        self._running = False
-        segments = format_result(result)
-        self.set_segments(segments)
-        self._last_run = _LastRun(result.log_id, segments, time.time())
-        if result.log_id > 0:
-            self._show_buttons()
-        else:
-            self._hide_feedback_row()
-        if result.needs_confirm and not result.ok:
-            self._awaiting_confirm = True
-        elif result.ok:
-            self._hide_job = self.root.after(HIDE_AFTER_MS, self.hide)
+        reshow = self._hidden_for_input
+        self._hidden_for_input = False
+        self.model.on_result(result)
+        self.render()
+        if reshow and not result.ok:
+            self._present()  # input failed or needs attention: bring the result back
+        if not reshow:
+            self._arm_hide()
 
     def show_error(self, message: str) -> None:
-        self._running = False
-        self.set_status(f"\u2717 {message}", FAIL)
+        self.model.on_error(message)
+        self.render()
 
-    def notice(self, text: str, level: str = INFO) -> None:
+    def set_listening(self, on: bool) -> None:
+        self.model.set_listening(on)
+        self.render()
+
+    def set_text(self, text: str) -> None:
+        self._set_entry(text)
+        seq = self.model.on_text(text)
+        self.render()
+        self._schedule_preview(seq)
+
+    def get_text(self) -> str:
+        return self.model.text
+
+    def notice_text(self, text: str, level: str = INFO) -> None:
         self.show()
-        self.set_status(text, level)
+        self.model.status_segments = [(text, level)]
+        self.model._showing_result = True
+        self.render()
 
     def mainloop(self) -> None:
         self.root.mainloop()
@@ -334,7 +491,14 @@ class Palette:
         self.root.quit()
 
     def destroy(self) -> None:
+        self._cancel_hide()
+        self._cancel_debounce()
         try:
-            self.root.destroy()
+            if self._owns_root:
+                self.root.destroy()
+            else:
+                self.frame.destroy()
+                for seq in ("<<DexWake>>", "<Escape>", "<Motion>", "<Enter>"):
+                    self.root.unbind(seq)
         except tk.TclError:
             pass

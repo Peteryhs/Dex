@@ -15,6 +15,7 @@ from dex.env import scrub_environ
 if TYPE_CHECKING:
     from dex.engine import DexEngine
     from dex.storage.db import Database
+    from dex.types import WindowRef
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_CONFIRM = 0, 1, 2, 3
 
@@ -26,6 +27,7 @@ def build_engine(config: Config, db: Database) -> DexEngine:
     from dex.adapters.files_os import OsFiles
     from dex.adapters.os_apps import PsutilProcessAdapter, make_app_adapter
     from dex.adapters.system_win import make_system_adapter
+    from dex.adapters.ui_win import make_ui_adapter
     from dex.engine import DexEngine
     from dex.nlp.embeddings import load_embedder
 
@@ -43,6 +45,7 @@ def build_engine(config: Config, db: Database) -> DexEngine:
         load_embedder(config),
         make_system_adapter(),
         OsFiles(config),
+        make_ui_adapter(),
     )
 
 
@@ -52,27 +55,14 @@ def _format(result: dict[str, Any]) -> str:
     for err in plan["errors"]:
         lines.append(f"  error: {err}")
     results = result.get("results", [])
+    from dex.ui.format import describe, step_from_dict
+
     for i, step in enumerate(plan["steps"]):
-        target = (
-            step.get("url")
-            or step.get("app")
-            or step.get("name")
-            or step.get("agent")
-            or step.get("query")
-        )
-        extra = ""
-        if step["kind"] == "agent_send":
-            extra = f" payload={step['payload']!r}"
-        if step["kind"] == "proc_kill" and step.get("force"):
-            extra = " force"
-        if step.get("context"):
-            extra += f" context={step['context']} container={step['container_id']}"
-        if step.get("needs_confirm"):
-            extra += " [needs confirm]"
+        extra = " [needs confirm]" if step.get("needs_confirm") else ""
         status = ""
         if i < len(results):
             status = "  ok" if results[i]["ok"] else f"  FAILED: {results[i]['detail']}"
-        lines.append(f"  {i + 1}. {step['kind']}({target}){extra}{status}")
+        lines.append(f"  {i + 1}. {describe(step_from_dict(step))}{extra}{status}")
         for w in step.get("warnings", []):
             lines.append(f"     warning: {w}")
         if i < len(results) and results[i].get("warning"):
@@ -90,14 +80,25 @@ class Runner:
         self._engine: DexEngine | None = None
         self._noted = False
 
-    def run(self, utterance: str, dry_run: bool, confirm: bool) -> dict[str, Any]:
+    def run(
+        self,
+        utterance: str,
+        dry_run: bool,
+        confirm: bool,
+        origin: WindowRef | None = None,
+    ) -> dict[str, Any]:
         from dex.client import DaemonUnavailable, call_daemon
 
         try:
             res: dict[str, Any] = call_daemon(
                 self.config,
                 "dex.run",
-                {"utterance": utterance, "dry_run": dry_run, "confirm": confirm},
+                {
+                    "utterance": utterance,
+                    "dry_run": dry_run,
+                    "confirm": confirm,
+                    "origin": origin.to_dict() if origin else None,
+                },
             )
             res.setdefault("served_by", "daemon")
             return res
@@ -110,7 +111,9 @@ class Runner:
             from dex.storage.db import Database
 
             self._engine = build_engine(self.config, Database(self.config.db_path))
-        result = asyncio.run(self._engine.run(utterance, dry_run=dry_run, confirm=confirm))
+        result = asyncio.run(
+            self._engine.run(utterance, dry_run=dry_run, confirm=confirm, origin=origin)
+        )
         out = result.to_dict()
         out["served_by"] = "in-process"
         out["pid"] = os.getpid()
@@ -125,7 +128,12 @@ def _exit_code(result: dict[str, Any]) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    result = Runner(config).run(args.utterance, args.dry_run, args.yes)
+    origin = None
+    if args.here:
+        from dex.adapters.ui_win import make_ui_adapter
+
+        origin = make_ui_adapter().foreground()
+    result = Runner(config).run(args.utterance, args.dry_run, args.yes, origin)
     print(json.dumps(result, indent=2) if args.json else _format(result))
     return _exit_code(result)
 
@@ -270,6 +278,33 @@ def _feedback_add(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_choices(args: argparse.Namespace) -> int:
+    from dex.storage.db import Database
+
+    db = Database(load_config(args.config).db_path)
+    action = args.ch_command
+    if action == "clear":
+        if not args.yes:
+            print("this forgets every remembered choice; re-run with --yes", file=sys.stderr)
+            return EXIT_USAGE
+        print(f"forgot {db.choices_clear()} choice(s)")
+        return EXIT_OK
+    if action == "forget":
+        query = " ".join(args.query.lower().split())
+        n = db.delete_choice(query)
+        print(f"forgot {n} choice(s) for {query!r}" if n else f"no choice stored for {query!r}")
+        return EXIT_OK if n else EXIT_FAILED
+    rows = db.choices_list()
+    if args.json:
+        print(json.dumps([vars(r) for r in rows], indent=2))
+    elif not rows:
+        print("no remembered choices")
+    else:
+        for r in rows:
+            print(f"{r.query!r:32} -> {r.value}  (x{r.count})")
+    return EXIT_OK
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from dex.doctor import run_doctor
 
@@ -319,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--yes", action="store_true", help="confirm novel-URL opens")
     run.add_argument("--json", action="store_true")
+    run.add_argument("--here", action="store_true", help="use the current foreground window")
     run.set_defaults(func=_cmd_run)
 
     sub.add_parser("repl", help="interactive prompt").set_defaults(func=_cmd_repl)
@@ -358,6 +394,17 @@ def build_parser() -> argparse.ArgumentParser:
     clear = fb_sub.add_parser("clear", help="delete all feedback")
     clear.add_argument("--yes", action="store_true")
     clear.set_defaults(func=_cmd_feedback)
+    ch = sub.add_parser("choices", help="remembered picks for ambiguous targets")
+    ch_sub = ch.add_subparsers(dest="ch_command", required=True)
+    ch_list = ch_sub.add_parser("list", help="show remembered choices")
+    ch_list.add_argument("--json", action="store_true")
+    ch_list.set_defaults(func=_cmd_choices)
+    ch_forget = ch_sub.add_parser("forget", help="forget the choice for one query")
+    ch_forget.add_argument("query")
+    ch_forget.set_defaults(func=_cmd_choices)
+    ch_clear = ch_sub.add_parser("clear", help="forget every choice")
+    ch_clear.add_argument("--yes", action="store_true")
+    ch_clear.set_defaults(func=_cmd_choices)
     sub.add_parser("init", help="create a dex.toml from the example").set_defaults(func=_cmd_init)
     return parser
 

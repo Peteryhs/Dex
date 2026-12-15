@@ -128,7 +128,10 @@ def test_plans_for_file_requests(config: Config, db: Database) -> None:
         assert plan.errors == [], (text, plan.errors)
         step = plan.steps[0]
         assert (step.kind, step.path) == (StepKind.FILE_OPEN, HIT.path), text
-        assert step.alternatives == [OLD.path]
+        assert [(a.value, a.chosen) for a in step.alternatives] == [
+            (HIT.path, True),
+            (OLD.path, False),
+        ]
         assert files.calls == [call], text
 
 

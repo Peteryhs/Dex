@@ -4,6 +4,7 @@ anywhere; every function raises RuntimeError off Windows."""
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -62,18 +63,21 @@ def list_windows() -> list[WindowInfo]:
 
     user32 = _user32()
     found: list[WindowInfo] = []
+    own_pid = os.getpid()
     proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def callback(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
             return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own_pid:
+            return True  # asking our own windows for text can deadlock against the UI thread
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         found.append(WindowInfo(int(hwnd), buf.value, int(pid.value)))
         return True
 
@@ -201,3 +205,18 @@ def post_close(hwnd: int) -> bool:
     user32 = _user32()
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+
+
+def get_foreground() -> WindowInfo | None:
+    from ctypes import wintypes
+
+    user32 = _user32()
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    length = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(max(length, 0) + 1)
+    user32.GetWindowTextW(hwnd, buf, len(buf))
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return WindowInfo(int(hwnd), buf.value, int(pid.value))

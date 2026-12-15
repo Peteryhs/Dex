@@ -99,6 +99,42 @@ after a command when the history file changed.
   and hand `uv run dex feedback export --bad -o bad.md` to a developer: it has the plan,
   per-step results and the decision trace.
 
+## The palette
+
+Type and the palette shows what Dex is about to do, before you press Enter:
+
+- The top line says which window Dex will act on (the one you summoned it from) and warns when
+  something is degraded ("browser extension offline").
+- Under the entry is the plan, for example `open learn.uwaterloo.ca [School] › click "math 117"`.
+  A trailing `?` means "my best lexical guess; the full run may do better".
+- When a name is ambiguous (an app and a website, several files) the options appear as rows.
+  **Tab** / **Shift+Tab** move the selection, **Alt+1..5** pick one, **Enter** runs the
+  selected one. A dot marks the default; "remembered" means you picked it before.
+- Dex remembers the pick once the command succeeds. `uv run dex choices list` shows what it
+  has learned, `dex choices forget "gemini"` drops one, `dex choices clear --yes` drops all.
+- **Up** / **Down** step through your recent commands. **Esc** hides the palette (and cancels
+  dictation if you were speaking). **Ctrl+G** / **Ctrl+B** rate the last run.
+
+## In-app input
+
+Dex acts on the window that had the focus when you pressed the hotkey (the origin), so
+summon it from the app you want to control.
+
+- Typing: "type hello world", "open hermes and type hello and press enter". Typing swallows
+  the rest of the sentence, except a trailing "press <key>" or "send"/"submit": "type pull and
+  push the branch" types all of it.
+- Keys: "press control k", "press alt f four", "press page down"; whole phrases such as
+  "copy", "paste", "select all", "save", "new tab", "go back", "reload", "scroll down".
+  Add your own under `[keys]`.
+- Clicking: "click send", "click chats in hermes" (works in native apps through UI
+  Automation, and in web pages through the extension). Numbers must match: "click math 117"
+  never clicks "MATH 115".
+- Windows: "close this" (asks the window to close), "minimize", "maximize", "restore",
+  "snap this to the left", "snap spotify right", "kill this" / "force kill this".
+- Dex can't send input to programs running as administrator. Turn the whole feature off with
+  `[input] enabled = false`.
+- `uv run dex run "type hi" --here --dry-run` plans against the current foreground window.
+
 ## Troubleshooting
 
 **Extension not connected.** Check `dex doctor`. The daemon must be running. The token in

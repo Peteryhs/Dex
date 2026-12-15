@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from dex.adapters.base import (
@@ -14,24 +15,56 @@ from dex.adapters.base import (
     FileAdapter,
     ProcessAdapter,
     SystemAdapter,
+    UiAdapter,
+    WindowAction,
 )
-from dex.adapters.null import NullFiles, NullSystem
+from dex.adapters.null import NullFiles, NullSystem, NullUi
 from dex.adapters.url_resolver import UrlResolver
 from dex.config import Config
 from dex.nlp import ax_ranker
-from dex.nlp.router import Router, Session, active_from_step
+from dex.nlp.router import NOTHING_FOCUSED, Router, Session, active_from_step
 from dex.storage.db import Database
-from dex.types import Plan, RunResult, Step, StepKind, StepResult
+from dex.types import (
+    AxNode,
+    Plan,
+    Preview,
+    RunResult,
+    Step,
+    StepKind,
+    StepResult,
+    WindowRef,
+)
+from dex.ui.format import preview_step
 from dex.version import version_string
 
 if TYPE_CHECKING:
     from dex.nlp.embeddings import Embedder
 
 POLL_INTERVAL_S = 0.25
+FOCUS_RETRY_S = 0.5
+MAX_PREVIEW_ALTERNATIVES = 5
+UI_KINDS = {
+    StepKind.UI_TYPE,
+    StepKind.UI_KEYS,
+    StepKind.UI_CLICK,
+    StepKind.PAGE_CLICK,
+    StepKind.WINDOW,
+}
 
 
 def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
+
+
+@dataclass
+class _Surface:
+    """Where in-app input goes during one run: starts as the origin window."""
+
+    win: WindowRef | None = None
+    browser: bool = False
+    changed: bool = False
+    launched: bool = False
+    app: str = ""
 
 
 class DexEngine:
@@ -46,6 +79,7 @@ class DexEngine:
         embedder: Embedder | None = None,
         system: SystemAdapter | None = None,
         files: FileAdapter | None = None,
+        ui: UiAdapter | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -56,19 +90,59 @@ class DexEngine:
         self.embedder = embedder
         self.system: SystemAdapter = system or NullSystem()
         self.files: FileAdapter = files or NullFiles()
+        self.ui: UiAdapter = ui or NullUi()
+        self.on_input_start: Callable[[], None] | None = None
+        self._surface = _Surface()
+        self._origin: WindowRef | None = None
+        self._ui_ahead = False
+        self._input_started = False
+        self._runtime_trace: list[dict[str, Any]] = []
         self.resolver = UrlResolver(config, db, embedder)
         self.router = Router(config, db, apps, self.resolver, embedder, self.files)
         self.session = Session()
         self.poll_interval_s = POLL_INTERVAL_S
         self._last_context: tuple[str | None, str | None] = (None, None)
 
-    def plan(self, utterance: str) -> Plan:
+    def plan(
+        self,
+        utterance: str,
+        origin: WindowRef | None = None,
+        picks: dict[str, str] | None = None,
+    ) -> Plan:
         self.db.validate_cache()
-        return self.router.plan(utterance, self.session)
+        return self.router.plan(utterance, self.session, origin, picks)
 
-    async def run(self, utterance: str, dry_run: bool = False, confirm: bool = False) -> RunResult:
+    def preview(self, utterance: str, origin: WindowRef | None = None) -> Preview:
+        """Cheap, side-effect-free plan for the palette: no embedder, no DB writes, no log row,
+        no app-index refresh. Weak-history queries return the best lexical candidate marked
+        tentative."""
+        self.db.validate_cache()
+        plan = self.router.plan(utterance, self.session, origin, None, preview=True)
+        out = Preview(
+            steps=[preview_step(s) for s in plan.steps],
+            errors=list(plan.errors),
+            needs_confirm=any(s.needs_confirm for s in plan.steps),
+        )
+        for index, step in enumerate(plan.steps):
+            if len(step.alternatives) > 1:
+                out.alternatives = step.alternatives[:MAX_PREVIEW_ALTERNATIVES]
+                out.alt_clause = index
+                out.alt_key = step.alt_key
+                break
+        return out
+
+    async def run(
+        self,
+        utterance: str,
+        dry_run: bool = False,
+        confirm: bool = False,
+        origin: WindowRef | None = None,
+        picks: dict[str, str] | None = None,
+    ) -> RunResult:
         start = time.perf_counter()
-        plan = self.plan(utterance)
+        plan = self.plan(utterance, origin, picks)
+        self._origin = origin
+        self._runtime_trace = []
         result = RunResult(plan=plan)
         if plan.errors or not plan.steps:
             if not plan.errors:
@@ -83,6 +157,7 @@ class DexEngine:
         else:
             await self._execute(plan, result, confirm)
         result.ms = (time.perf_counter() - start) * 1000
+        plan.trace.extend(self._runtime_trace)
         plan_dict = plan.to_dict()
         trace = plan_dict.pop("trace", [])
         result.log_id = self.db.add_log(
@@ -104,7 +179,10 @@ class DexEngine:
 
     async def _execute(self, plan: Plan, result: RunResult, confirm: bool) -> None:
         ok = True
-        for step in plan.steps:
+        self._input_started = False
+        self._surface = self._initial_surface()
+        for index, step in enumerate(plan.steps):
+            self._ui_ahead = any(s.kind in UI_KINDS for s in plan.steps[index + 1 :])
             if step.kind is StepKind.URL_OPEN and step.needs_confirm and not confirm:
                 result.needs_confirm = True
                 ok = False
@@ -115,6 +193,8 @@ class DexEngine:
                 ok = False
                 break
             self.session.active_target = active_from_step(step, self.session.active_target)
+            if step.pick_value and step.alt_key:
+                self.db.set_choice(step.alt_key, "target", step.pick_value)
         result.ok = ok
 
     async def _step(self, step: Step) -> StepResult:
@@ -125,7 +205,7 @@ class DexEngine:
                 StepKind.APP_FOCUS: self._app_focus,
                 StepKind.URL_OPEN: self._url_open,
                 StepKind.PAGE_GOTO: self._page_goto,
-                StepKind.PAGE_CLICK: self._page_click,
+                StepKind.PAGE_CLICK: self._click,
                 StepKind.PROC_KILL: self._proc_kill,
                 StepKind.PROC_CLOSE: self._proc_close,
                 StepKind.PROC_RESTART: self._proc_restart,
@@ -133,6 +213,10 @@ class DexEngine:
                 StepKind.AGENT_FOCUS: self._agent_focus,
                 StepKind.AGENT_SEND: self._agent_send,
                 StepKind.SYSTEM: self._system,
+                StepKind.UI_TYPE: self._ui_type,
+                StepKind.UI_KEYS: self._ui_keys,
+                StepKind.UI_CLICK: self._click,
+                StepKind.WINDOW: self._window,
                 StepKind.FILE_OPEN: self._file_open,
                 StepKind.FILE_REVEAL: self._file_reveal,
                 StepKind.FOLDER_OPEN: self._file_open,
@@ -149,12 +233,16 @@ class DexEngine:
         running = {n.casefold() for n in await asyncio.to_thread(self.apps.running_names)}
         if step.app.casefold() in running:
             if await asyncio.to_thread(self.apps.focus, step.app):
+                await self._track_app(step.app, launched=False)
                 return StepResult(True, f"{step.app} already running; focused")
         res = await asyncio.to_thread(self.apps.launch, step.app)
+        if res.ok:
+            await self._track_app(step.app, launched=True)
         return StepResult(res.ok, res.detail or f"launched {step.app}")
 
     async def _app_focus(self, step: Step) -> StepResult:
         if await asyncio.to_thread(self.apps.focus, step.app):
+            await self._track_app(step.app, launched=False)
             return StepResult(True, f"focused {step.app}")
         return StepResult(False, f"{step.app} is not running")
 
@@ -164,13 +252,24 @@ class DexEngine:
             self.session.last_tab_id = res.tab_id
             self.session.last_host = res.host or _host(step.url)
             self._last_context = (step.context, step.container_id)
+            await self._track_browser()
         return StepResult(res.ok, res.detail or f"opened {step.url}", res.warning)
 
-    async def _wait_for_node(self, query: str) -> ax_ranker.Ranked | None:
-        deadline = time.monotonic() + self.config.browser.page_wait_s
+    async def _wait_for_node(
+        self, query: str, timeout: float | None = None
+    ) -> ax_ranker.Ranked | None:
+        async def snap() -> list[AxNode]:
+            return await self.browser.snapshot(self.session.last_tab_id)
+
+        return await self._settled(snap, query, timeout or self.config.browser.page_wait_s)
+
+    async def _settled(
+        self, snapshot: Callable[[], Awaitable[list[AxNode]]], query: str, timeout: float
+    ) -> ax_ranker.Ranked | None:
+        deadline = time.monotonic() + timeout
         last: ax_ranker.Ranked | None = None
         while True:
-            nodes = await self.browser.snapshot(self.session.last_tab_id)
+            nodes = await snapshot()
             hit = ax_ranker.best(query, nodes, self.embedder)
             if hit is not None and last is not None and hit.node.name == last.node.name:
                 return hit
@@ -208,17 +307,11 @@ class DexEngine:
             warning + (res.warning or "falling back to history"),
         )
 
-    async def _page_click(self, step: Step) -> StepResult:
-        if not self.browser.connected:
-            return StepResult(False, "browser extension not connected")
-        hit = await self._wait_for_node(step.query)
-        if hit is None:
-            return StepResult(False, f"no element matching '{step.query}'")
-        ok = await self.browser.click(self.session.last_tab_id, hit.node.id)
-        return StepResult(ok, f"clicked '{hit.node.name}'")
-
     async def _proc_kill(self, step: Step) -> StepResult:
-        res = await asyncio.to_thread(self.procs.kill, step.name, step.force)
+        if step.pid:
+            res = await asyncio.to_thread(self.procs.kill_pid, step.pid, step.force)
+        else:
+            res = await asyncio.to_thread(self.procs.kill, step.name, step.force)
         return StepResult(res.ok, res.detail or f"killed {step.name}")
 
     async def _proc_close(self, step: Step) -> StepResult:
@@ -226,7 +319,10 @@ class DexEngine:
         return StepResult(res.ok, res.detail or f"closed {step.name}")
 
     async def _proc_restart(self, step: Step) -> StepResult:
-        res = await asyncio.to_thread(self.procs.restart, step.name)
+        if step.pid:
+            res = await asyncio.to_thread(self.procs.restart_pid, step.pid)
+        else:
+            res = await asyncio.to_thread(self.procs.restart, step.name)
         return StepResult(res.ok, res.detail or f"restarted {step.name}")
 
     def _agent(self, name: str) -> AgentAdapter | None:
@@ -235,11 +331,14 @@ class DexEngine:
     async def _agent_open(self, step: Step) -> StepResult:
         agent = self._agent(step.agent)
         if agent is not None and await asyncio.to_thread(agent.focus):
+            await self._track_agent(step.agent, launched=False)
             return StepResult(True, f"focused {step.agent}")
         cfg = self.config.agents.get(step.agent)
         if cfg is None or not cfg.app:
             return StepResult(False, f"{step.agent} has no window and no app configured")
         res = await asyncio.to_thread(self.apps.launch, cfg.app)
+        if res.ok:
+            await self._track_agent(step.agent, launched=True)
         return StepResult(res.ok, res.detail or f"launched {cfg.app}")
 
     async def _agent_focus(self, step: Step) -> StepResult:
@@ -247,6 +346,7 @@ class DexEngine:
         if agent is None:
             return StepResult(False, f"agent '{step.agent}' is not available")
         if await asyncio.to_thread(agent.focus):
+            await self._track_agent(step.agent, launched=False)
             return StepResult(True, f"focused {step.agent}")
         return StepResult(True, f"{step.agent} has no window to focus", "agent window not found")
 
@@ -281,3 +381,165 @@ class DexEngine:
     async def _file_reveal(self, step: Step) -> StepResult:
         res = await asyncio.to_thread(self.files.reveal, step.path)
         return StepResult(res.ok, res.detail or f"revealed {step.path}")
+
+    # ---- in-app input
+    def _initial_surface(self) -> _Surface:
+        if self._origin is not None:
+            return _Surface(win=self._origin, browser=self._is_browser_window(self._origin))
+        if self.session.last_host:
+            return _Surface(browser=True)
+        return _Surface()
+
+    def _browser_process(self) -> str:
+        app = self.config.browser_app()
+        return (app.process if app and app.process else self.config.browser.name).lower()
+
+    def _is_browser_window(self, win: WindowRef) -> bool:
+        return win.process.lower().removesuffix(".exe") == self._browser_process()
+
+    def _app_process(self, app: str) -> str:
+        key = " ".join(app.lower().split())
+        for name, cfg in self.config.apps.items():
+            if key in {" ".join(a.lower().split()) for a in (name, *cfg.aliases)} and cfg.process:
+                return cfg.process.lower()
+        return key
+
+    async def _track_app(self, app: str, launched: bool) -> None:
+        if not self._ui_ahead or not self.config.input.enabled:
+            self._surface = _Surface(changed=True, launched=launched, app=app)
+            return
+        wait = self.config.input.window_wait_s if launched else 2.0
+        process = self._app_process(app)
+        win = await asyncio.to_thread(self.ui.wait_window, process, app, wait)
+        is_browser = process == self._browser_process()
+        self._surface = _Surface(win, is_browser, True, launched, app)
+
+    async def _track_agent(self, agent: str, launched: bool) -> None:
+        cfg = self.config.agents.get(agent)
+        title = (cfg.window if cfg and cfg.window else agent) or agent
+        if not self._ui_ahead or not self.config.input.enabled:
+            self._surface = _Surface(changed=True, launched=launched, app=agent)
+            return
+        wait = self.config.input.window_wait_s if launched else 2.0
+        win = await asyncio.to_thread(self.ui.wait_window, "", title, wait)
+        self._surface = _Surface(win, False, True, launched, agent)
+
+    async def _track_browser(self) -> None:
+        if not self._ui_ahead or not self.config.input.enabled:
+            self._surface = _Surface(browser=True, changed=True)
+            return
+        win = await asyncio.to_thread(
+            self.ui.wait_window, self._browser_process(), "", self.config.input.window_wait_s
+        )
+        self._surface = _Surface(win, True, True, False, self.config.browser.name)
+
+    async def _ready_surface(self, step: Step) -> tuple[WindowRef | None, str]:
+        """The window input should go to, verified to be in the foreground."""
+        if not self.config.input.enabled:
+            return None, "in-app input is disabled in dex.toml"
+        surface = self._surface
+        win = surface.win
+        if win is None and surface.browser:
+            win = await asyncio.to_thread(self.ui.wait_window, self._browser_process(), "", 1.0)
+            surface.win = win
+        if win is None:
+            return None, NOTHING_FOCUSED
+        if await asyncio.to_thread(self.ui.is_elevated, win):
+            return None, f"{win.title} is running as administrator; Dex can't send input to it"
+        if not self._input_started:
+            self._input_started = True
+            if self.on_input_start is not None:
+                self.on_input_start()
+        if not await self._foreground(win):
+            return None, f"couldn't bring {win.title} to the front"
+        self._runtime_trace.append(
+            {"runtime": "input", "step": step.label(), "surface": win.process, "title": win.title}
+        )
+        return win, ""
+
+    async def _foreground(self, win: WindowRef) -> bool:
+        deadline = time.monotonic() + FOCUS_RETRY_S
+        while True:
+            focused = await asyncio.to_thread(self.ui.focus, win)
+            current = await asyncio.to_thread(self.ui.foreground)
+            if focused and (current is None or current.hwnd == win.hwnd):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(self.poll_interval_s)
+
+    async def _ui_type(self, step: Step) -> StepResult:
+        win, err = await self._ready_surface(step)
+        if win is None:
+            return StepResult(False, err)
+        warning = ""
+        surface = self._surface
+        if surface.changed:
+            wait = self.config.input.type_ready_s if surface.launched else 1.0
+            if not await asyncio.to_thread(self.ui.ready_for_text, win, wait):
+                who = surface.app or win.title
+                warning = f"typed before {who} reported a focused text field"
+        res = await asyncio.to_thread(self.ui.type_text, step.payload)
+        return StepResult(res.ok, res.detail or f"typed into {win.title}", warning)
+
+    async def _ui_keys(self, step: Step) -> StepResult:
+        win, err = await self._ready_surface(step)
+        if win is None:
+            return StepResult(False, err)
+        res = await asyncio.to_thread(self.ui.send_keys, step.combo)
+        return StepResult(res.ok, res.detail or f"pressed {step.combo}")
+
+    async def _click(self, step: Step) -> StepResult:
+        surface = self._surface
+        page_first = self.browser.connected and (
+            step.kind is StepKind.PAGE_CLICK or surface.browser
+        )
+        if page_first:
+            hit = await self._wait_for_node(step.query)
+            if hit is not None:
+                clicked = await self.browser.click(self.session.last_tab_id, hit.node.id)
+                if clicked:
+                    return StepResult(True, f"clicked '{hit.node.name}'")
+        win, err = await self._ready_surface(step)
+        if win is None:
+            if page_first or step.kind is StepKind.PAGE_CLICK:
+                return StepResult(False, f"no element matching '{step.query}'")
+            return StepResult(False, err)
+
+        async def snap() -> list[AxNode]:
+            return await asyncio.to_thread(self.ui.snapshot, win)
+
+        ui_hit = await self._settled(snap, step.query, self.config.input.click_wait_s)
+        if ui_hit is None:
+            return StepResult(False, f"no element matching '{step.query}' in {win.title}")
+        ok = await asyncio.to_thread(self.ui.click, win, ui_hit.node.id)
+        if not ok:
+            return StepResult(False, f"couldn't click '{ui_hit.node.name}' (it changed)")
+        return StepResult(True, f"clicked '{ui_hit.node.name}'")
+
+    async def _window(self, step: Step) -> StepResult:
+        if not self.config.input.enabled:
+            return StepResult(False, "in-app input is disabled in dex.toml")
+        win: WindowRef | None
+        if step.name:
+            win = await asyncio.to_thread(
+                self.ui.wait_window, self._app_process(step.name), step.name, 2.0
+            )
+            if win is None:
+                return StepResult(False, f"no window found for {step.name}")
+        else:
+            win = self._surface.win
+            if win is None and self._surface.browser:
+                win = await asyncio.to_thread(self.ui.wait_window, self._browser_process(), "", 1.0)
+            if win is None:
+                return StepResult(False, NOTHING_FOCUSED)
+        if await asyncio.to_thread(self.ui.is_elevated, win):
+            return StepResult(
+                False, f"{win.title} is running as administrator; Dex can't control it"
+            )
+        action: WindowAction = step.action  # type: ignore[assignment]
+        res = await asyncio.to_thread(self.ui.window_op, win, action)
+        self._runtime_trace.append(
+            {"runtime": "window", "step": step.label(), "surface": win.process, "title": win.title}
+        )
+        return StepResult(res.ok, res.detail or f"{step.action} {win.title}")

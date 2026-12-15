@@ -75,6 +75,14 @@ def child() -> None:
     out["plan_p50_ms"] = statistics.median(all_ms)
     out["plan_p95_ms"] = sorted(all_ms)[int(len(all_ms) * 0.95)]
     out["plan_p50_by_command_ms"] = per_cmd
+
+    preview_ms: list[float] = []
+    for cmd in COMMANDS:
+        for _ in range(ROUNDS):
+            t0 = time.perf_counter()
+            engine.preview(cmd)
+            preview_ms.append((time.perf_counter() - t0) * 1000)
+    out["preview_p50_ms"] = statistics.median(preview_ms)
     out["rss_after_plans_mb"] = rss()
     out["heavy_loaded_before_embed"] = [m for m in ("numpy", "onnxruntime") if m in sys.modules]
 

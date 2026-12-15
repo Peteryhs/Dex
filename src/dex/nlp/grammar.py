@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -23,13 +23,22 @@ _PHRASES: dict[Intent, tuple[str, ...]] = {
     Intent.CLICK: ("click on", "click", "press", "tap", "select", "hit"),
     Intent.SEARCH: ("search for", "search", "google", "look up"),
     Intent.REVEAL: ("reveal", "find", "show"),
+    Intent.TYPE: ("type in", "enter text", "type", "write"),
 }
 
 VERBS: list[tuple[str, Intent]] = sorted(
     ((p, i) for i, phrases in _PHRASES.items() for p in phrases),
     key=lambda pi: -len(pi[0]),
 )
-SINK_VERBS = ("tell", "ask", "say", "type", "search for", "search", "google", "look up")
+SINK_VERBS = (
+    "tell", "ask", "say", "type in", "enter text", "type", "write", "search for", "search",
+    "google", "look up",
+)  # fmt: skip
+TYPE_VERBS = ("type in", "enter text", "type", "write")
+ORIGIN_WORDS = {
+    "this", "here", "this window", "this app", "current window", "active window",
+    "this program", "the current window", "current", "active",
+}  # fmt: skip
 FALLBACK_INTENTS = {Intent.OPEN, Intent.GOTO, Intent.FOCUS, Intent.SEARCH}
 FALLBACK_THRESHOLD = 0.75
 PRONOUNS = {"it", "that", "them", "there", "this"}
@@ -113,6 +122,78 @@ def literal_url(target: str) -> str | None:
     return text if re.match(r"https?://", text, re.I) else f"https://{text}"
 
 
+DEFAULT_KEY_ALIASES: dict[str, str] = {
+    "copy": "ctrl+c", "paste": "ctrl+v", "cut": "ctrl+x", "undo": "ctrl+z", "redo": "ctrl+y",
+    "select all": "ctrl+a", "save": "ctrl+s", "new tab": "ctrl+t", "close tab": "ctrl+w",
+    "reopen tab": "ctrl+shift+t", "next tab": "ctrl+tab", "previous tab": "ctrl+shift+tab",
+    "reload": "f5", "refresh": "f5", "go back": "alt+left", "go forward": "alt+right",
+    "zoom in": "ctrl+=", "zoom out": "ctrl+-", "fullscreen": "f11", "scroll down": "pagedown",
+    "scroll up": "pageup", "scroll to top": "ctrl+home", "scroll to bottom": "ctrl+end",
+    "send": "enter", "submit": "enter",
+}  # fmt: skip
+_ALIAS_SUFFIX = re.compile(r"\s+(?:this|it|that)$")
+_ORIGINISH = r"(?:this|it|that|this window|the window|current window|active window|this app)"
+_WINDOW_CLOSE = re.compile(rf"^close\s+{_ORIGINISH}$", re.I)
+_WINDOW_STATE = re.compile(r"^(minimize|maximize|restore)(?:\s+(?P<t>.+))?$", re.I)
+_WINDOW_SNAP = re.compile(
+    r"^(?:snap|move|put)\s+(?:(?P<t>.+?)\s+)?(?:to\s+)?(?:the\s+)?(?P<d>left|right)"
+    r"(?:\s+(?:side|half))?$",
+    re.I,
+)
+
+
+def key_aliases(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    merged = dict(DEFAULT_KEY_ALIASES)
+    merged.update(extra or {})
+    return merged
+
+
+def parse_key_alias(clause: str, aliases: Mapping[str, str]) -> str | None:
+    text = " ".join(clause.lower().strip().rstrip(".!?,;: ").split())
+    if text in aliases:
+        return aliases[text]
+    trimmed = _ALIAS_SUFFIX.sub("", text)
+    if trimmed != text and trimmed in aliases:
+        return aliases[trimmed]
+    return None
+
+
+def parse_window_op(clause: str) -> tuple[str, str] | None:
+    """Whole-clause window commands -> (action, target); target '' means the current window."""
+    text = " ".join(clause.strip().rstrip(".!?,;: ").split())
+    if _WINDOW_CLOSE.match(text):
+        return "close", ""
+    m = _WINDOW_STATE.match(text)
+    if m:
+        return m.group(1).lower(), _window_target(m.group("t"))
+    m = _WINDOW_SNAP.match(text)
+    if m:
+        return f"snap_{m.group('d').lower()}", _window_target(m.group("t"))
+    return None
+
+
+def _window_target(raw: str | None) -> str:
+    target = clean_target(raw or "")
+    return "" if target.lower() in ORIGIN_WORDS or target.lower() in ("it", "that") else target
+
+
+def parse_whole_clause(clause: str, aliases: Mapping[str, str] | None = None) -> Parsed | None:
+    system = parse_system(clause)
+    if system is not None:
+        return Parsed(Intent.SYSTEM, action=system[0], value=system[1], raw=clause)
+    combo = parse_key_alias(clause, DEFAULT_KEY_ALIASES if aliases is None else aliases)
+    if combo is not None:
+        return Parsed(Intent.KEYS, combo=combo, raw=clause)
+    op = parse_window_op(clause)
+    if op is not None:
+        raw = " ".join(clause.lower().split())
+        pronoun = bool(re.search(r"\b(it|that)$", raw)) and not op[1]
+        return Parsed(
+            Intent.WINDOW, action=op[0], target=op[1], raw=clause, verb="it" if pronoun else ""
+        )
+    return None
+
+
 @dataclass
 class Parsed:
     intent: Intent
@@ -125,6 +206,7 @@ class Parsed:
     raw: str = ""
     action: str = ""
     value: int = 0
+    combo: str = ""
 
 
 def match_verb(text: str) -> tuple[str, Intent, str] | None:
@@ -137,6 +219,10 @@ def match_verb(text: str) -> tuple[str, Intent, str] | None:
 
 def starts_with_verb(text: str) -> bool:
     return match_verb(text) is not None
+
+
+def starts_with_type(text: str) -> bool:
+    return any(re.match(rf"{re.escape(v)}(?=\s|$)", text, re.I) for v in TYPE_VERBS)
 
 
 def starts_with_sink(text: str) -> bool:
@@ -194,11 +280,12 @@ def parse_clause(
     clause: str,
     agent_aliases: Iterable[str] = (),
     embedder: Embedder | None = None,
+    key_aliases: Mapping[str, str] | None = None,
 ) -> Parsed:
     clause = clause.strip()
-    system = parse_system(clause)
-    if system is not None:
-        return Parsed(Intent.SYSTEM, action=system[0], value=system[1], raw=clause)
+    whole = parse_whole_clause(clause, key_aliases)
+    if whole is not None:
+        return whole
     hit = match_verb(clause)
     if hit is None:
         if embedder is not None:
@@ -213,6 +300,8 @@ def parse_clause(
         return _parse_tell(rest, phrase, clause, agent_aliases)
     if intent is Intent.SEARCH:
         return Parsed(intent, target=rest.strip(), verb=phrase, raw=clause)
+    if intent is Intent.TYPE:
+        return Parsed(intent, payload=rest.strip(), verb=phrase, raw=clause)
     return Parsed(
         intent,
         target=clean_target(rest),

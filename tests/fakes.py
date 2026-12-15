@@ -15,6 +15,7 @@ from dex.types import (
     OpenResult,
     ProcInfo,
     ProcResult,
+    WindowRef,
 )
 
 
@@ -34,6 +35,14 @@ class FakeProcessAdapter:
     def close(self, name: str) -> ProcResult:
         self.calls.append(("close", name))
         return ProcResult(True, f"closed {name}", 1)
+
+    def kill_pid(self, pid: int, force: bool) -> ProcResult:
+        self.calls.append(("kill_pid", pid, force))
+        return ProcResult(True, f"killed {pid}", 1)
+
+    def restart_pid(self, pid: int) -> ProcResult:
+        self.calls.append(("restart_pid", pid))
+        return ProcResult(True, f"restarted {pid}", 1)
 
     def restart(self, name: str) -> ProcResult:
         self.calls.append(("restart", name))
@@ -213,3 +222,72 @@ class FakeFiles:
     def folder_path(self, name: str) -> Path | None:
         found = self.folders.get(name)
         return Path(found) if found else None
+
+
+class FakeUi:
+    """Scriptable UiAdapter. `windows` are what wait_window can find; `snapshots[hwnd]` is a list
+    of node lists, one per snapshot() call (the last one repeats)."""
+
+    def __init__(
+        self,
+        windows: list[WindowRef] | None = None,
+        foreground: WindowRef | None = None,
+        snapshots: dict[int, list[list[AxNode]]] | None = None,
+    ) -> None:
+        self.windows = windows or []
+        self.fg = foreground
+        self.snapshots = snapshots or {}
+        self.focus_ok = True
+        self.ready = True
+        self.elevated: set[int] = set()
+        self.click_ok = True
+        self.type_ok = True
+        self.calls: list[tuple[Any, ...]] = []
+        self._snap_count: dict[int, int] = {}
+
+    def foreground(self) -> WindowRef | None:
+        return self.fg
+
+    def focus(self, win: WindowRef) -> bool:
+        self.calls.append(("focus", win.hwnd))
+        if self.focus_ok:
+            self.fg = win
+        return self.focus_ok
+
+    def wait_window(self, process: str, title: str, timeout: float) -> WindowRef | None:
+        self.calls.append(("wait_window", process, title))
+        for w in self.windows:
+            if (process and w.process == process) or (title and title.lower() in w.title.lower()):
+                self.fg = w
+                return w
+        return None
+
+    def ready_for_text(self, win: WindowRef, timeout: float) -> bool:
+        self.calls.append(("ready_for_text", win.hwnd, timeout))
+        return self.ready
+
+    def type_text(self, text: str) -> ProcResult:
+        self.calls.append(("type_text", text))
+        return ProcResult(self.type_ok, "" if self.type_ok else "typing failed")
+
+    def send_keys(self, combo: str) -> ProcResult:
+        self.calls.append(("send_keys", combo))
+        return ProcResult(True)
+
+    def snapshot(self, win: WindowRef) -> list[AxNode]:
+        self.calls.append(("snapshot", win.hwnd))
+        seq = self.snapshots.get(win.hwnd, [[]])
+        n = self._snap_count.get(win.hwnd, 0)
+        self._snap_count[win.hwnd] = n + 1
+        return list(seq[min(n, len(seq) - 1)])
+
+    def click(self, win: WindowRef, node_id: str) -> bool:
+        self.calls.append(("click", win.hwnd, node_id))
+        return self.click_ok
+
+    def window_op(self, win: WindowRef, action: str) -> ProcResult:
+        self.calls.append(("window_op", win.hwnd, action))
+        return ProcResult(True)
+
+    def is_elevated(self, win: WindowRef) -> bool:
+        return win.hwnd in self.elevated

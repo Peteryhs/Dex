@@ -159,11 +159,35 @@
         "properties": {
           "utterance": { "type": "string" },
           "dry_run": { "type": "boolean" },
-          "confirm": { "type": "boolean" }
+          "confirm": { "type": "boolean" },
+          "origin": { "type": "object" },
+          "picks": { "type": "object", "additionalProperties": { "type": "string" } }
         }
       },
       "result": { "type": "object", "description": "RunResult.to_dict()" },
       "errors": ["internal"]
+    },
+    "dex.preview": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "required": ["utterance"],
+        "properties": { "utterance": { "type": "string" }, "origin": { "type": "object" } }
+      },
+      "result": { "type": "object", "description": "Preview.to_dict()" },
+      "errors": []
+    },
+    "dex.choices": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "properties": {
+          "action": { "enum": ["list", "forget", "clear"] },
+          "query": { "type": "string" }
+        }
+      },
+      "result": { "type": "object" },
+      "errors": ["bad_params"]
     },
     "dex.feedback": {
       "direction": "client->daemon",

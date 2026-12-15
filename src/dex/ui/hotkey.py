@@ -6,6 +6,8 @@ import sys
 import threading
 from collections.abc import Callable
 
+from dex.keys import parse_combo, vk_of
+
 log = logging.getLogger("dex.hotkey")
 
 MOD_ALT = 0x0001
@@ -16,15 +18,7 @@ MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 
-_MODS = {
-    "alt": MOD_ALT, "option": MOD_ALT, "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
-    "shift": MOD_SHIFT, "win": MOD_WIN, "super": MOD_WIN, "cmd": MOD_WIN, "meta": MOD_WIN,
-}  # fmt: skip
-_NAMED = {
-    "space": 0x20, "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
-    "backspace": 0x08, "insert": 0x2D, "delete": 0x2E, "home": 0x24, "end": 0x23,
-    "pageup": 0x21, "pagedown": 0x22, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-}  # fmt: skip
+_MASKS = {"alt": MOD_ALT, "ctrl": MOD_CONTROL, "shift": MOD_SHIFT, "win": MOD_WIN}
 
 
 def default_hotkeys() -> dict[str, str]:
@@ -34,24 +28,13 @@ def default_hotkeys() -> dict[str, str]:
 
 def parse_hotkey(spec: str) -> tuple[int, int]:
     """'ctrl+alt+space' -> (modifier mask, Windows virtual-key code)."""
-    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
-    if len(parts) < 2:
+    combo = parse_combo(spec)
+    if not combo.mods:
         raise ValueError(f"hotkey needs at least one modifier and a key: {spec!r}")
-    *mods, key = parts
     mask = 0
-    for m in mods:
-        if m not in _MODS:
-            raise ValueError(f"unknown modifier {m!r} in {spec!r}")
-        mask |= _MODS[m]
-    if key in _NAMED:
-        vk = _NAMED[key]
-    elif len(key) == 1 and key.isalnum():
-        vk = ord(key.upper())
-    elif key.startswith("f") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
-        vk = 0x70 + int(key[1:]) - 1
-    else:
-        raise ValueError(f"unknown key {key!r} in {spec!r}")
-    return mask, vk
+    for m in combo.mods:
+        mask |= _MASKS[m]
+    return mask, vk_of(combo.key)
 
 
 def to_pynput(spec: str) -> str:

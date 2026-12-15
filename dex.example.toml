@@ -74,3 +74,20 @@ roots = ["desktop", "documents", "downloads"]   # searched when no folder is spo
 max_depth = 4
 max_entries = 20000                              # directory entries scanned per search
 skip = [".git", "node_modules", "__pycache__", ".venv", "AppData"]
+
+# In-app input: typing, key presses, clicking inside native apps, window management.
+# It acts on the window that had the focus when Dex was summoned (or on an app Dex just opened).
+[input]
+enabled = true          # false: "type ...", "press ...", "click ..." and window commands refuse
+window_wait_s = 8       # wait for a launched app's window before typing into it
+click_wait_s = 4        # how long "click <name>" waits for the element to appear
+type_ready_s = 6        # wait for a text field after a launch before typing anyway
+
+# Spoken key aliases (whole-clause commands). Defaults: copy, paste, cut, undo, redo,
+# "select all", save, "new tab", "close tab", "go back", reload, ... Add or override here.
+# [keys]
+# "command palette" = "ctrl+shift+p"
+# copy = "ctrl+insert"
+
+# Remembered choices (which of several matches you picked) are stored in Dex's database, not
+# here. Manage them with: dex choices list | forget "<query>" | clear --yes
