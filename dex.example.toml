@@ -1,0 +1,62 @@
+# Dex configuration. Copy to ./dex.toml (or %APPDATA%\dex\dex.toml) and edit.
+# Lookup order: --config > $DEX_CONFIG > ./dex.toml > platform config dir.
+# Data dir: $DEX_DATA_DIR > %LOCALAPPDATA%\dex. Model dir: $DEX_MODEL_DIR > <data>/models.
+
+[browser]
+name = "zen"
+# exe = 'C:\Program Files\Zen Browser\zen.exe'   # default: auto-detect
+# data_root = '%APPDATA%\zen'                      # folder with profiles.ini
+# profile = "Profiles/xxxx.Default (release)"      # relative to data_root; overrides ini files
+port = 17321            # extension WebSocket port
+connect_wait_s = 12     # wait for the extension after launching the browser
+page_wait_s = 8         # poll time for "go to <link>" on a freshly opened page
+
+[urls]
+# Used when nothing in history matches. {query} is URL-encoded, words joined with "+".
+novel_template = "https://duckduckgo.com/?q=!ducky+{query}"
+confirm_novel = true    # novel URLs need confirmation before opening
+search_template = "https://duckduckgo.com/?q={query}"
+
+[history]
+max_rows = 30000            # top rows by frecency copied from places.sqlite
+min_sync_interval_s = 600   # minimum gap between background re-syncs
+
+[embeddings]
+enabled = true          # tie-breaker only; needs the `ml` extra and model files
+idle_unload_s = 120
+
+[hotkeys]
+# palette = "ctrl+alt+space"
+# voice = "ctrl+alt+d"
+
+# Apps: aliases are matched exactly (case-insensitive) before any fuzzy matching.
+[apps.zen]
+aliases = ["zen", "zen browser", "browser"]
+process = "zen"         # process stem used for kill / restart / focus
+browser = true          # the browser app: "open zen and open learn" collapses to one step
+# app_id = ""           # Windows AppUserModelID / macOS bundle id
+# exe = ""              # explicit executable
+
+[apps.spotify]
+aliases = ["spotify", "music"]
+process = "spotify"
+
+# Sites: named URLs with optional context (Zen workspace or container name).
+[sites.learn]
+url = "https://learn.uwaterloo.ca/"
+aliases = ["learn", "d2l"]
+context = "School"
+
+# Agents: "tell <agent> to ..." and "switch to <agent>".
+[agents.hermes]
+aliases = ["hermes", "hermes agent"]
+strategies = ["cli"]    # ordered: cli | tmux | window_paste
+command = ["hermes", "chat", "--query-file", "-", "-Q", "-c", "dex", "--create-if-missing"]
+# window = "Hermes"     # window title / process to focus
+# app = "Hermes"        # Start-menu app launched by "open <agent>" when no window exists
+# cwd = 'C:\Users\me\code'
+# session = "dex"       # tmux target / session name
+
+# Contexts: override the container a context name resolves to.
+# [contexts.School]
+# container = "2"

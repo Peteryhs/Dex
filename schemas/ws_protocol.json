@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dex.local/schemas/ws_protocol.json",
+  "title": "Dex WebSocket protocol",
+  "description": "Frames exchanged on ws://127.0.0.1:<port>. The first frame from a peer must be a hello within 3 s. Connections with an http(s) Origin header are refused at the HTTP upgrade.",
+  "$defs": {
+    "hello": {
+      "type": "object",
+      "required": ["type", "role", "token"],
+      "properties": {
+        "type": { "const": "hello" },
+        "role": { "enum": ["extension", "client"] },
+        "token": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "hello_ok": {
+      "type": "object",
+      "required": ["type", "role"],
+      "properties": { "type": { "const": "hello_ok" }, "role": { "enum": ["extension", "client"] } }
+    },
+    "request": {
+      "type": "object",
+      "required": ["id", "method"],
+      "properties": {
+        "id": { "type": "integer" },
+        "method": { "type": "string" },
+        "params": { "type": "object" }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": { "code": { "$ref": "#/$defs/error_code" }, "message": { "type": "string" } }
+    },
+    "response": {
+      "type": "object",
+      "required": ["id"],
+      "oneOf": [{ "required": ["result"] }, { "required": ["error"] }],
+      "properties": {
+        "id": { "type": "integer" },
+        "result": {},
+        "error": { "$ref": "#/$defs/error" }
+      }
+    },
+    "error_code": {
+      "enum": [
+        "bad_params", "unknown_method", "no_tab", "no_container", "script_failed", "stale_node",
+        "not_connected", "timeout", "disconnected", "replaced", "unsupported", "internal"
+      ]
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "role", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "role": { "type": "string" },
+        "name": { "type": "string" },
+        "tag": { "type": "string" },
+        "href": { "type": "string" },
+        "inViewport": { "type": "boolean" }
+      }
+    }
+  },
+  "frames": {
+    "hello": { "$ref": "#/$defs/hello" },
+    "hello_ok": { "$ref": "#/$defs/hello_ok" },
+    "request": { "$ref": "#/$defs/request" },
+    "response": { "$ref": "#/$defs/response" }
+  },
+  "methods": {
+    "tabs.open": {
+      "direction": "dex->extension",
+      "params": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string" },
+          "cookieStoreId": { "type": "string" },
+          "reuse": { "type": "boolean" }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["tabId", "url", "reused"],
+        "properties": { "tabId": { "type": "integer" }, "url": { "type": "string" }, "reused": { "type": "boolean" } }
+      },
+      "errors": ["bad_params", "no_container"]
+    },
+    "tabs.activate": {
+      "direction": "dex->extension",
+      "params": { "type": "object", "required": ["tabId"], "properties": { "tabId": { "type": "integer" } } },
+      "result": { "type": "object", "properties": { "tabId": { "type": "integer" } } },
+      "errors": []
+    },
+    "tabs.get": {
+      "direction": "dex->extension",
+      "params": { "type": "object", "properties": { "tabId": { "type": "integer" } } },
+      "result": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" }, "url": { "type": "string" }, "title": { "type": "string" },
+          "status": { "type": "string" }, "cookieStoreId": { "type": "string" },
+          "windowId": { "type": "integer" }, "active": { "type": "boolean" }
+        }
+      },
+      "errors": ["no_tab"]
+    },
+    "page.snapshot": {
+      "direction": "dex->extension",
+      "params": { "type": "object", "properties": { "tabId": { "type": "integer" } } },
+      "result": {
+        "type": "object",
+        "required": ["url", "title", "nodes"],
+        "properties": {
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "nodes": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/node" } }
+        }
+      },
+      "errors": ["no_tab", "script_failed"]
+    },
+    "page.click": {
+      "direction": "dex->extension",
+      "params": {
+        "type": "object",
+        "required": ["nodeId"],
+        "properties": { "tabId": { "type": "integer" }, "nodeId": { "type": "string" } }
+      },
+      "result": { "type": "object", "required": ["ok"], "properties": { "ok": { "const": true } } },
+      "errors": ["bad_params", "no_tab", "script_failed", "stale_node"]
+    },
+    "containers.list": {
+      "direction": "dex->extension",
+      "params": { "type": "object" },
+      "result": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "cookieStoreId": { "type": "string" }, "name": { "type": "string" },
+            "color": { "type": "string" }, "icon": { "type": "string" }
+          }
+        }
+      },
+      "errors": []
+    },
+    "ping": {
+      "direction": "dex->extension",
+      "params": { "type": "object" },
+      "result": { "type": "object", "properties": { "pong": { "const": true }, "version": { "type": "string" } } },
+      "errors": []
+    },
+    "dex.run": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "required": ["utterance"],
+        "properties": {
+          "utterance": { "type": "string" },
+          "dry_run": { "type": "boolean" },
+          "confirm": { "type": "boolean" }
+        }
+      },
+      "result": { "type": "object", "description": "RunResult.to_dict()" },
+      "errors": ["internal"]
+    },
+    "dex.status": {
+      "direction": "client->daemon",
+      "params": { "type": "object" },
+      "result": { "type": "object", "description": "pid, rss_mb, extension_connected, modules, last_sync, hotkeys" },
+      "errors": []
+    },
+    "dex.palette": {
+      "direction": "client->daemon",
+      "params": { "type": "object" },
+      "result": { "type": "object", "properties": { "shown": { "type": "boolean" } } },
+      "errors": ["unsupported"]
+    },
+    "dex.quit": {
+      "direction": "client->daemon",
+      "params": { "type": "object" },
+      "result": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+      "errors": []
+    }
+  }
+}

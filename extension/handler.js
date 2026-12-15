@@ -1,0 +1,172 @@
+(function (root) {
+  "use strict";
+
+  const METHODS = ["tabs.open", "tabs.activate", "tabs.get", "page.snapshot", "page.click", "containers.list", "ping"];
+  const SNAPSHOT_WAIT_MS = 5000;
+  const SNAPSHOT_POLL_MS = 100;
+  const VERSION = "0.1.0";
+
+  class HandlerError extends Error {
+    constructor(code, message) {
+      super(message || code);
+      this.code = code;
+    }
+  }
+
+  function normalizeUrl(raw) {
+    try {
+      const u = new URL(raw);
+      u.hash = "";
+      let path = u.pathname;
+      if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+      return u.protocol + "//" + u.host + path + u.search;
+    } catch (e) {
+      return String(raw);
+    }
+  }
+
+  function createHandler(browserApi, deps) {
+    const b = browserApi;
+    const sleep = (deps && deps.sleep) || ((ms) => new Promise((r) => setTimeout(r, ms)));
+
+    async function lastFocusedWindow() {
+      try {
+        return await b.windows.getLastFocused({ windowTypes: ["normal"] });
+      } catch (e) {
+        return null;
+      }
+    }
+
+    async function resolveTabId(params) {
+      if (params && params.tabId !== undefined && params.tabId !== null) return params.tabId;
+      const win = await lastFocusedWindow();
+      const query = { active: true };
+      if (win) query.windowId = win.id;
+      const tabs = await b.tabs.query(query);
+      if (!tabs.length) throw new HandlerError("no_tab", "no active tab");
+      return tabs[0].id;
+    }
+
+    async function tabsOpen(params) {
+      const url = params && params.url;
+      if (!url) throw new HandlerError("bad_params", "url required");
+      const store = params.cookieStoreId;
+      if (store && store !== "firefox-default") {
+        try {
+          await b.contextualIdentities.get(store);
+        } catch (e) {
+          throw new HandlerError("no_container", "container " + store + " does not exist");
+        }
+      }
+      if (params.reuse !== false) {
+        const want = normalizeUrl(url);
+        const tabs = await b.tabs.query({});
+        const hit = tabs.find(
+          (t) => normalizeUrl(t.url) === want && (!store || t.cookieStoreId === store)
+        );
+        if (hit) {
+          await b.tabs.update(hit.id, { active: true });
+          await b.windows.update(hit.windowId, { focused: true });
+          return { tabId: hit.id, url: hit.url, reused: true };
+        }
+      }
+      const win = await lastFocusedWindow();
+      const create = { url: url, active: true };
+      if (win) create.windowId = win.id;
+      if (store) create.cookieStoreId = store;
+      const tab = await b.tabs.create(create);
+      await b.windows.update(tab.windowId !== undefined ? tab.windowId : win && win.id, { focused: true });
+      return { tabId: tab.id, url: url, reused: false };
+    }
+
+    async function tabsActivate(params) {
+      const tab = await b.tabs.update(params.tabId, { active: true });
+      await b.windows.update(tab.windowId, { focused: true });
+      return { tabId: tab.id };
+    }
+
+    async function tabsGet(params) {
+      const id = await resolveTabId(params);
+      const t = await b.tabs.get(id);
+      return {
+        id: t.id, url: t.url, title: t.title, status: t.status,
+        cookieStoreId: t.cookieStoreId, windowId: t.windowId, active: t.active,
+      };
+    }
+
+    async function waitComplete(tabId) {
+      let waited = 0;
+      while (waited < SNAPSHOT_WAIT_MS) {
+        const t = await b.tabs.get(tabId);
+        if (t.status === "complete") return;
+        await sleep(SNAPSHOT_POLL_MS);
+        waited += SNAPSHOT_POLL_MS;
+      }
+    }
+
+    async function runInTab(tabId, code) {
+      try {
+        const out = await b.tabs.executeScript(tabId, { code: code, allFrames: false });
+        return out && out[0];
+      } catch (e) {
+        throw new HandlerError("script_failed", String(e && e.message ? e.message : e));
+      }
+    }
+
+    async function injectContent(tabId) {
+      try {
+        await b.tabs.executeScript(tabId, { file: "content.js", allFrames: false });
+      } catch (e) {
+        throw new HandlerError("script_failed", String(e && e.message ? e.message : e));
+      }
+    }
+
+    async function pageSnapshot(params) {
+      const tabId = await resolveTabId(params);
+      await waitComplete(tabId);
+      await injectContent(tabId);
+      const snap = await runInTab(tabId, "window.__dex.snapshot()");
+      if (!snap) throw new HandlerError("script_failed", "empty snapshot");
+      return snap;
+    }
+
+    async function pageClick(params) {
+      if (params === undefined || params.nodeId === undefined) {
+        throw new HandlerError("bad_params", "nodeId required");
+      }
+      const tabId = await resolveTabId(params);
+      const res = await runInTab(tabId, "window.__dex ? window.__dex.click(" + JSON.stringify(String(params.nodeId)) + ") : { ok: false, error: 'stale_node' }");
+      if (!res || !res.ok) {
+        throw new HandlerError(res && res.error ? res.error : "stale_node", "node is not in the latest snapshot");
+      }
+      return { ok: true };
+    }
+
+    async function containersList() {
+      const list = await b.contextualIdentities.query({});
+      return list.map((c) => ({ cookieStoreId: c.cookieStoreId, name: c.name, color: c.color, icon: c.icon }));
+    }
+
+    const table = {
+      "tabs.open": tabsOpen,
+      "tabs.activate": tabsActivate,
+      "tabs.get": tabsGet,
+      "page.snapshot": pageSnapshot,
+      "page.click": pageClick,
+      "containers.list": containersList,
+      ping: async () => ({ pong: true, version: VERSION }),
+    };
+
+    async function handle(method, params) {
+      const fn = table[method];
+      if (!fn) throw new HandlerError("unknown_method", "unknown method " + method);
+      return fn(params || {});
+    }
+
+    return { handle: handle, METHODS: METHODS };
+  }
+
+  const api = { createHandler: createHandler, METHODS: METHODS, HandlerError: HandlerError, normalizeUrl: normalizeUrl };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.DexHandler = api;
+})(typeof self !== "undefined" ? self : this);

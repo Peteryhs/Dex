@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import math
+import re
+import zlib
+from typing import Any
+from urllib.parse import urlsplit
+
+from dex.types import AgentResult, AppInfo, AxNode, OpenResult, ProcInfo, ProcResult
+
+
+class FakeProcessAdapter:
+    def __init__(self, running: list[str] | None = None) -> None:
+        self.running = list(running or [])
+        self.calls: list[tuple[Any, ...]] = []
+
+    def find(self, name: str) -> list[ProcInfo]:
+        self.calls.append(("find", name))
+        return [ProcInfo(i + 100, n) for i, n in enumerate(self.running) if n == name]
+
+    def kill(self, name: str, force: bool) -> ProcResult:
+        self.calls.append(("kill", name, force))
+        return ProcResult(True, f"killed {name}", 1)
+
+    def restart(self, name: str) -> ProcResult:
+        self.calls.append(("restart", name))
+        return ProcResult(True, f"restarted {name}", 1)
+
+
+class FakeAppAdapter:
+    def __init__(
+        self,
+        apps: list[str] | None = None,
+        running: list[str] | None = None,
+        focus_ok: bool | None = None,
+    ) -> None:
+        self.apps = apps if apps is not None else ["Spotify", "Discord", "Notepad", "Calculator"]
+        self.running = list(running or [])
+        self.focus_ok = focus_ok
+        self.calls: list[tuple[Any, ...]] = []
+
+    def list_apps(self) -> list[AppInfo]:
+        return [AppInfo(name, f"{name}.id", "fake") for name in self.apps]
+
+    def launch(self, app: str) -> ProcResult:
+        self.calls.append(("launch", app))
+        return ProcResult(True, f"launched {app}")
+
+    def focus(self, name: str) -> bool:
+        self.calls.append(("focus", name))
+        if self.focus_ok is not None:
+            return self.focus_ok
+        return name.casefold() in {r.casefold() for r in self.running}
+
+    def running_names(self) -> list[str]:
+        return list(self.running)
+
+
+class FakeBrowser:
+    """pages: url -> nodes visible immediately. late_pages: url -> nodes that appear only from
+    snapshot number `late_after` (1-based count of snapshots on that page) onwards."""
+
+    def __init__(
+        self,
+        pages: dict[str, list[AxNode]] | None = None,
+        connected: bool = True,
+        late_pages: dict[str, list[AxNode]] | None = None,
+        late_after: int = 2,
+    ) -> None:
+        self._connected = connected
+        self.pages = pages or {}
+        self.late_pages = late_pages or {}
+        self.late_after = late_after
+        self.calls: list[tuple[Any, ...]] = []
+        self.current_url = ""
+        self.snapshots_taken = 0
+        self._tab = 0
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    async def open_url(
+        self, url: str, context: str | None = None, container_id: str | None = None
+    ) -> OpenResult:
+        self.calls.append(("open_url", url, context, container_id))
+        self._tab += 1
+        self.current_url = url
+        self.snapshots_taken = 0
+        host = (urlsplit(url).hostname or "").lower()
+        warning = "" if self._connected else "extension not connected; opened via command line"
+        return OpenResult(True, tab_id=self._tab, host=host, warning=warning)
+
+    async def snapshot(self, tab_id: int | None) -> list[AxNode]:
+        self.calls.append(("snapshot", tab_id))
+        self.snapshots_taken += 1
+        nodes = list(self.pages.get(self.current_url, []))
+        if self.snapshots_taken >= self.late_after:
+            nodes += self.late_pages.get(self.current_url, [])
+        return nodes
+
+    async def click(self, tab_id: int | None, node_id: str) -> bool:
+        self.calls.append(("click", tab_id, node_id))
+        return True
+
+    def non_snapshot_calls(self) -> list[tuple[Any, ...]]:
+        return [c for c in self.calls if c[0] != "snapshot"]
+
+
+class FakeAgent:
+    def __init__(self, focus_ok: bool = True) -> None:
+        self.focus_ok = focus_ok
+        self.calls: list[tuple[Any, ...]] = []
+
+    def focus(self) -> bool:
+        self.calls.append(("focus",))
+        return self.focus_ok
+
+    def send(self, payload: str) -> AgentResult:
+        self.calls.append(("send", payload))
+        return AgentResult(True, "sent")
+
+
+class StubEmbedder:
+    """Deterministic hashed bag-of-words vectors. `synonyms` maps a word to another word so
+    tests can force two different words to embed identically."""
+
+    def __init__(self, dim: int = 128, synonyms: dict[str, str] | None = None) -> None:
+        self.dim = dim
+        self.synonyms = synonyms or {}
+        self.calls = 0
+        self.texts: list[str] = []
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        self.texts.extend(texts)
+        out: list[list[float]] = []
+        for text in texts:
+            vec = [0.0] * self.dim
+            for word in re.findall(r"\w+", text.casefold()):
+                word = self.synonyms.get(word, word)
+                vec[zlib.crc32(word.encode()) % self.dim] += 1.0
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            out.append([v / norm for v in vec])
+        return out
+
+
+class FakeSystem:
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def lock(self) -> ProcResult:
+        self.calls.append(("lock",))
+        return ProcResult(True, "locked")
+
+    def volume_set(self, percent: int) -> ProcResult:
+        self.calls.append(("volume_set", percent))
+        return ProcResult(True)
+
+    def volume_step(self, delta: int) -> ProcResult:
+        self.calls.append(("volume_step", delta))
+        return ProcResult(True)
+
+    def mute_toggle(self) -> ProcResult:
+        self.calls.append(("mute_toggle",))
+        return ProcResult(True)
+
+    def media(self, key: str) -> ProcResult:
+        self.calls.append(("media", key))
+        return ProcResult(True)

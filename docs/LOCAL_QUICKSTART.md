@@ -1,0 +1,110 @@
+# Local quickstart
+
+Windows first. macOS/Linux steps differ only where noted.
+
+## 1. Bootstrap
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
+```
+
+(`scripts/bootstrap.sh` on macOS/Linux.) It creates `.venv`, installs all extras, downloads the
+embedding model (about 18 MB, sha256-checked), writes a `dex.toml` to your config dir if none
+exists, builds `dist/dex.xpi`, copies your Zen history into Dex's database and runs `dex doctor`.
+
+The model is optional. Without it Dex ranks lexically only.
+
+## 2. Install the extension in Zen
+
+The extension is unsigned.
+
+1. Open `about:config` and set `xpinstall.signatures.required` to `false`.
+2. Open `about:addons`, click the gear, choose "Install Add-on From File...", pick `dist\dex.xpi`.
+3. Re-run `uv run dex extension build` and reinstall only if you change the port or delete
+   `<data>\token`.
+
+## 3. Start the daemon
+
+```powershell
+uv run dex daemon
+```
+
+Stop it with `uv run dex quit`. Ctrl+C stops `--no-ui` immediately; with the UI, Windows' Tk
+loop doesn't see Ctrl+C until its next event, so use `dex quit`. `--no-ui` runs without the
+palette and hotkeys. Only one daemon can run: the port bind
+(default 17321) is the lock. `uv run dex doctor` should now show the daemon and
+"extension: connected".
+
+## 4. Try it without side effects
+
+```powershell
+uv run dex run "open zen, open learn, then go to math 117" --dry-run
+uv run dex run "open gemini" --dry-run --json
+```
+
+Without `--dry-run`, `dex run` executes. Novel web searches need `--yes`. Exit codes: 0 ok,
+1 failed, 2 usage, 3 needs confirmation. `dex run` uses the daemon when it is running.
+Otherwise it runs in-process, where the extension is unavailable and the browser opens URLs
+through its command line.
+
+## 5. Palette and voice
+
+- `Ctrl+Alt+Space` shows the palette. Enter runs, Esc hides, Up recalls the last command.
+  `uv run dex palette` shows it from a terminal.
+- `Ctrl+Alt+D` starts Hex dictation ("Listening..."). Press it again to stop, transcribe and
+  run the transcript. This needs Hex running.
+
+Change both under `[hotkeys]` in `dex.toml`.
+
+## 6. Configure
+
+Copy keys from `dex.example.toml`. Run `uv run dex init` to create the file at
+`%APPDATA%\dex\dex.toml` (or put `dex.toml` in the folder you run from, or pass `--config`).
+
+```toml
+[sites.learn]
+url = "https://learn.uwaterloo.ca/d2l/home"
+aliases = ["learn", "waterloo learn"]
+context = "School"          # Zen workspace or container name
+
+[apps.spotify]
+aliases = ["spotify", "music"]
+process = "spotify"         # used by close / kill / restart
+
+[agents.hermes]
+aliases = ["hermes", "hermes agent"]
+strategies = ["cli"]
+command = ["hermes", "chat", "--query-file", "-", "-Q", "-c", "dex", "--create-if-missing"]
+
+[contexts.School]
+container = "2"             # only if the name can't be discovered
+```
+
+Run `uv run dex sync` after changing Zen workspaces or containers. Dex re-syncs on its own
+after a command when the history file changed.
+
+## Troubleshooting
+
+**Extension not connected.** Check `dex doctor`. The daemon must be running. The token in
+`extension\config.json` must match `<data>\token`, so rebuild and reinstall the XPI if you
+changed either. Zen needs `xpinstall.signatures.required = false`. A different port in
+`[browser] port` also needs a rebuild.
+
+**Without the extension.** Dex opens URLs through `zen.exe --new-tab`, ignores contexts, and
+resolves "go to X" from history instead of clicking. You will see a warning.
+
+**Hotkey taken.** Another program owns the combination. `dex doctor` (with the daemon
+running) and the daemon log say which. Pick another under `[hotkeys]`.
+
+**Context ignored.** A URL opens in the right container but Zen stays in the wrong
+workspace. Enable Zen's "Switch to workspace where container is set as default"
+(`zen.workspaces.force-container-workspace` in `about:config`). Also, a workspace with no
+container can't be targeted: Dex warns and opens in the current space.
+
+**Wrong app or site picked.** Add an alias in `dex.toml`. Aliases match exactly, before any
+fuzzy matching.
+
+**Close / kill does nothing.** Set `process` on the app. Dex never touches its own process or
+ancestors, or system processes.
+
+**Logs.** Agent output goes to `<data>\logs\<agent>-<time>.log`. Daemon logs go to its console.

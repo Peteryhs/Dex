@@ -1,0 +1,51 @@
+[project]
+name = "dex"
+version = "0.1.0"
+description = "Offline non-generative desktop command router"
+requires-python = ">=3.11"
+dependencies = [
+    "rapidfuzz>=3.9",
+    "psutil>=5.9",
+    "websockets>=12",
+]
+
+[project.optional-dependencies]
+ml = ["onnxruntime", "tokenizers", "numpy"]
+hotkeys = ["pynput; sys_platform != 'win32'"]
+
+[project.scripts]
+dex = "dex.main:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dex"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+disallow_untyped_defs = true
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+mypy_path = "src"
+
+[tool.uv]
+exclude-newer = "2026-12-07T00:00:00Z"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src", "."]

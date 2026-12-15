@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "Dex bridge",
+  "version": "0.1.0",
+  "description": "Lets the local Dex daemon open tabs and read/click page elements.",
+  "browser_specific_settings": {
+    "gecko": { "id": "dex@local" }
+  },
+  "permissions": [
+    "tabs",
+    "cookies",
+    "contextualIdentities",
+    "<all_urls>",
+    "webNavigation"
+  ],
+  "background": {
+    "scripts": ["handler.js", "connect.js", "background.js"],
+    "persistent": true
+  }
+}

@@ -1,0 +1,399 @@
+# Dex design
+
+Dex is an offline, non-generative desktop command router: one utterance in
+(typed in a palette, or dictated through Hex), a deterministic plan out, executed
+through OS / browser / agent adapters. No LLM. Embeddings are an optional
+tie-breaker, never on the hot path.
+
+Primary target is Windows (ARM64 and x64). macOS/Linux adapters are best-effort.
+
+## Principles
+
+1. **Lexical first.** Verb lexicon + RapidFuzz + SQLite FTS decide almost
+   everything in well under 10 ms. The ONNX embedder loads only when lexical
+   evidence is ambiguous, and unloads after 120 s idle. Dex works with no model
+   installed at all.
+2. **Destructive verbs are exact.** kill / close / restart only ever come from an
+   exact lexicon match; never from fuzzy or semantic intent matching.
+3. **Everything external is a `typing.Protocol`** (`adapters/base.py`). The engine
+   is tested with fakes; real adapters import their OS/GUI libs lazily.
+4. **Degrade, don't fail.** No extension connected -> open the URL through the
+   browser executable and resolve "go to X" through history instead of clicking.
+   No model -> lexical ranking only. No Hex -> type into the palette.
+5. **Quiet daemon.** No polling loops. Everything blocks on I/O (socket select,
+   Win32 message queue, Tk event loop). History re-sync is triggered by commands,
+   not timers.
+6. No utterance/semantic plan cache: parsing costs microseconds and resolution
+   must reflect current state. (Deliberate deviation from the original spec.)
+
+## Facts the design depends on (verified on the dev machine)
+
+- Zen "profiles" in the user's sense are **Zen workspaces**, optionally bound to a
+  Firefox **container** (`zen_workspaces(name, container_id)` in `places.sqlite`,
+  container names in `containers.json`). There is usually one real Firefox
+  profile. Zen pref `zen.workspaces.force-container-workspace` (default true)
+  moves a tab opened in container N to the workspace bound to N. So a "context"
+  = container, applied by the extension via `cookieStoreId: "firefox-container-N"`.
+  WebExtensions cannot address workspaces directly; a workspace with no container
+  cannot be targeted (warn, open normally).
+- `places.sqlite` (+ `-wal`) can be copied while Zen runs (~15 ms for 31 MB).
+  Zen-specific tables: `zen_pins(title,url,container_id,workspace_uuid,is_essential)`,
+  `zen_workspaces(uuid,name,container_id,position)`. Plain Firefox lacks them -
+  every Zen table is optional.
+- Zen install: `%ProgramFiles%\Zen Browser\zen.exe`, data root `%APPDATA%\zen`
+  (`installs.ini` `Default=` wins over `profiles.ini`).
+- Zen accepts unsigned XPIs when `xpinstall.signatures.required=false`, provided
+  the manifest carries an explicit gecko add-on id.
+- Hex CLI (`hex` / `%APPDATA%\hex\bin\hex.com`): `hex dictation start`, then
+  `hex dictation stop --print` prints the transcript. Exit 4 = no speech,
+  3 = Hex not running.
+- Hermes CLI: `hermes chat --query-file - -Q -c <name> --create-if-missing`
+  reads one query from stdin, runs non-interactively, continues a named session.
+- No tmux on Windows.
+- Wheels exist for win-arm64 / CPython 3.12-3.14: onnxruntime, tokenizers,
+  numpy, rapidfuzz, psutil, websockets.
+- Model: `TaylorAI/bge-micro-v2`, revision `3edf6d7de0faa426b09780416fe61009f26ae589`,
+  files `onnx/model_quantized.onnx`, `tokenizer.json`, `1_Pooling/config.json`.
+
+## Pipeline
+
+```
+utterance
+  -> nlp.itn.normalize          spoken numbers, punctuation, filler
+  -> nlp.splitter.split         verb-anchored clauses, greedy payload sinks
+  -> nlp.grammar.parse_clause   Intent + raw slots (exact verb lexicon)
+  -> nlp.router.Router.plan     pronouns, target resolution, browser-span collapse
+  -> engine.DexEngine.execute   adapters; stops at first failed step
+```
+
+### itn.normalize(text) -> str
+- Collapse whitespace, strip leading wake/filler ("hey dex", "um", "uh", "please",
+  "can you", "could you", "would you", "i want you to", "okay", "so"), strip
+  trailing sentence punctuation. Case is preserved (payloads are passed verbatim);
+  all matching is case-insensitive.
+- Spoken numbers: a run of >= 2 number words becomes digits. Without scale words,
+  groups concatenate ("one seventeen" -> 117, "one one seven" -> 117, "three oh
+  five" -> 305, "twenty twenty six" -> 2026). With hundred/thousand it is
+  arithmetic ("one hundred and seventeen" -> 117). A single number word is left
+  alone ("open one note"); `number_fold()` (used by rankers on both sides) also
+  folds single words.
+- Filler is also stripped at the start of every clause after splitting.
+
+### splitter.split(text) -> list[str]
+- Separators: `,` `;` `and` `then` `and then` `after that` `next` `also` (and
+  combinations like ", and then").
+- **Verb-anchored**: a separator splits only when what follows starts with a
+  known verb phrase. "open pull and push docs" does not split.
+- **Greedy sinks**: once a clause starts with a sink verb (tell, ask, say, type,
+  search for, search, google, look up) the rest of the utterance belongs to it.
+  "tell it to pull and push, then open spotify" is one clause.
+
+### grammar
+`VERBS`: phrase -> (Intent, flags), longest phrase first, matched at clause start.
+
+| Intent  | phrases | notes |
+|---------|---------|-------|
+| OPEN    | open, launch, start, run, bring up, pull up, show me | apps or sites |
+| GOTO    | go to, navigate to, head to, visit, take me to, load | prefers page/site |
+| FOCUS   | switch to, focus on, focus, jump to, go back to | |
+| CLOSE   | close, quit, exit | graceful: `kill(force=False)` |
+| KILL    | force kill, force quit, force close, kill, terminate, end task | force=True iff phrase starts with "force" |
+| RESTART | restart, relaunch, reboot | |
+| TELL    | tell, ask | `tell <agent> to <payload>` / `tell <agent> that ...` / `tell <agent> <payload>` |
+| CLICK   | click on, click, press, tap, select, hit | in-page |
+| SEARCH  | search for, search, google, look up | web search URL |
+| SYSTEM  | whole-clause patterns, checked before verb parsing (below) | lock, volume, mute, media keys |
+
+Verbs match only when followed by whitespace or the end of the clause, so
+`google.com` is not the `google` verb.
+
+System patterns (case-insensitive, after normalize; `N percent` is normalized to `N%`,
+number words folded). They are also splitter verbs ("open spotify and pause" splits)
+but never greedy sinks:
+- lock: `lock`, `lock (the|my) (screen|computer|pc|laptop|device)`, `lock it`
+- volume set: `[set|turn|put] [the|my] volume [to|at] N[%| percent]` (clamped 0-100)
+- volume step: `volume up|down [by N]`, `turn (it|the volume) up|down`, `louder`/`quieter`
+  (default step 10)
+- mute: `mute`, `unmute`, `mute (the) (volume|sound|audio)` -> `mute_toggle`
+- media: `pause|play|resume|play pause` (only as the whole clause) -> play_pause;
+  `next [track|song]`, `skip [track|song]` -> next; `previous [track|song]`,
+  `last (track|song)`, `go back a (track|song)` -> previous
+
+No verb: implicit OPEN (`implicit=True`) - "gemini" alone opens Gemini. Implicit
+open is strict: it may only resolve to a config alias, a remembered choice, an app
+scoring >= 95, or a site from source alias/pin/bookmark/origin scoring >= 95. Never
+history (fuzzy or hybrid) and never a novel URL; otherwise error "didn't understand".
+Unknown leading verb + embedder available: nearest verb phrase by cosine
+(>= 0.75), restricted to OPEN/GOTO/FOCUS/SEARCH. Never destructive intents.
+
+Target slot cleanup (not payloads): strip articles, possessive `'s`, trailing
+"page|website|site|app|tab|window", leading "the|my|a".
+
+### router
+`Router.plan(utterance, session) -> Plan`. Pure w.r.t. side effects: reads the
+DB and adapters' read-only views only.
+
+Pronouns (it, that, them, there) resolve to `session.active_target`.
+
+Literal domains/URLs: an OPEN/GOTO target (after cleanup) that looks like
+`[https://]label(.label)+[:port][/path]` with an alphabetic TLD of 2+ characters (not a
+common file extension) opens directly (`https://` prepended), without confirmation,
+ahead of apps and history. ITN turns " dot com/ca/org/net/io/dev/ai/app" between word
+characters into ".com" etc.; "slash" is left alone.
+
+OPEN/FOCUS target resolution, in order:
+1. Config aliases (`[apps.*]`, `[sites.*]`, `[agents.*]`, each with `aliases`):
+   normalized exact match.
+2. Remembered choice (`choices` table) for this exact normalized query.
+3. App match (installed-app index + running processes), RapidFuzz on names.
+4. Site match (`UrlResolver`).
+OPEN on an agent -> `AGENT_OPEN` (focus its window; if none, launch the agent's `app`
+through the AppAdapter; fail when no app is configured). FOCUS on an agent ->
+`AGENT_FOCUS` (a missing window is only a warning, so a following "tell it ..." still
+sends).
+Pick: app score >= 95 -> app (unless inside a browser span); else confident site;
+else app >= 88; else, for OPEN only, novel-URL action. Exception: outside a browser
+span, a site candidate from an alias, pin or bookmark scoring >= 95 beats an app that
+comes only from the installed-app index (a config `[apps.*]` alias is matched earlier
+and a currently running app still wins). The losing option goes into `alternatives`,
+which the palette can offer.
+
+Browser span: starts at a step targeting the browser app or a site, continues
+while steps are OPEN/GOTO/CLICK, and exists only within one utterance. Nothing carries
+across utterances for OPEN/GOTO resolution: a leading "go to X" is ordinary
+site-then-app resolution (`URL_OPEN`). Across utterances only CLICK uses the session
+(last tab) and pronouns use `active_target`. Inside a span:
+- OPEN/GOTO targets prefer sites over apps.
+- `[OPEN browser-app][OPEN site]` collapses to the site step (the browser adapter
+  launches the browser itself). The site's context back-propagates to the
+  collapsed browser step, i.e. the launch happens in that context.
+- GOTO/CLICK after a site step becomes `PAGE_GOTO` / `PAGE_CLICK` on that tab.
+  `PAGE_GOTO` at execution: poll snapshot+rank until a node is accepted or
+  timeout; on timeout or no extension, fall back to `UrlResolver` (same-host
+  candidates first). `PAGE_CLICK` has no URL fallback.
+GOTO outside a span: site, then app.
+
+Site context: alias `context` > Zen pin's container > none. Context name ->
+container via workspace name, then container name (case-insensitive).
+
+### Step kinds (types.py)
+`APP_OPEN(app)`, `APP_FOCUS(name)`, `URL_OPEN(url, context, novel, needs_confirm)`,
+`PAGE_GOTO(query, fallback_host)`, `PAGE_CLICK(query)`, `PROC_KILL(name, force)`,
+`PROC_RESTART(name)`, `AGENT_OPEN(agent)`, `AGENT_FOCUS(agent)`,
+`AGENT_SEND(agent, payload)`, `SYSTEM(action, value | name)` (`lock`, `volume_set`,
+`volume_step`, `mute_toggle`, `media` with the key in `name`).
+`Plan(utterance, normalized, steps, errors)`; `StepResult(ok, detail, warning)`;
+`RunResult(plan, results, ok, ms, needs_confirm)`. All JSON-serializable
+(`to_dict()`).
+
+## Resolution components
+
+### UrlResolver (adapters/url_resolver.py)
+`resolve(query, host_hint=None) -> list[UrlCandidate(url, title, score, source, context)]`
+0. site constraint (before everything but the alias): with >= 2 non-stopword tokens
+   ("on/in/from/at/to" count as stopwords) where one token T equals the registrable
+   label (label left of the public suffix; 2-label suffix for `co.uk`-style) of a host in
+   `origins`, search history restricted to those hosts for the REMAINING tokens (all
+   must be covered, digit-lock applies; score as in step 4, ties by frecency then shorter
+   URL). If anything qualifies that is the answer (lexical only, never the embedder);
+   otherwise continue unconstrained. Pin/bookmark/origin hits for the bare site do not
+   short-circuit it.
+1. alias exact -> score 100.
+2. pins/bookmarks: title WRatio >= 85, or query equals a host label.
+3. origins: for 1-2 token queries, token equals a label of the host
+   ("gemini" -> gemini.google.com, "learn" -> learn.uwaterloo.ca); rank by origin
+   frecency; https preferred.
+4. history. First typo repair: each non-stopword token of length >= 4 with no FTS hit
+   (exact or prefix) is replaced by the closest term in the `history_vocab`
+   (`fts5vocab`) table with Damerau-Levenshtein normalized similarity >= 0.8 (ties:
+   higher doc count); the candidate carries the note `read 'x' as 'y'`, which the
+   router surfaces as a step warning. Candidates are de-duplicated: one per URL without `#fragment` (the
+   fragment-less URL if present, else the most frecent), then one per identical
+   (host, title) keeping the most frecent.
+   *Lexical*: FTS5 (prefix match, bm25, top 200, rows must contain at least
+   ceil(0.6 * n) of the n non-stopword query tokens) then rerank:
+   `0.55*token_set_ratio(query, title + url words) + 0.25*coverage + 0.20*frecency_norm`,
+   times 0.3 if digit-lock fails (every number in the query must appear as a whole
+   token in title/url). Accept when coverage of non-stopword query tokens >= 0.6
+   and fuzzy >= 70. If FTS returns nothing, RapidFuzz over the 5000 highest
+   frecency titles. Order: `(-round(score, 1), -title_coverage, len(url))`, where
+   title_coverage counts query tokens found as whole tokens in the title only.
+5. Regimes. `best_cov` is the highest coverage among accepted lexical candidates.
+   - Decisive (`best_cov == 1.0`) or no embedder: lexical result only; the embedder is
+     never touched.
+   - Weak (`best_cov < 1.0` or nothing accepted) with an embedder: recall pool = FTS
+     OR of the tokens, bm25 order, top 40, de-duplicated, digit-lock mandatory. Embed
+     the query and `"{title} {url words}"[:200]` per candidate (one batched call);
+     `final = 0.5 * lexical_score + 50 * cosine`. Accept only if cosine >= 0.75 AND
+     coverage >= 0.5 AND digit-lock holds; order by `final`. If none is accepted, fall
+     back to the lexical result, then to step 6.
+   Alias/pin/bookmark hits scoring >= 95 skip the history stage entirely.
+6. Nothing accepted: novel URL from `urls.novel_template`
+   (default `https://duckduckgo.com/?q=!ducky+{query}`), `needs_confirm` from
+   `urls.confirm_novel` (default true). Only network-touching path.
+
+### ax_ranker.rank(query, nodes, embedder=None) -> list[Ranked(node, score, lexical)]
+- Names folded with `number_fold` + casefold.
+- Lexical: WRatio. Coverage: fraction of query tokens present as whole tokens.
+- Digit-lock: query numbers must appear as whole tokens in the node name, else
+  lexical x 0.3 ("math 117" must not click "MATH 115").
+- RRF (k=60) over lexical rank and coverage rank; cosine rank joins only when the
+  top lexical is < 90 or its margin over #2 is < 8, and an embedder exists.
+  Embedding is done in batches of 16.
+- Accept: best lexical >= 80 with digit-lock satisfied, or cosine >= 0.6 with
+  digit-lock satisfied. Ties: links/buttons first, then in-viewport, then DOM order.
+
+### Embedder (nlp/embeddings.py)
+`OnnxEmbedder(model_dir)`: session created on first use with
+`enable_cpu_mem_arena=False`, `enable_mem_pattern=False`, `intra_op_num_threads=2`,
+`inter_op_num_threads=1`; tokenizer truncation 64; batch 16; pooling per the
+model's `1_Pooling/config.json`; L2-normalized float32. A `threading.Timer`
+drops session + tokenizer after `idle_unload_s` (120). numpy/onnxruntime/tokenizers
+are imported inside the loader only. `load_embedder(config)` returns `None` when
+the model dir or packages are missing.
+
+## Storage (storage/db.py) - one SQLite file, WAL
+- `meta(key, value)`
+- `history(id, url, title, host, frecency, kind)` kind in `page|bookmark|pin`, plus
+  `history_fts` (fts5, unicode61, `prefix='2 3'`) over title + url words
+- `origins(host, prefix, frecency)`
+- `contexts(name, kind, container_id)` kind in `workspace|container`
+- `pins(url, title, container_id, workspace)`
+- `apps(name, app_id, source)`
+- `choices(query, kind, value, count, ts)`
+- `log(ts, utterance, plan_json, ok, ms)` (capped at 2000 rows)
+
+`storage/zen_discovery.py`: locate data root + profile (config override >
+installs.ini > profiles.ini Default=1), `snapshot_places()` (copy main + `-wal`
+to a temp dir, 3 retries, always cleaned up), `sync(db)` (full rebuild of
+history/origins/contexts/pins in one transaction; top `history.max_rows`=30000 by
+frecency, `hidden=0`). Staleness = source mtime changed since last sync and last
+sync older than `history.min_sync_interval_s` (600). Synced on daemon start and,
+when stale, in the background after a command completes.
+
+## Adapters (adapters/base.py Protocols)
+- `ProcessAdapter`: `find(name) -> list[ProcInfo]`, `kill(name, force) -> ProcResult`,
+  `restart(name) -> ProcResult`.
+- `AppAdapter`: `list_apps()`, `launch(app)`, `focus(name) -> bool`, `running_names()`.
+- `BrowserAdapter` (async): `connected`, `open_url(url, context) -> OpenResult`,
+  `snapshot(tab_id)`, `click(tab_id, node_id)`.
+- `AgentAdapter`: `focus() -> bool`, `send(payload) -> AgentResult`.
+- `DictationAdapter`: `start()`, `stop() -> str | None`.
+- `SystemAdapter`: `lock()`, `volume_set(percent)`, `volume_step(delta)`, `mute_toggle()`,
+  `media(key)` with key in `play_pause|next|previous`; all return `ProcResult`.
+
+### System (adapters/system_win.py)
+Windows, ctypes only: lock = `user32.LockWorkStation()`; media/mute = `keybd_event` with
+the media virtual keys (play/pause 0xB3, next 0xB0, previous 0xB1, mute 0xAD); volume
+step = volume up/down key presses (0xAF/0xAE, 2% each); volume set = 50 presses down
+then round(percent/2) up. This is deliberately the media-key route (shows the OSD);
+switch to IAudioEndpointVolume if exact levels matter. Other platforms return
+`ProcResult(False, "not supported on this OS")`. The engine defaults to a null adapter.
+
+### Processes (adapters/os_apps.py, psutil)
+Name match: config `apps.<x>.process` > exact stem (case-insensitive, `.exe`
+dropped) > fuzzy >= 90. Kill acts on the whole matching set, children first;
+`force` -> `kill()`, else `terminate()` then `kill()` after 3 s. Never touches
+Dex's own process or ancestors, PID 0/4, or the protected list (csrss, wininit,
+winlogon, lsass, services, smss, svchost, dwm, explorer, system, registry, init,
+systemd, launchd, kernel_task, windowserver, loginwindow). Restart: remember exe
++ args + cwd of the root process, kill, relaunch through the app index when the
+app is known, else the remembered exe. Not running -> just launch.
+
+### Apps
+Windows: index from `Get-StartApps` (one PowerShell call, stored in `apps`,
+refreshed when older than 24 h or on a miss); launch: if the AppID is an existing
+file path, start it detached; otherwise `os.startfile("shell:AppsFolder\<AppID>")`
+(ShellExecute; `explorer.exe shell:AppsFolder\<AppID>` silently does nothing for custom
+AUMIDs). Every launched process gets a scrubbed environment (`ELECTRON_RUN_AS_NODE`,
+`ELECTRON_NO_ATTACH_CONSOLE`, `CHROME_CRASHPAD_PIPE_NAME`, `VSCODE_*` removed), and
+`dex` removes them from its own environment at startup. When an app counts as running
+but `focus()` fails (tray-only), the engine launches it instead; focus via user32 (`EnumWindows`, match
+process stem then title, restore if minimized, `SetForegroundWindow` with the
+ALT-key workaround). macOS: `open -a`, `osascript ... activate`. Linux:
+`gtk-launch` / `wmctrl -a`. Non-Windows paths are untested.
+
+### Browser (adapters/browser.py)
+`Bridge`: WebSocket server on `127.0.0.1:<port>` (default 17321). First frame must
+be `{"type":"hello","role":"extension"|"client","token":...}` within 3 s; token
+compared with `hmac.compare_digest`; connections with an http(s) `Origin` are
+refused. One extension connection (newest wins). JSON RPC per
+`schemas/ws_protocol.json`: request `{id, method, params}`, response
+`{id, result}` or `{id, error:{code,message}}`, default timeout 5 s.
+`client` role lets `dex run` forward to the daemon: `dex.run`, `dex.status`,
+`dex.palette`.
+
+`ZenBrowser.open_url(url, context)`:
+- extension connected: `tabs.open {url, cookieStoreId?, reuse:true}`, then OS-focus
+  the browser window.
+- not connected, browser not running: start the browser, wait up to
+  `browser.connect_wait_s` (12) for the extension, then as above; if it never
+  connects, `zen.exe --new-tab <url>` + warning.
+- not connected, browser running: `zen.exe --new-tab <url>` + warning that
+  context was ignored.
+
+Extension RPC: `tabs.open`, `tabs.activate`, `tabs.get`, `page.snapshot`,
+`page.click`, `containers.list`, `ping`.
+
+### Extension (extension/, MV2, persistent, gecko id `dex@local`)
+- `handler.js`: `createHandler(browserApi)` -> `handle(method, params)`. No
+  globals; usable from Node (`module.exports`) and the background page.
+- `background.js`: reads `config.json` (written by `dex extension build`: port +
+  token), connects, sends hello, dispatches to the handler, reconnects with
+  backoff (1 s -> 10 s).
+- `content.js`: injected on demand. `snapshot`: visible interactive elements
+  (a[href], button, input, select, textarea, summary, [role=button|link|tab|
+  menuitem|option|checkbox|radio|switch], [onclick], [tabindex>=0]) walking
+  **open shadow roots recursively** (D2L course tiles live in nested shadow DOM);
+  accessible name from aria-label, aria-labelledby, text, title, alt, value,
+  placeholder; max 500 nodes, viewport first. `click(nodeId)`: scrollIntoView +
+  click, valid for the latest snapshot only.
+- `dex extension build` writes `extension/config.json` and zips `dist/dex.xpi`.
+
+### Hex (adapters/hex_bridge.py)
+`start()` -> `hex dictation start`; `stop()` -> `hex dictation stop --print`.
+Passive fallback needs no code: Hex pastes into the focused palette entry.
+
+### Agents (adapters/agent_bridge.py)
+`[agents.<name>]`: `aliases`, `window` (title/process to focus), `app` (Start-menu app
+launched by "open <agent>" when no window exists), `strategies` (ordered), `command`,
+`cwd`, `session`. Hermes defaults: `window = "Hermes"`, `app = "Hermes"`.
+- `cli` (default): spawn `command` detached with the payload on stdin, output to
+  `<data>/logs/<agent>-<ts>.log`; returns once spawned.
+  Hermes default: `hermes chat --query-file - -Q -c dex --create-if-missing`.
+- `tmux`: `tmux send-keys -t <target> -l <payload>` then Enter (when tmux exists).
+- `window_paste` (opt-in): focus window, clipboard paste, Enter. Windows only.
+
+## Daemon, CLI, UI
+- `dex daemon [--no-ui]`: main thread = Tk (hidden palette) or, with `--no-ui`,
+  just the asyncio loop. Engine + Bridge run on an asyncio loop in a worker
+  thread. Hotkey listener thread posts to the UI thread. Single instance = the
+  port bind.
+- `dex run "<utterance>" [--dry-run] [--yes] [--json]`: forwards to a running
+  daemon (so the extension connection is used); otherwise runs in-process with a
+  note that browser features are degraded.
+- `dex repl`, `dex palette` (ask the daemon to show it), `dex doctor`, `dex sync`,
+  `dex extension build`.
+- Palette (`ui/palette.py`, tkinter, lazy): borderless topmost entry. Enter runs;
+  result line underneath; hides ~1 s after success, stays on failure or
+  confirmation (Enter again confirms a novel URL); Esc hides; Up recalls the last
+  utterance.
+- Hotkeys (`ui/hotkey.py`): Windows `RegisterHotKey` via ctypes (no dependency);
+  other OSes via optional `pynput`. Defaults: palette `ctrl+alt+space`
+  (`cmd+shift+space` on macOS), voice toggle `ctrl+alt+d` (start Hex dictation;
+  again to stop, transcribe and run).
+
+## Config
+`dex.toml` lookup: `--config` > `$DEX_CONFIG` > `./dex.toml` > platform config dir.
+Data dir: `$DEX_DATA_DIR` > `%LOCALAPPDATA%\dex` / `~/.local/share/dex` /
+`~/Library/Application Support/dex`. Model dir: `$DEX_MODEL_DIR` > `<data>/models`.
+Auth token: generated once at `<data>/token`.
+
+## Budgets (scripts/benchmark.py, fresh subprocess)
+Peak RSS < 300 MB with the embedder loaded and 200 nodes encoded; plan latency
+p50 < 50 ms over the golden commands; idle daemon target ~40 MB.
+
+## Not built (yet)
+Browser tab controls (back/reload/close tab), typing into pages, autostart at
+login, alias-management CLI, options page for the extension, signed XPI,
+real macOS/Linux verification.
