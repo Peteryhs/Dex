@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000
@@ -11,6 +14,7 @@ EXIT_HEX_NOT_RUNNING = 3
 EXIT_NO_SPEECH = 4
 START_TIMEOUT_S = 5
 STOP_TIMEOUT_S = 30
+HEX_START_TIMEOUT_S = 20
 
 
 class HexError(RuntimeError):
@@ -74,6 +78,29 @@ class HexBridge:
         self._check(res)
         text = res.stdout.strip()
         return text or None
+
+    def ensure_running(self) -> None:
+        """Start the Hex app itself (`hex start`)."""
+        self._check(self._run(["start"], HEX_START_TIMEOUT_S))
+
+    def last_dictation(self, now: Callable[[], float] = time.time) -> tuple[str, float] | None:
+        """(text, age in seconds) of Hex's newest history entry if it is a dictation."""
+        try:
+            res = self._run(["history", "--limit", "1", "--json"], START_TIMEOUT_S)
+        except HexError:
+            return None
+        if res.returncode != 0:
+            return None
+        try:
+            entries = json.loads(res.stdout).get("entries") or []
+            entry = entries[0]
+            if entry.get("kind") != "dictation":
+                return None
+            text = str(entry["final_text"])
+            stamp = float(entry["timestamp_ms"]) / 1000.0
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+        return text, max(0.0, now() - stamp)
 
     def cancel(self) -> None:
         """Abort a dictation in progress without transcribing it."""

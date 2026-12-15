@@ -1,0 +1,168 @@
+"""One small, always-on-top, non-activating badge for everything that happens without the palette:
+listening, transcribing, a result flash and workflow recording. It never takes focus."""
+
+from __future__ import annotations
+
+import sys
+import tkinter as tk
+from typing import Any
+
+from dex.ui.format import FAIL, INFO, OK, WARN
+from dex.ui.palette import BG, COLORS, FG
+
+NO_ACTIVATE = 0x08000000
+TOOL_WINDOW = 0x00000080
+GWL_EXSTYLE = -20
+FLASH_MAX_CHARS = 90
+
+LISTENING_HOLD = "listening\u2026 release to run"
+LISTENING_LOCKED = "listening\u2026 press again to run"
+TRANSCRIBING = "transcribing\u2026"
+
+
+def recording_text(name: str, steps: int, hotkey: str) -> str:
+    unit = "step" if steps == 1 else "steps"
+    return f'recording "{name}" \u00b7 {steps} {unit} \u00b7 {hotkey} to finish'
+
+
+def truncate(text: str, limit: int = FLASH_MAX_CHARS) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+class Badge:
+    def __init__(self, root: tk.Tk, hotkey_label: str) -> None:
+        self.hotkey = hotkey_label
+        self.root = root
+        self.mode = "idle"  # idle | listening | transcribing | flash | recording
+        self.visible = False
+        self._recording: tuple[str, int] | None = None
+        self._job: str | None = None
+        self.window = tk.Toplevel(root)
+        self.window.withdraw()
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        self.window.configure(bg=BG, highlightthickness=1, highlightbackground="#3a3f4b")
+        self.dot = tk.Label(
+            self.window, text="\u25cf", bg=BG, fg=COLORS[FAIL], font=("Segoe UI", 11)
+        )
+        self.label = tk.Label(self.window, text="", bg=BG, fg=FG, font=("Segoe UI", 10))
+        self.dot.pack(side="left", padx=(10, 4), pady=6)
+        self.label.pack(side="left", padx=(0, 12), pady=6)
+
+    # ---- inspection (tests)
+    def text(self) -> str:
+        return str(self.label.cget("text"))
+
+    def dot_color(self) -> str:
+        return str(self.dot.cget("fg"))
+
+    # ---- states
+    def _apply(self, mode: str, text: str, level: str, dot: str = "\u25cf") -> None:
+        self._cancel_job()
+        self.mode = mode
+        self.dot.configure(text=dot, fg=COLORS.get(level, FG))
+        self.label.configure(text=text)
+        self._present()
+
+    def set_listening(self, locked: bool) -> None:
+        self._apply("listening", LISTENING_LOCKED if locked else LISTENING_HOLD, FAIL)
+
+    def set_transcribing(self) -> None:
+        self._apply("transcribing", TRANSCRIBING, INFO, dot="\u2026")
+
+    def flash(self, text: str, level: str = INFO, ms: int = 1800) -> None:
+        """Show a line for `ms` (one-shot timer), then go back to recording or disappear."""
+        self._apply("flash", truncate(text), level if level in (OK, WARN, FAIL, INFO) else INFO)
+        self._job = self.window.after(ms, self._flash_done)
+
+    def _flash_done(self) -> None:
+        self._job = None
+        if self._recording is not None:
+            self.mode = "idle"
+            self.update(*self._recording)
+        else:
+            self.hide()
+
+    def update(self, name: str, steps: int) -> None:
+        """Recording state: `recording "<name>" · N steps · <hotkey> to finish`."""
+        self._recording = (name, steps)
+        if self.mode in ("flash", "listening", "transcribing"):
+            return  # a transient state is showing; recording text returns afterwards
+        self.mode = "recording"
+        self.dot.configure(text="\u25cf", fg=COLORS[FAIL])
+        self.label.configure(text=recording_text(name, steps, self.hotkey))
+        if self.visible:
+            self._place()
+
+    def show(self) -> None:
+        """Show the recording badge."""
+        if self._recording is not None and self.mode in ("idle", "recording"):
+            self.mode = "recording"
+            self.dot.configure(text="\u25cf", fg=COLORS[FAIL])
+            self.label.configure(text=recording_text(*self._recording, self.hotkey))
+        self._present()
+
+    def hide(self) -> None:
+        self._cancel_job()
+        self.mode = "idle"
+        self._recording = None
+        self._withdraw()
+
+    def stop_transient(self) -> None:
+        """Leave listening/transcribing: back to recording, or gone."""
+        self._cancel_job()
+        if self._recording is not None:
+            self.mode = "idle"
+            self.update(*self._recording)
+        else:
+            self.mode = "idle"
+            self._withdraw()
+
+    def _cancel_job(self) -> None:
+        if self._job is not None:
+            try:
+                self.window.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+
+    # ---- window
+    def _place(self) -> None:
+        self.window.update_idletasks()
+        width = self.window.winfo_reqwidth()
+        x = (self.window.winfo_screenwidth() - width) // 2
+        self.window.geometry(f"+{x}+12")
+
+    def _present(self) -> None:
+        self.visible = True
+        self._place()
+        self.window.deiconify()
+        self.window.attributes("-topmost", True)
+        self._no_focus()
+
+    def _withdraw(self) -> None:
+        self.visible = False
+        self.window.withdraw()
+
+    def _no_focus(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            from dex.adapters import winutil
+
+            hwnd = winutil.tk_toplevel_hwnd(self.window.winfo_id())
+            user32: Any = ctypes.windll.user32
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | NO_ACTIVATE | TOOL_WINDOW)
+        except Exception:
+            pass
+
+    def destroy(self) -> None:
+        self._cancel_job()
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass

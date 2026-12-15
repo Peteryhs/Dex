@@ -79,6 +79,7 @@ class Bridge:
         self.on_client_request = on_client_request
         self.hello_timeout_s = hello_timeout_s
         self.on_event: Callable[[str, dict[str, Any]], None] | None = None
+        self.on_connection: Callable[[bool], None] | None = None
         self._listeners: dict[str, list[Callable[[dict[str, Any]], None]]] = {}
         self._server: Server | None = None
         self._ext: _ExtensionConn | None = None
@@ -149,6 +150,7 @@ class Bridge:
         old = self._ext
         self._ext = conn
         self._connected.set()
+        self._announce(True)
         if old is not None:
             old.fail_all("replaced", "a newer extension connection took over")
             with contextlib.suppress(Exception):
@@ -178,6 +180,15 @@ class Bridge:
             if self._ext is conn:
                 self._ext = None
                 self._connected.clear()
+                self._announce(False)
+
+    def _announce(self, connected: bool) -> None:
+        log.info("browser extension %s", "connected" if connected else "disconnected")
+        if self.on_connection is not None:
+            try:
+                self.on_connection(connected)
+            except Exception:
+                log.exception("connection handler failed")
 
     def _dispatch_event(self, msg: dict[str, Any]) -> None:
         name, data = msg.get("event"), msg.get("data")

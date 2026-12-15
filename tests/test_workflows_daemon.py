@@ -1,3 +1,4 @@
+# ruff: noqa: F811
 from __future__ import annotations
 
 import time
@@ -69,7 +70,7 @@ def wait_for(predicate: Any, seconds: float = 5.0) -> None:
 def test_recording_hooks_drive_the_palette_and_the_indicator(running_daemon) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
     config, daemon, _thread = running_daemon
     pal, ind = Pal(), Ind()
-    daemon.palette, daemon.indicator = pal, ind
+    daemon.palette, daemon.badge = pal, ind
     daemon.recorder.sources = [Source()]
     started = call_daemon(config, "dex.run", {"utterance": "learn workflow exam 115"})
     assert started["ok"] and ("hide",) in pal.calls and ("show",) in ind.calls
@@ -93,7 +94,7 @@ def test_recording_hooks_drive_the_palette_and_the_indicator(running_daemon) -> 
 def test_limits_and_stop_recording_go_to_review_when_a_palette_exists(running_daemon) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
     config, daemon, _thread = running_daemon
     pal, ind = Pal(), Ind()
-    daemon.palette, daemon.indicator = pal, ind
+    daemon.palette, daemon.badge = pal, ind
     daemon.recorder.sources = [Source()]
     daemon.recorder.max_events = 2
     call_daemon(config, "dex.run", {"utterance": "learn workflow exam 115"})

@@ -23,17 +23,34 @@ The extension is unsigned.
 3. Re-run `uv run dex extension build` and reinstall only if you change the port or delete
    `<data>\token`.
 
-## 3. Start the daemon
+## 3. Start Dex (once)
 
 ```powershell
-uv run dex daemon
+uv run dex install
 ```
 
-Stop it with `uv run dex quit`. Ctrl+C stops `--no-ui` immediately; with the UI, Windows' Tk
-loop doesn't see Ctrl+C until its next event, so use `dex quit`. `--no-ui` runs without the
-palette and hotkeys. Only one daemon can run: the port bind
-(default 17321) is the lock. `uv run dex doctor` should now show the daemon and
-"extension: connected".
+That is the normal path, and the only step you repeat after moving the folder. It writes a
+Start Menu shortcut and a Startup shortcut (so Dex starts at login), then starts the daemon: no
+console window, a tray icon, the palette on `Ctrl+Alt+Space`. After that there is nothing to
+run. `uv run dex install --no-startup` skips the start-at-login shortcut (you can toggle it later
+from the tray menu), and `uv run dex uninstall` removes the shortcuts.
+
+Day to day:
+
+- `uv run dex start` starts it without a window (it says "already running" if it is);
+  `uv run dex stop` quits it; `uv run dex restart` does both. Starting Dex again from the
+  Start Menu while it runs just shows the palette.
+- The tray icon: left click toggles the palette, right click opens the menu (start/stop
+  listening, record a workflow, open the config or the log, run `doctor`, start at login, quit).
+  The tooltip says "extension offline" when the browser extension isn't connected.
+- Logs go to `<data>\logs\daemon.log` (the tray's "Open log").
+- `uv run dex daemon` still runs it in the foreground (add `--no-ui` for no palette or
+  tray, `--no-hotkeys`, `--no-tray`). Only one daemon runs: the port (default 17321) is the lock.
+- Your config can live in `%APPDATA%\dex\dex.toml` or next to the project as `dex.toml`;
+  `install` and `start` remember the absolute path, so it doesn't matter where they were run.
+
+`uv run dex doctor` should now show the daemon, "extension: connected", the log and the
+shortcut.
 
 ## 4. Try it without side effects
 
@@ -51,10 +68,20 @@ through its command line.
 
 - `Ctrl+Alt+Space` shows the palette. Enter runs, Esc hides, Up recalls the last command.
   `uv run dex palette` shows it from a terminal.
-- `Ctrl+Alt+D` starts Hex dictation ("Listening..."). Press it again to stop, transcribe and
-  run the transcript. This needs Hex running.
+- **Voice is hold-to-talk.** Hold `Ctrl+Alt+D`, speak, release: Dex transcribes through Hex and
+  runs it. A small "listening... release to run" badge appears; the palette does not, so
+  your current window keeps the focus ("type hello", "close this" mean that window). A quick tap
+  instead locks the recording ("press again to run"); press again to finish. It stops by itself
+  after 45 seconds. Esc in the palette or the palette hotkey cancels.
+- On success the result flashes on the badge for a moment. If Dex needs you (a confirmation, a
+  workflow question, a failure) the palette opens with what you said so you can fix it and press
+  Enter. Rate runs from the palette as usual.
+- Using Hex's own shortcut while the palette is focused also works: Dex notices that the pasted
+  text is Hex's latest dictation and submits it. Typing or pasting something else does nothing.
+- If Hex isn't running Dex starts it once. This needs Hex installed.
 
-Change both under `[hotkeys]` in `dex.toml`.
+Change the hotkeys under `[hotkeys]` and the timing under `[voice]` (`hold_ms`, `max_s`,
+`submit_hex_paste`, `auto_start_hex`) in `dex.toml`.
 
 ## 6. Configure
 

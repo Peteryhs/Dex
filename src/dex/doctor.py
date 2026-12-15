@@ -11,6 +11,7 @@ from dex.adapters.browser import find_zen_exe
 from dex.adapters.hex_bridge import HexBridge, HexError, find_hex
 from dex.client import DaemonError, DaemonUnavailable, call_daemon
 from dex.config import Config
+from dex.logsetup import log_path
 from dex.model_files import verify
 from dex.storage import zen_discovery
 from dex.storage.db import Database
@@ -141,6 +142,24 @@ def run_doctor(config: Config) -> tuple[list[str], int]:
         add(OK, "hotkeys: pynput")
     else:
         add(WARN, "hotkeys: pynput missing (install the hotkeys extra)")
+
+    log_file = log_path(config)
+    add(
+        OK if log_file.is_file() else WARN,
+        f"daemon log: {log_file}" + ("" if log_file.is_file() else " (not written yet)"),
+    )
+    if sys.platform == "win32":
+        from dex import install_win
+
+        startup = install_win.shortcut_paths()[1]
+        add(
+            OK if startup.is_file() else WARN,
+            f"start at login: {'shortcut present' if startup.is_file() else 'no shortcut'} "
+            f"({startup}; `dex install` creates it)",
+        )
+        add(OK, "tray: Shell_NotifyIcon (ctypes)")
+    else:
+        add(WARN, "tray: not available on this OS")
 
     code = 1 if any(line.startswith(FAIL) for line in lines) else 0
     return lines, code

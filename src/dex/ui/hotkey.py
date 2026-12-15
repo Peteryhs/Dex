@@ -21,6 +21,13 @@ WM_QUIT = 0x0012
 _MASKS = {"alt": MOD_ALT, "ctrl": MOD_CONTROL, "shift": MOD_SHIFT, "win": MOD_WIN}
 
 
+def key_is_down(vk: int) -> bool:
+    """Physical state of a virtual key right now (Windows only)."""
+    if sys.platform != "win32":
+        return False
+    return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+
+
 def default_hotkeys() -> dict[str, str]:
     palette = "cmd+shift+space" if sys.platform == "darwin" else "ctrl+alt+space"
     return {"palette": palette, "voice": "ctrl+alt+d"}

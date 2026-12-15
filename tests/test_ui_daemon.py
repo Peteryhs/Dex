@@ -269,6 +269,7 @@ def test_daemon_palette_wiring_with_a_fake_palette(config: Config, tmp_path: Pat
     pal = FakePalette()
     daemon.palette = pal  # type: ignore[assignment]
     daemon.hex = FakeHex()  # type: ignore[assignment]
+    daemon.voice.hex = daemon.hex
     daemon._origin = WindowRef(1, 2, "zen", "Homepage")
     daemon.db.add_log("open learn", "{}", True, 1.0)
     daemon._show_palette()
@@ -281,12 +282,14 @@ def test_daemon_palette_wiring_with_a_fake_palette(config: Config, tmp_path: Pat
     assert seq == 5 and preview.steps[0].text == "open learn.uwaterloo.ca [School]"
     daemon._palette_cancel_listen()
     assert FakeHex.cancelled == 0  # not listening: nothing to cancel
-    daemon._listening = True
+    from dex.voice import HOLD
+
+    daemon.voice.state = HOLD
     daemon._palette_cancel_listen()
     deadline = time.time() + 5
     while FakeHex.cancelled == 0 and time.time() < deadline:
         time.sleep(0.01)
-    assert FakeHex.cancelled == 1 and daemon._listening is False
+    assert FakeHex.cancelled == 1 and daemon.voice.state == "idle"
 
 
 def test_daemon_learn_rpc_round_trip(running_daemon) -> None:  # type: ignore[no-untyped-def]

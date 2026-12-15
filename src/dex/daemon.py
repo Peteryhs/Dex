@@ -12,23 +12,37 @@ from typing import TYPE_CHECKING, Any
 
 import psutil
 
+from dex import install_win
 from dex.adapters.agent_bridge import CommandAgent
 from dex.adapters.browser import Bridge, BridgeError, ZenBrowser, load_or_create_token
 from dex.adapters.files_os import OsFiles
-from dex.adapters.hex_bridge import HexBridge, HexError
+from dex.adapters.hex_bridge import HexBridge
 from dex.adapters.os_apps import PsutilProcessAdapter, make_app_adapter
 from dex.adapters.system_win import make_system_adapter
 from dex.adapters.ui_win import make_ui_adapter
-from dex.config import Config
+from dex.config import Config, platform_config_path
 from dex.engine import DexEngine
+from dex.logsetup import asyncio_exception_handler, log_path
 from dex.nlp.embeddings import load_embedder
 from dex.storage import zen_discovery
 from dex.storage.db import Database
 from dex.types import Preview, RunResult, WindowRef
-from dex.ui.format import format_combo
-from dex.ui.hotkey import HotkeyListener, default_hotkeys
+from dex.ui import tray_win
+from dex.ui.format import format_combo, format_result
+from dex.ui.hotkey import HotkeyListener, default_hotkeys, key_is_down, parse_hotkey
 from dex.ui.palette_model import RunRequest, origin_label
 from dex.ui.preview_sched import PreviewScheduler
+from dex.ui.tray_menu import TrayStatus
+from dex.version import version_string
+from dex.voice import (
+    HOLD,
+    IDLE,
+    LOCKED,
+    STARTING,
+    TRANSCRIBING,
+    VoiceSession,
+    matches_hex_dictation,
+)
 from dex.workflows.compile import WorkflowDraft, compile_events
 from dex.workflows.events import RecEvent, Recorder
 from dex.workflows.sources import BrowserRecordSource, UiaRecordSource
@@ -61,14 +75,30 @@ def _origin_from(raw: Any) -> WindowRef | None:
         return None
 
 
+def _open_file(path: Any) -> None:
+    """Open a file with its default app (Windows); elsewhere just log where it is."""
+    try:
+        if sys.platform == "win32":
+            getattr(os, "startfile")(path)  # noqa: B009
+        else:
+            log.info("open %s", path)
+    except OSError as exc:
+        log.warning("couldn't open %s: %s", path, exc)
+
+
 HEAVY_MODULES = ("numpy", "onnxruntime", "tokenizers", "tkinter")
 HISTORY_LIMIT = 50
 
 
 class Daemon:
-    def __init__(self, config: Config, ui: bool = True) -> None:
+    def __init__(
+        self, config: Config, ui: bool = True, hotkeys: bool = True, tray: bool = True
+    ) -> None:
         self.config = config
         self.ui = ui
+        self.use_hotkeys = hotkeys
+        self.use_tray = tray
+        self.tray: Any = None
         self.db = Database(config.db_path)
         self.token = load_or_create_token(config.token_path)
         self.apps = make_app_adapter(config, self.db)
@@ -102,7 +132,7 @@ class Daemon:
         self.engine.review_hook = self._review_hook
         self.recorder.on_event = self._on_rec_event
         self.recorder.on_limit = self._on_rec_limit
-        self.indicator: Any = None
+        self.badge: Any = None
         self.db.sweep_choices()
         self.engine.on_input_start = self._hide_palette_for_input
         self.palette: Palette | None = None
@@ -115,8 +145,16 @@ class Daemon:
         self._stop: asyncio.Event | None = None
         self._run_lock: asyncio.Lock | None = None
         self._sync_lock = threading.Lock()
-        self._listening = False
         self.started_at = time.time()
+        self.voice = VoiceSession(
+            self.hex,
+            config.voice,
+            self._voice_vk(),
+            key_is_down,
+            on_state=self._on_voice_state,
+            on_result=self._on_voice_result,
+        )
+        self.bridge.on_connection = self._on_extension_state
 
     # ---- status / RPC
     def status(self) -> dict[str, Any]:
@@ -202,6 +240,7 @@ class Daemon:
             result = await self.engine.run(
                 utterance, dry_run=dry_run, confirm=confirm, origin=origin, picks=picks
             )
+        log.info("run %r ok=%s %.0fms", utterance, result.ok, result.ms)
         if not dry_run:
             self.kick_sync()
         return result
@@ -309,6 +348,7 @@ class Daemon:
         self._stop = asyncio.Event()
         self._run_lock = asyncio.Lock()
         self.loop = asyncio.get_running_loop()
+        self.loop.set_exception_handler(asyncio_exception_handler)
         try:
             await self.bridge.start()
         except OSError as exc:
@@ -319,7 +359,7 @@ class Daemon:
         if started:
             started.set()
         self.kick_sync()
-        log.info("dex daemon listening on 127.0.0.1:%s", self.bridge.port)
+        log.info("dex daemon %s listening on 127.0.0.1:%s", version_string(), self.bridge.port)
         try:
             await self._stop.wait()
         finally:
@@ -328,7 +368,7 @@ class Daemon:
     def run(self) -> int:
         if self.ui:
             try:
-                from dex.ui.indicator import RecordingIndicator
+                from dex.ui.badge import Badge
                 from dex.ui.palette import Palette
 
                 self.palette = Palette(
@@ -338,9 +378,10 @@ class Daemon:
                     self._palette_cancel_listen,
                     on_save_workflow=self._palette_save_workflow,
                     on_resume=self._palette_resume,
+                    on_paste=self._palette_paste,
                 )
                 hotkey = format_combo(self.config.hotkeys.palette or default_hotkeys()["palette"])
-                self.indicator = RecordingIndicator(self.palette.root, hotkey)
+                self.badge = Badge(self.palette.root, hotkey)
             except Exception as exc:
                 log.warning("UI unavailable (%s); running without it", exc)
                 self.ui = False
@@ -370,10 +411,15 @@ class Daemon:
         if errors:
             self.palette.destroy()
             return self._finish(errors)
-        self.hotkeys = HotkeyListener(self._hotkey_bindings())
-        self.hotkeys.start()
-        for name, err in self.hotkeys.errors.items():
-            log.warning("hotkey %s unavailable: %s", name, err)
+        if self.use_hotkeys:
+            self.hotkeys = HotkeyListener(self._hotkey_bindings())
+            self.hotkeys.start()
+            log.info("hotkeys registered: %s", self.hotkeys.registered or "none")
+            for name, err in self.hotkeys.errors.items():
+                log.warning("hotkey %s unavailable: %s", name, err)
+        else:
+            log.info("hotkeys disabled (--no-hotkeys)")
+        self._start_tray()
         signal.signal(signal.SIGTERM, lambda *_: self.request_stop())
         # Tk's mainloop blocks in C, so on Windows this only runs once the next Tk event
         # arrives; `dex quit` is the reliable way to stop a UI daemon.
@@ -383,10 +429,28 @@ class Daemon:
         except KeyboardInterrupt:
             pass
         self.request_stop()
-        self.hotkeys.stop()
+        if self.hotkeys is not None:
+            self.hotkeys.stop()
+        if self.tray is not None:
+            self.tray.stop()
         thread.join(5)
         self.palette.destroy()
+        log.info("dex daemon stopped")
         return 0
+
+    def _start_tray(self) -> None:
+        if not self.use_tray:
+            log.info("tray disabled (--no-tray)")
+            return
+        if not tray_win.available():
+            log.info("no tray on this OS")
+            return
+        try:
+            tray = tray_win.Tray(self._tray_command, self._tray_status, install_win.assets_dir())
+            if tray.start():
+                self.tray = tray
+        except Exception:
+            log.exception("tray failed to start")
 
     def _finish(self, errors: list[BaseException]) -> int:
         if errors:
@@ -410,21 +474,23 @@ class Daemon:
 
     def _on_palette_hotkey(self) -> None:
         assert self.palette is not None
+        if self.voice.listening:
+            self.voice.cancel()  # the palette hotkey while listening cancels the dictation
+            return
         self.capture_origin()  # before the palette takes the focus
         self.palette.post(self._toggle_palette)
 
     def _on_voice_hotkey(self) -> None:
-        assert self.palette is not None
-        if not self._listening:
-            self.capture_origin()
-        self.palette.post(self._voice_toggle)
+        if self.voice.state == IDLE:
+            self.capture_origin()  # before anything can take the focus
+        self.voice.press()
 
     # ---- workflow recording
     def _templates(self) -> set[str]:
         return {w.template for w in self.db.workflows_all()}
 
     def _on_recording_state(self, state: str, name: str) -> None:
-        pal, ind = self.palette, self.indicator
+        pal, ind = self.palette, self.badge
         if pal is None or ind is None:
             return
         if state == "start":
@@ -439,7 +505,7 @@ class Daemon:
             pal.post(ind.hide)
 
     def _on_rec_event(self, event: RecEvent) -> None:
-        pal, ind = self.palette, self.indicator
+        pal, ind = self.palette, self.badge
         if pal is None or ind is None:
             return
         name = self.recorder.name
@@ -535,17 +601,177 @@ class Daemon:
             pal.post(lambda: pal.on_preview_result(seq, preview))
 
     def _palette_cancel_listen(self) -> None:
-        if not self._listening:
+        self.voice.cancel()
+
+    # ---- voice (hold-to-talk; no palette while listening, so the origin keeps the focus)
+    def _voice_vk(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        spec = self.config.hotkeys.voice or default_hotkeys()["voice"]
+        try:
+            return parse_hotkey(spec)[1]
+        except ValueError:
+            return None
+
+    def _on_voice_state(self, state: str) -> None:
+        log.info("voice: %s", state)
+        pal, badge = self.palette, self.badge
+        if pal is None or badge is None:
             return
-        self._listening = False
 
-        def cancel() -> None:
+        def apply() -> None:
+            if state in (STARTING, HOLD):
+                badge.set_listening(locked=False)
+            elif state == LOCKED:
+                badge.set_listening(locked=True)
+            elif state == TRANSCRIBING:
+                badge.set_transcribing()
+            elif badge.mode in ("listening", "transcribing"):
+                badge.stop_transient()
+            if self.tray is not None:
+                self.tray.refresh()
+
+        pal.post(apply)
+
+    def _on_voice_result(self, text: str | None, error: str | None) -> None:
+        pal, badge = self.palette, self.badge
+        if error is not None:
+            log.warning("voice: %s", error)
+            if pal is not None and badge is not None:
+                pal.post(lambda: badge.flash(error, "fail", 3000))
+            return
+        if not text:
+            if pal is not None and badge is not None:
+                pal.post(lambda: badge.flash("no speech heard", "warn", 1200))
+            return
+        log.info("voice: heard %r", text)
+        self._run_voice(text)
+
+    def _run_voice(self, text: str) -> None:
+        """Run a transcript straight away; the palette opens only if it needs the user."""
+        pal = self.palette
+        if self.loop is None:
+            return
+        fut = asyncio.run_coroutine_threadsafe(
+            self.run_utterance(text, False, False, self._origin), self.loop
+        )
+
+        def done(f: Any) -> None:
+            exc = f.exception()
+            if pal is None:
+                return
+            if exc is not None:
+                msg = str(exc)
+                log.error("voice run failed: %s", msg)
+                pal.post(lambda: self._voice_open_palette(text, None, msg))
+                return
+            result = f.result()
+            pal.post(lambda: self._voice_finished(text, result))
+
+        fut.add_done_callback(done)
+
+    def _voice_finished(self, text: str, result: RunResult) -> None:
+        pal, badge = self.palette, self.badge
+        assert pal is not None
+        clean = (
+            result.ok
+            and not result.needs_confirm
+            and result.needs_choice is None
+            and not result.plan.errors
+        )
+        if clean and badge is not None:
+            pal.record_result(result)
+            summary = "  ".join(t for t, _ in format_result(result)) or "done"
+            badge.flash(summary, "ok", 1800)
+            return
+        self._voice_open_palette(text, result, "")
+
+    def _voice_open_palette(self, text: str, result: RunResult | None, error: str) -> None:
+        pal = self.palette
+        assert pal is not None
+        self._plain_show()
+        pal.set_text(text)
+        if result is not None:
+            pal.show_result(result)
+        elif error:
+            pal.show_error(error)
+
+    def _palette_paste(self, text: str) -> None:
+        """Hex's own dictation shortcut pastes into the focused entry: submit it if it is that."""
+        if not self.config.voice.submit_hex_paste or not self.hex.available:
+            return
+        pal = self.palette
+
+        def check() -> None:
+            last = self.hex.last_dictation()
+            if pal is not None and matches_hex_dictation(text, last):
+                log.info("voice: submitting Hex's own paste")
+                pal.post(lambda: self._submit_if_unchanged(text))
+
+        threading.Thread(target=check, name="dex-hex-paste", daemon=True).start()
+
+    def _submit_if_unchanged(self, text: str) -> None:
+        pal = self.palette
+        if pal is not None and pal.get_text().strip() == text.strip():
+            pal.submit()
+
+    # ---- tray
+    def _tray_status(self) -> TrayStatus:
+        hotkey = self.config.hotkeys.palette or default_hotkeys()["palette"]
+        return TrayStatus(
+            extension_connected=self.bridge.connected,
+            listening=self.voice.listening,
+            recording=self.recorder.active,
+            startup_enabled=install_win.startup_enabled() if sys.platform == "win32" else False,
+            palette_hotkey=format_combo(hotkey),
+        )
+
+    def _tray_command(self, command: str) -> None:
+        """Runs on the Tk thread."""
+        log.info("tray: %s", command)
+        pal = self.palette
+        if command in ("toggle_palette", "open_palette"):
+            self.capture_origin()
+            self._toggle_palette()
+        elif command == "toggle_listening":
+            if self.voice.state == IDLE:
+                self.capture_origin()
+            self.voice.press()
+        elif command == "record_workflow" and pal is not None:
+            self.capture_origin()
+            self._plain_show()
+            pal.set_text("learn workflow ")
+        elif command == "open_config":
+            path = self.config.source or platform_config_path()
+            _open_file(path)
+        elif command == "open_log":
+            _open_file(log_path(self.config))
+        elif command == "run_doctor":
+            threading.Thread(target=self._write_doctor, name="dex-doctor", daemon=True).start()
+        elif command == "startup":
+            enable = not install_win.startup_enabled()
             try:
-                self.hex.cancel()
-            except HexError as exc:
-                log.warning("couldn't cancel dictation: %s", exc)
+                install_win.set_startup(enable, self.config.source)
+            except Exception:
+                log.exception("couldn't change the startup shortcut")
+        elif command == "quit":
+            self.request_stop()
 
-        threading.Thread(target=cancel, name="dex-hex-cancel", daemon=True).start()
+    def _write_doctor(self) -> None:
+        from dex.doctor import run_doctor
+
+        out = log_path(self.config).with_name("doctor.txt")
+        try:
+            lines, _code = run_doctor(self.config)
+            out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception as exc:
+            out.write_text(f"doctor failed: {exc}\n", encoding="utf-8")
+        _open_file(out)
+
+    def _on_extension_state(self, connected: bool) -> None:
+        pal, tray = self.palette, self.tray
+        if pal is not None and tray is not None:
+            pal.post(tray.refresh)
 
     def _palette_run(self, req: RunRequest) -> None:
         assert self.loop is not None and self.palette is not None
@@ -582,46 +808,3 @@ class Daemon:
                 pal.post(lambda: pal.show_error(f"couldn't save feedback: {msg}"))
 
         fut.add_done_callback(done)
-
-    def _voice_toggle(self) -> None:
-        assert self.palette is not None
-        pal = self.palette
-        if not self._listening:
-            self._show_palette()
-            pal.notice_text("Starting dictation\u2026", "info")
-
-            def start() -> None:
-                try:
-                    self.hex.start()
-                except HexError as exc:
-                    err = str(exc)
-                    pal.post(lambda: pal.show_error(err))
-                    return
-                self._listening = True
-                pal.post(lambda: pal.set_listening(True))
-
-            threading.Thread(target=start, name="dex-hex-start", daemon=True).start()
-            return
-        self._listening = False
-        pal.set_listening(False)
-        pal.notice_text("Transcribing\u2026", "info")
-
-        def stop() -> None:
-            try:
-                text = self.hex.stop()
-            except HexError as exc:
-                err = str(exc)
-                pal.post(lambda: pal.show_error(err))
-                return
-            if not text:
-                pal.post(lambda: pal.notice_text("No speech detected", "warn"))
-                return
-
-            def fill() -> None:
-                self._show_palette()
-                pal.set_text(text)
-                pal.submit()
-
-            pal.post(fill)
-
-        threading.Thread(target=stop, name="dex-hex-stop", daemon=True).start()

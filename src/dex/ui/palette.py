@@ -23,6 +23,7 @@ from dex.ui.palette_model import (
     RunRequest,
     SaveWorkflowRequest,
 )
+from dex.voice import is_paste_like
 from dex.workflows.compile import WorkflowDraft
 
 BG = "#1b1d23"
@@ -63,6 +64,7 @@ class Palette:
         root: tk.Tk | None = None,
         on_save_workflow: Callable[[WorkflowDraft], None] | None = None,
         on_resume: Callable[[str, int], None] | None = None,
+        on_paste: Callable[[str], None] | None = None,
     ) -> None:
         self.on_run = on_run
         self.on_feedback: FeedbackCallback = on_feedback or _ignore
@@ -70,6 +72,7 @@ class Palette:
         self.on_cancel_listen: Callable[[], None] = on_cancel_listen or _noop
         self.on_save_workflow: Callable[[WorkflowDraft], None] = on_save_workflow or _ignore
         self.on_resume: Callable[[str, int], None] = on_resume or _ignore
+        self.on_paste: Callable[[str], None] = on_paste or _ignore
         self.model = PaletteModel()
         self._owns_root = root is None
         self.root = root or tk.Tk()
@@ -388,8 +391,11 @@ class Palette:
     def _on_var(self, *_args: object) -> None:
         if self._programmatic:
             return
+        previous = self.model.text
         seq = self.model.on_text(self.var.get())
         self._cancel_hide()
+        if self.model.mode == "idle" and is_paste_like(previous, self.model.text):
+            self.on_paste(self.model.text)
         if self.model.mode == "review":
             self._cancel_debounce()
             self._debounce_job = self.root.after(DEBOUNCE_MS, self._recompile)
@@ -507,6 +513,11 @@ class Palette:
             self._present()  # input failed or needs attention: bring the result back
         if not reshow:
             self._arm_hide()
+
+    def record_result(self, result: RunResult) -> None:
+        """Remember a run shown elsewhere (the badge); the next summon offers to rate it."""
+        self._hidden_for_input = False
+        self.model.on_result(result)
 
     def show_error(self, message: str) -> None:
         self.model.on_error(message)

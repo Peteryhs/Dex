@@ -415,8 +415,45 @@ Extension RPC: `tabs.open`, `tabs.activate`, `tabs.get`, `page.snapshot`,
 - `dex extension build` writes `extension/config.json` and zips `dist/dex.xpi`.
 
 ### Hex (adapters/hex_bridge.py)
-`start()` -> `hex dictation start`; `stop()` -> `hex dictation stop --print`.
-Passive fallback needs no code: Hex pastes into the focused palette entry.
+`start()` -> `hex dictation start`; `stop()` -> `hex dictation stop --print`; `cancel()`;
+`ensure_running()` -> `hex start` (20 s timeout); `last_dictation()` -> `hex history --limit 1
+--json` parsed to `(final_text, age_s)` for a newest entry of `kind: "dictation"`, else None
+(empty history, bad JSON, non-zero exit). Facts the voice flow is built on: on Windows Hex has no
+automatic end-of-speech for CLI-started dictation (`start` locks the recording until `stop` /
+`cancel`), `hex record` can't open the microphone while Hex runs, and there are no levels, so
+auto-end is push-to-talk on Dex's side (see Voice). Hex's own dictation shortcut pastes into
+whatever entry has the focus; the palette recognises that (see Voice, point 4).
+
+### Voice (voice.py, ui/badge.py)
+`VoiceSession` is a state machine, `idle -> starting -> listening_hold | listening_locked ->
+transcribing -> idle`, with Hex, the key-state getter, the clock and the callbacks injected; the
+daemon only wires it.
+1. **Hold to talk** on the voice hotkey (`ctrl+alt+d`). Press: the origin window is captured,
+   `hex.start()` runs on a worker and a watcher thread starts polling `GetAsyncKeyState` of the
+   hotkey's non-modifier key every 25 ms (it exists only while a dictation is active; non-Windows
+   has no hold support, toggle only). Released after `voice.hold_ms` (350) or more: stop,
+   transcribe, run. Released earlier (a tap, judged by when the key went up, not when Hex
+   finished starting): the recording stays locked and the next press stops, transcribes and runs.
+   In locked mode the watcher sleeps on an Event with the `voice.max_s` (45) timeout instead of
+   polling; the limit auto-stops and runs in both modes. Esc in the palette or the palette hotkey
+   while listening cancels (`hex dictation cancel`). If `start()` fails with "Hex isn't running"
+   and `voice.auto_start_hex`, `hex start` runs once and the start is retried once; other errors
+   show on the badge. Presses while starting or transcribing are ignored.
+2. **No focus steal.** The palette is not shown while recording, so the origin keeps the focus
+   ("type ..." / "close this" still mean that window) and Hex's HUD stays put. A `Badge`
+   (one non-activating, always-on-top toplevel: `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) shows
+   `listening... release to run`, `listening... press again to run` (locked), `transcribing...`,
+   result flashes, and the workflow-recording text.
+3. **After the transcript** it runs straight away with the captured origin, without showing the
+   palette. Success: the badge shows the result line (single line, truncated to 90 characters)
+   for 1.8 s; the palette stays hidden and the run is still rate-able from the next summon. Needs
+   confirmation, a workflow question, a failure or "didn't understand": the palette opens
+   focused with the transcript in the entry and the result or prompt shown. No speech: the badge
+   says "no speech heard" for 1.2 s. Badge timers are one-shot `after` calls.
+4. **Hex's own paste.** When the palette entry goes from empty to 3+ characters in one change and
+   `voice.submit_hex_paste` is on, a worker thread asks `hex history --limit 1 --json`; if the
+   newest dictation's text equals the entry and it is at most 5 s old, the palette submits
+   (checked once per paste, never on the UI thread; a manual paste or typing is untouched).
 
 ### Agents (adapters/agent_bridge.py)
 `[agents.<name>]`: `aliases`, `window` (title/process to focus), `app` (Start-menu app
@@ -698,10 +735,43 @@ recorded". `cancel recording` discards without review. A daemon without a UI sav
 `dex run "stop recording"`.
 
 ## Daemon, CLI, UI
-- `dex daemon [--no-ui]`: main thread = Tk (hidden palette) or, with `--no-ui`,
-  just the asyncio loop. Engine + Bridge run on an asyncio loop in a worker
-  thread. Hotkey listener thread posts to the UI thread. Single instance = the
-  port bind.
+- `dex daemon [--no-ui] [--no-hotkeys] [--no-tray] [--config PATH]`: main thread = Tk (hidden
+  palette) or, with `--no-ui`, just the asyncio loop. Engine + Bridge run on an asyncio loop in a
+  worker thread. Hotkey listener thread posts to the UI thread. Single instance: when a daemon
+  already answers on the port, the new one asks it to show the palette and exits 0.
+- **Windowless start.** `dex start [--show]` spawns `pythonw.exe -m dex.main daemon --config
+  <resolved path>` from the environment's own `Scripts` folder (detached, no console; with no
+  pythonw it falls back to python.exe with `CREATE_NO_WINDOW`), waits up to 10 s for `dex.status`
+  and prints one line; if one is running it says "already running" (and `--show` shows the
+  palette). `dex stop` is an alias of `dex quit`; `dex restart` stops and starts. `python -m dex`
+  works. Config is found by `--config` > `$DEX_CONFIG` > `./dex.toml` > the platform config dir;
+  shortcuts and `dex start` always pass the resolved absolute path so the working directory does
+  not matter.
+- **Logging.** The daemon logs to `<data>/logs/daemon.log` (rotating, 1 MB x 3, INFO): start and
+  stop, hotkey registration results, extension connect/disconnect, each run (utterance, ok, ms),
+  voice errors, tray events and every unhandled exception (`sys.excepthook`,
+  `threading.excepthook`, the asyncio loop handler). Under pythonw `sys.stdout` / `sys.stderr`
+  are None; nothing writes to them without checking, so the file is the only output.
+- **Install.** `dex install [--no-startup] [--no-start] [--dir FOLDER]` (Windows) creates
+  `Start Menu\Programs\Dex.lnk` and `...\Programs\Startup\Dex.lnk` (the latter skipped with
+  `--no-startup`) through `WScript.Shell`: target the environment's `pythonw.exe`, arguments
+  `-m dex.main daemon --config "<abs path>"`, working directory the config's folder, icon
+  `dex.ico`. With no config anywhere it runs `dex init` first, and it ends with `dex start`.
+  `--dir` writes `Dex.lnk` and `Startup\Dex.lnk` under FOLDER instead (tests). `dex uninstall`
+  removes both. Other OSes print how to autostart manually. `dex doctor` also reports the log
+  path, whether the startup shortcut exists and whether a tray is available.
+- **Tray** (`ui/tray_win.py`, ctypes only; no tray elsewhere, one log line). `Shell_NotifyIconW`
+  plus a hidden message-only window whose WndProc runs on the Tk thread (Tk's message pump
+  dispatches it); the icon is re-added on the registered `TaskbarCreated` message and removed on
+  exit. Tooltip `Dex` plus ` - extension offline`, ` - listening`, ` - recording`. Icon:
+  `dex.ico` (idle, green), `dex-listening.ico` (red), `dex-recording.ico` (amber), all 16/32/48 px
+  PNG-in-ICO package data generated by `scripts/make_icons.py` (stdlib only). Left click toggles
+  the palette; right click shows the menu (`SetForegroundWindow` first so it closes properly):
+  Open palette (hotkey), Start/Stop listening, Record a workflow... (palette prefilled with
+  "learn workflow "), the extension status (disabled item), Open config file, Open log, Run
+  doctor (in-process, written to `<data>/logs/doctor.txt` and opened), Start at login
+  (checkable; toggles only the Startup shortcut), Quit Dex. The menu is data
+  (`ui/tray_menu.build_menu(TrayStatus)`), so it is tested without Win32.
 - `dex run "<utterance>" [--dry-run] [--yes] [--json]`: forwards to a running
   daemon (so the extension connection is used); otherwise runs in-process with a
   note that browser features are degraded.
@@ -740,7 +810,7 @@ what was already computed (no extra resolver calls) and is stored in `log.trace_
   mode are as before), Tab / Shift+Tab move the alternative selection (wrapping), Alt+1..5 pick
   one directly, Up / Down recall the last 50 distinct utterances from the log (Down past the
   newest restores what was being typed), Esc hides (skips the note in note mode, cancels
-  dictation while listening: the daemon runs `hex dictation cancel`). After a successful run
+  dictation while listening: the daemon runs `hex dictation cancel`; the palette is not shown while listening). After a successful run
   the palette hides after 2.5 s unless a key was pressed or the pointer moved over it; if the
   run had input steps it is already hidden (see Surfaces and input) and stays hidden.
   The view requests previews through a single one-shot 60 ms `after` debounce (no repeating
@@ -751,8 +821,7 @@ what was already computed (no extra resolver calls) and is stored in `log.trace_
   request is kept), takes the history from `log`, and sets the notice from the bridge state.
 - Hotkeys (`ui/hotkey.py`): Windows `RegisterHotKey` via ctypes (no dependency);
   other OSes via optional `pynput`. Defaults: palette `ctrl+alt+space`
-  (`cmd+shift+space` on macOS), voice toggle `ctrl+alt+d` (start Hex dictation;
-  again to stop, transcribe and run).
+  (`cmd+shift+space` on macOS), voice `ctrl+alt+d` (hold to talk, tap to lock; see Voice).
 
 ## Config
 `dex.toml` lookup: `--config` > `$DEX_CONFIG` > `./dex.toml` > platform config dir.

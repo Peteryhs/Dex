@@ -115,6 +115,14 @@ class LearningConfig:
 
 
 @dataclass
+class VoiceConfig:
+    hold_ms: int = 350
+    max_s: float = 45
+    submit_hex_paste: bool = True
+    auto_start_hex: bool = True
+
+
+@dataclass
 class ContextConfig:
     name: str
     container: str | None = None
@@ -192,6 +200,7 @@ class Config:
     files: FilesConfig = field(default_factory=FilesConfig)
     input: InputConfig = field(default_factory=InputConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
+    voice: VoiceConfig = field(default_factory=VoiceConfig)
     keys: dict[str, str] = field(default_factory=dict)
     data_dir: Path = field(default_factory=default_data_dir)
     model_dir: Path | None = None
@@ -295,6 +304,7 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
         )
     _overlay(cfg.input, data.get("input", {}))
     _overlay(cfg.learning, data.get("learning", {}))
+    _overlay(cfg.voice, data.get("voice", {}))
     for phrase, combo in data.get("keys", {}).items():
         try:
             cfg.keys[" ".join(str(phrase).lower().split())] = normalize_combo(str(combo))

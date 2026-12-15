@@ -305,22 +305,3 @@ def test_view_choice_flow(palette: Any) -> None:
     palette.show_result(choice_result())
     palette._on_escape()
     assert palette.resumed[-1] == ("tok123", -1) and not palette.shown
-
-
-def test_recording_indicator_text_without_showing_it(tk_root: Any) -> None:
-    from dex.ui.indicator import RecordingIndicator, indicator_text
-
-    assert indicator_text("exam 115", 3, "Ctrl+Alt+Space") == (
-        'recording "exam 115" \u00b7 3 steps \u00b7 Ctrl+Alt+Space to finish'
-    )
-    assert "1 step \u00b7" in indicator_text("x", 1, "F9")
-    ind = RecordingIndicator(tk_root, "Ctrl+Alt+Space")
-    try:
-        ind.update("exam 115", 3)
-        assert ind.text() == 'recording "exam 115" \u00b7 3 steps \u00b7 Ctrl+Alt+Space to finish'
-        assert ind.dot.cget("text") == "\u25cf" and ind.dot.cget("fg") == "#f06a6a"
-        assert ind.window.state() == "withdrawn" and ind.visible is False
-        ind.update("exam 115", 4)
-        assert "4 steps" in ind.text() and ind.window.state() == "withdrawn"
-    finally:
-        ind.destroy()

@@ -8,7 +8,14 @@ OS, browser and agent adapters. No LLM; an optional small embedding model only b
 - Config reference: [dex.example.toml](dex.example.toml)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1   # once: venv, model, extension
+uv run dex install                                              # once: shortcuts, tray, start
+```
+
+After that Dex starts at login and lives in the tray: `Ctrl+Alt+Space` for the palette, hold
+`Ctrl+Alt+D` to talk. `dex start` / `dex stop` / `dex restart` control it by hand.
+
+```powershell
 uv run dex run "open gemini" --dry-run
 ```
 

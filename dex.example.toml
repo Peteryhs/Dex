@@ -27,7 +27,13 @@ idle_unload_s = 120
 
 [hotkeys]
 # palette = "ctrl+alt+space"
-# voice = "ctrl+alt+d"
+# voice = "ctrl+alt+d"   # hold to talk, tap to lock the recording
+
+[voice]
+# hold_ms = 350             # held at least this long = push-to-talk; a shorter tap locks it
+# max_s = 45                # a recording stops and runs by itself after this long
+# submit_hex_paste = true   # submit text Hex pasted into the palette from its own shortcut
+# auto_start_hex = true     # run `hex start` once if dictation fails because Hex is not running
 
 # Apps: aliases are matched exactly (case-insensitive) before any fuzzy matching.
 [apps.zen]

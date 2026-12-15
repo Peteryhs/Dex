@@ -26,13 +26,16 @@ def palette(tk_root: Any, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-u
         self.shown = True  # never deiconify: tests must not put a window on the real desktop
 
     monkeypatch.setattr(Palette, "_present", fake_present)
-    calls: dict[str, list[Any]] = {"run": [], "feedback": [], "preview": [], "cancel": []}
+    calls: dict[str, list[Any]] = {
+        "run": [], "feedback": [], "preview": [], "cancel": [], "paste": [],
+    }  # fmt: skip
     pal = Palette(
         calls["run"].append,
         lambda *a: calls["feedback"].append(a),
         lambda text, seq: calls["preview"].append((text, seq)),
         lambda: calls["cancel"].append(True),
         root=tk_root,
+        on_paste=calls["paste"].append,
     )
     pal.calls = calls  # type: ignore[attr-defined]
     yield pal
@@ -206,3 +209,26 @@ def test_set_text_runs_the_voice_path(palette: Any) -> None:
     assert palette.var.get() == "open learn" and palette.get_text() == "open learn"
     palette.submit()
     assert palette.calls["run"][0].utterance == "open learn"
+
+
+def test_only_a_paste_like_change_into_an_empty_entry_reports_a_paste(palette: Any) -> None:
+    palette.show("Zen", "", [])
+    for ch in "open learn":  # typing, one character at a time
+        palette.entry.insert("end", ch)
+    assert palette.calls["paste"] == []
+    palette.var.set("")
+    palette.var.set("open learn now")  # a paste into an empty entry
+    assert palette.calls["paste"] == ["open learn now"]
+    palette.var.set("open learn now please")  # appended to existing text: not a fresh paste
+    assert palette.calls["paste"] == ["open learn now"]
+    palette.set_text("")  # programmatic fills (the voice path) never count
+    palette.set_text("open spotify")
+    assert palette.calls["paste"] == ["open learn now"]
+    palette.var.set("")
+    palette.var.set("ab")  # too short to be a dictation
+    assert palette.calls["paste"] == ["open learn now"]
+    palette.model.mode = "running"
+    palette.var.set("")
+    palette.var.set("anything long")
+    assert palette.calls["paste"] == ["open learn now"]  # only while idle
+    palette.model.mode = "idle"

@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dex.config import Config, find_config_path, load_config, platform_config_path
@@ -179,10 +180,119 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
+    from dex.client import DaemonError, DaemonUnavailable, call_daemon
     from dex.daemon import Daemon
+    from dex.launcher import daemon_status
+    from dex.logsetup import setup_daemon_logging
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-    return Daemon(load_config(args.config), ui=not args.no_ui).run()
+    config = load_config(args.config)
+    if daemon_status(config) is not None:  # single instance: wake the one that is running
+        try:
+            call_daemon(config, "dex.palette")
+        except (DaemonUnavailable, DaemonError):
+            pass
+        print("dex is already running; asked it to show the palette")
+        return EXIT_OK
+    path = setup_daemon_logging(config)
+    logging.getLogger("dex").info("starting daemon (log %s, config %s)", path, config.source)
+    return Daemon(
+        config, ui=not args.no_ui, hotkeys=not args.no_hotkeys, tray=not args.no_tray
+    ).run()
+
+
+def _passthrough(args: argparse.Namespace) -> list[str]:
+    return [
+        f"--{n.replace('_', '-')}" for n in ("no_ui", "no_hotkeys", "no_tray") if getattr(args, n)
+    ]
+
+
+def _resolved_config_path(args: argparse.Namespace) -> Path | None:
+    found = find_config_path(args.config)
+    return found.resolve() if found is not None and found.is_file() else None
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    from dex.client import DaemonError, DaemonUnavailable, call_daemon
+    from dex.launcher import start_daemon
+    from dex.logsetup import log_path
+
+    config = load_config(args.config)
+    outcome, status = start_daemon(config, _resolved_config_path(args), _passthrough(args))
+    if outcome == "failed":
+        from dex.launcher import daemon_command
+
+        print(f"dex didn't start within 10 s; see {log_path(config)}", file=sys.stderr)
+        print("command: " + " ".join(daemon_command(_resolved_config_path(args))), file=sys.stderr)
+        return EXIT_FAILED
+    pid = status["pid"] if status else "?"
+    if outcome == "already":
+        print(f"dex is already running (pid {pid})")
+        if args.show:
+            try:
+                call_daemon(config, "dex.palette")
+            except (DaemonUnavailable, DaemonError) as exc:
+                print(f"couldn't show the palette: {exc}", file=sys.stderr)
+    else:
+        print(f"dex started (pid {pid}, port {config.browser.port}); log {log_path(config)}")
+    return EXIT_OK
+
+
+def _cmd_restart(args: argparse.Namespace) -> int:
+    from dex.launcher import stop_daemon
+
+    stop_daemon(load_config(args.config))
+    args.show = False
+    return _cmd_start(args)
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    if sys.platform != "win32":
+        print(
+            "dex install creates Windows shortcuts. Elsewhere, autostart it yourself with:\n"
+            f"  {sys.executable} -m dex.main daemon"
+        )
+        return EXIT_OK
+    from dex import install_win
+
+    existing = find_config_path(args.config)
+    if existing is None or not existing.is_file():
+        code = _cmd_init(args)
+        if code != EXIT_OK:
+            return code
+        existing = platform_config_path()
+    directory = Path(args.dir) if args.dir else None
+    try:
+        made = install_win.create_shortcuts(
+            existing.resolve(), startup=not args.no_startup, directory=directory
+        )
+    except Exception as exc:
+        print(f"couldn't create the shortcuts: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    for path in made:
+        print(f"created {path}")
+    if args.no_start:
+        return EXIT_OK
+    args.show = False
+    args.no_ui = args.no_hotkeys = args.no_tray = False
+    return _cmd_start(args)
+
+
+def _cmd_uninstall(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    if sys.platform != "win32":
+        print("nothing to remove on this OS")
+        return EXIT_OK
+    from dex import install_win
+
+    removed = install_win.remove_shortcuts(Path(args.dir) if args.dir else None)
+    for path in removed:
+        print(f"removed {path}")
+    if not removed:
+        print("no Dex shortcuts found")
+    return EXIT_OK
 
 
 def _cmd_palette(args: argparse.Namespace) -> int:
@@ -503,12 +613,35 @@ def build_parser() -> argparse.ArgumentParser:
         func=_cmd_sync
     )
     daemon = sub.add_parser("daemon", help="run the background daemon")
-    daemon.add_argument("--no-ui", action="store_true")
+    for name in ("--no-ui", "--no-hotkeys", "--no-tray"):
+        daemon.add_argument(name, action="store_true")
+    # shortcuts and `dex start` run `dex.main daemon --config <path>`
+    daemon.add_argument("--config", default=argparse.SUPPRESS)
     daemon.set_defaults(func=_cmd_daemon)
+    start = sub.add_parser("start", help="start the daemon in the background (no window)")
+    start.add_argument("--show", action="store_true", help="also show the palette if it runs")
+    for name in ("--no-ui", "--no-hotkeys", "--no-tray"):
+        start.add_argument(name, action="store_true")
+    start.set_defaults(func=_cmd_start)
+    restart = sub.add_parser("restart", help="stop the daemon and start it again")
+    for name in ("--no-ui", "--no-hotkeys", "--no-tray"):
+        restart.add_argument(name, action="store_true")
+    restart.set_defaults(func=_cmd_restart)
+    install = sub.add_parser("install", help="create Start Menu / Startup shortcuts and start Dex")
+    install.add_argument("--no-startup", action="store_true", help="skip the start-at-login one")
+    install.add_argument("--no-start", action="store_true", help="don't start the daemon now")
+    install.add_argument("--dir", default=None, help="write the shortcuts here instead")
+    install.set_defaults(func=_cmd_install)
+    uninstall = sub.add_parser("uninstall", help="remove the shortcuts")
+    uninstall.add_argument("--dir", default=None)
+    uninstall.set_defaults(func=_cmd_uninstall)
     sub.add_parser("palette", help="ask the daemon to show the palette").set_defaults(
         func=_cmd_palette
     )
     sub.add_parser("quit", help="stop the running daemon").set_defaults(func=_cmd_quit)
+    sub.add_parser("stop", help="stop the running daemon (alias of quit)").set_defaults(
+        func=_cmd_quit
+    )
     sub.add_parser("doctor", help="check the installation").set_defaults(func=_cmd_doctor)
     ext = sub.add_parser("extension", help="browser extension tools")
     ext_sub = ext.add_subparsers(dest="ext_command", required=True)
