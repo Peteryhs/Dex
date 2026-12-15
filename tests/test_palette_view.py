@@ -19,9 +19,13 @@ ALTS = [
 
 
 @pytest.fixture
-def palette(tk_root: Any):  # type: ignore[no-untyped-def]
+def palette(tk_root: Any, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
     from dex.ui.palette import Palette
 
+    def fake_present(self: Any) -> None:
+        self.shown = True  # never deiconify: tests must not put a window on the real desktop
+
+    monkeypatch.setattr(Palette, "_present", fake_present)
     calls: dict[str, list[Any]] = {"run": [], "feedback": [], "preview": [], "cancel": []}
     pal = Palette(
         calls["run"].append,
@@ -60,9 +64,9 @@ def test_idle_palette_is_compact_with_hint_and_context(palette: Any) -> None:
     assert "lock" in palette.rendered_preview()
     assert palette.rendered_alts() == [] and palette.rendered_status() == ""
     assert not palette.fb_row.winfo_manager()
-    assert palette.root.state() == "normal"
+    assert palette.shown
     palette.hide()
-    assert palette.root.state() == "withdrawn"
+    assert not palette.shown
 
 
 def test_renders_five_alternative_rows(palette: Any) -> None:
@@ -166,7 +170,7 @@ def test_feedback_buttons_and_note_flow(palette: Any) -> None:
     palette._on_enter()
     assert palette.calls["feedback"][-1] == (11, "bad", "wanted the repo")
     assert palette.calls["run"] == []
-    assert palette.root.state() == "withdrawn"
+    assert not palette.shown
 
 
 def test_escape_while_listening_cancels_dictation(palette: Any) -> None:
@@ -174,7 +178,7 @@ def test_escape_while_listening_cancels_dictation(palette: Any) -> None:
     palette.set_listening(True)
     assert palette.ctx_right.cget("text") == "listening\u2026"
     palette._on_escape()
-    assert palette.calls["cancel"] == [True] and palette.root.state() == "withdrawn"
+    assert palette.calls["cancel"] == [True] and not palette.shown
 
 
 def test_autohide_is_armed_after_success_and_cancelled_by_activity(palette: Any) -> None:
@@ -189,10 +193,10 @@ def test_hidden_for_input_stays_hidden_on_success_and_returns_on_failure(palette
     palette.show("Zen", "", [])
     palette.hide_for_input()
     palette.show_result(RunResult(Plan("x", "x"), [StepResult(True)], True, log_id=0))
-    assert palette.root.state() == "withdrawn" and palette._hide_job is None
+    assert not palette.shown and palette._hide_job is None
     palette.hide_for_input()
     palette.show_result(RunResult(Plan("x", "x"), [StepResult(False, "nope")], False, log_id=0))
-    assert palette.root.state() == "normal"
+    assert palette.shown
     palette.hide()
 
 

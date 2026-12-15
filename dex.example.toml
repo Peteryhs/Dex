@@ -91,3 +91,14 @@ type_ready_s = 6        # wait for a text field after a launch before typing any
 
 # Remembered choices (which of several matches you picked) are stored in Dex's database, not
 # here. Manage them with: dex choices list | forget "<query>" | clear --yes
+
+# Learning from use (remembered choices with decay, implicit signals). See `dex learn status`.
+[learning]
+enabled = true
+rephrase_window_s = 20   # a different command within this long of the last one counts as a rephrase
+quick_close_s = 8        # a tab Dex opened and you closed within this long counts against it
+promote_after = 2        # a rephrase pair seen this many times becomes a remembered choice
+
+# Workflows (learn workflow <name> ... stop recording; run workflow <words>) need no settings: they
+# are stored in Dex's database. Manage them with `dex workflows list|show|delete|export|import`.
+# Recording needs the browser extension (0.2.0 or newer) to be connected.

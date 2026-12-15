@@ -115,6 +115,35 @@ Type and the palette shows what Dex is about to do, before you press Enter:
 - **Up** / **Down** step through your recent commands. **Esc** hides the palette (and cancels
   dictation if you were speaking). **Ctrl+G** / **Ctrl+B** rate the last run.
 
+## Workflows
+
+Teach Dex a routine in the browser, then replay it with a different value:
+
+1. Say `learn workflow exam 115`. A red "recording" badge appears; do the task once in Zen
+   (open the course, click Content, click the exam information link...). Only clicks and keyboard
+   shortcuts are recorded, never what you type.
+2. Summon the palette (or say `stop recording`). The review shows each step; `{n1}` marks the part
+   that changes. Remove steps with Del, rename to change what varies, Enter saves, Esc discards.
+3. Replay: `run workflow exam 117` (or `exam 117 workflow`). Dex opens the page and clicks
+   "MATH 117", never "MATH 115".
+
+If a page has changed and Dex can't find a link, it stops and asks which one you meant, then
+remembers your answer for that value. `uv run dex workflows list|show|export|import|delete` manages
+them. Reload the extension (`uv run dex extension build`, version 0.2.0) to enable recording.
+
+## What Dex learns
+
+Dex remembers which match you chose and gets more confident each time it works. A choice fades
+(about 2.5% per day) if you stop using it. Rating a run Good makes Dex trust the default for
+that phrase; Bad forgets it. If you run a command and within 20 seconds ask for something
+different ("open spotify", then "open the music app") Dex notes it, and after seeing the same
+rewording twice it starts doing the second thing for the first phrase. Closing a tab Dex opened
+within 8 seconds counts against that choice.
+
+`uv run dex learn status` shows what it has learned, `dex learn log` lists every automatic
+change, and `dex learn undo <id>` reverts one. Turn it off with `[learning] enabled = false`.
+Reload the Firefox extension (`dex extension build`, version 0.1.1) to enable the tab signal.
+
 ## In-app input
 
 Dex acts on the window that had the focus when you pressed the hotkey (the origin), so

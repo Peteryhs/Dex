@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -21,27 +22,35 @@ from dex.adapters.base import (
 from dex.adapters.null import NullFiles, NullSystem, NullUi
 from dex.adapters.url_resolver import UrlResolver
 from dex.config import Config
+from dex.learning import Learner
 from dex.nlp import ax_ranker
 from dex.nlp.router import NOTHING_FOCUSED, Router, Session, active_from_step
 from dex.storage.db import Database
 from dex.types import (
     AxNode,
+    Choice,
     Plan,
     Preview,
     RunResult,
     Step,
     StepKind,
     StepResult,
+    TabInfo,
     WindowRef,
 )
 from dex.ui.format import preview_step
 from dex.version import version_string
+from dex.workflows.compile import WorkflowDraft, clean_name, compile_events
+from dex.workflows.events import Recorder, RecorderError
 
 if TYPE_CHECKING:
     from dex.nlp.embeddings import Embedder
 
 POLL_INTERVAL_S = 0.25
 FOCUS_RETRY_S = 0.5
+RESUME_TTL_S = 300.0
+MAX_CHOICE_OPTIONS = 5
+WORKFLOW_MIN_COVERAGE = 0.8  # a replayed click must match most of the recorded name
 MAX_PREVIEW_ALTERNATIVES = 5
 UI_KINDS = {
     StepKind.UI_TYPE,
@@ -54,6 +63,17 @@ UI_KINDS = {
 
 def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
+
+
+@dataclass
+class _PendingRun:
+    token: str
+    plan: Plan
+    index: int
+    results: list[StepResult]
+    options: list[str]
+    expires: float
+    before: TabInfo | None = None
 
 
 @dataclass
@@ -91,14 +111,21 @@ class DexEngine:
         self.system: SystemAdapter = system or NullSystem()
         self.files: FileAdapter = files or NullFiles()
         self.ui: UiAdapter = ui or NullUi()
+        self.learner = Learner(db, config.learning)
+        self.recorder = Recorder([])
+        self.on_recording: Callable[[str, str], None] | None = None
+        self.review_hook: Callable[[WorkflowDraft], bool] | None = None
+        self._pending_run: _PendingRun | None = None
         self.on_input_start: Callable[[], None] | None = None
         self._surface = _Surface()
         self._origin: WindowRef | None = None
         self._ui_ahead = False
         self._input_started = False
         self._runtime_trace: list[dict[str, Any]] = []
+        self._choice_context: tuple[TabInfo | None, list[str]] = (None, [])
         self.resolver = UrlResolver(config, db, embedder)
         self.router = Router(config, db, apps, self.resolver, embedder, self.files)
+        self.router.clock = lambda: self.learner.clock()
         self.session = Session()
         self.poll_interval_s = POLL_INTERVAL_S
         self._last_context: tuple[str | None, str | None] = (None, None)
@@ -140,10 +167,18 @@ class DexEngine:
         picks: dict[str, str] | None = None,
     ) -> RunResult:
         start = time.perf_counter()
+        started = self.learner.clock()
         plan = self.plan(utterance, origin, picks)
         self._origin = origin
         self._runtime_trace = []
         result = RunResult(plan=plan)
+        if (
+            plan.steps
+            and not dry_run
+            and self.recorder.active
+            and any(s.kind not in (StepKind.REC_STOP, StepKind.REC_CANCEL) for s in plan.steps)
+        ):
+            plan.errors.append("finish or cancel the recording first")
         if plan.errors or not plan.steps:
             if not plan.errors:
                 plan.errors.append("empty command")
@@ -157,6 +192,7 @@ class DexEngine:
         else:
             await self._execute(plan, result, confirm)
         result.ms = (time.perf_counter() - start) * 1000
+        finished = self.learner.clock()
         plan.trace.extend(self._runtime_trace)
         plan_dict = plan.to_dict()
         trace = plan_dict.pop("trace", [])
@@ -168,20 +204,45 @@ class DexEngine:
             json.dumps([r.to_dict() for r in result.results]),
             json.dumps(trace, default=str),
         )
+        if result.ok and not dry_run:
+            self._touch_workflows(plan)
+        if not dry_run and not result.needs_confirm and result.needs_choice is None:
+            self.learner.after_run(
+                result.log_id,
+                plan.normalized,
+                plan_dict.get("steps", []),
+                [r.ok for r in result.results],
+                result.ok,
+                started,
+                finished,
+            )
+            self.learner.attach_log(result.log_id)
         return result
+
+    def handle_event(self, name: str, data: dict[str, Any]) -> None:
+        """Events pushed by the browser extension (currently `tab.closed`)."""
+        if name == "tab.closed":
+            try:
+                self.learner.on_tab_closed(int(data["tabId"]), float(data["aliveMs"]))
+            except (KeyError, TypeError, ValueError):
+                return
 
     def feedback(self, log_id: int | None, rating: str, note: str = "") -> int:
         """Rate a run (default: the most recent). Re-rating the same run replaces the row."""
         target = log_id or self.db.latest_log_id()
         if not target:
             raise ValueError("nothing to rate yet")
-        return self.db.save_feedback(target, rating, note, version_string())
+        row_id = self.db.save_feedback(target, rating, note, version_string())
+        self.learner.on_rating(target, rating)
+        return row_id
 
-    async def _execute(self, plan: Plan, result: RunResult, confirm: bool) -> None:
+    async def _execute(self, plan: Plan, result: RunResult, confirm: bool, start: int = 0) -> None:
         ok = True
-        self._input_started = False
-        self._surface = self._initial_surface()
-        for index, step in enumerate(plan.steps):
+        if start == 0:
+            self._input_started = False
+            self._surface = self._initial_surface()
+        for index in range(start, len(plan.steps)):
+            step = plan.steps[index]
             self._ui_ahead = any(s.kind in UI_KINDS for s in plan.steps[index + 1 :])
             if step.kind is StepKind.URL_OPEN and step.needs_confirm and not confirm:
                 result.needs_confirm = True
@@ -189,12 +250,14 @@ class DexEngine:
                 break
             res = await self._step(step)
             result.results.append(res)
+            if res.choice is not None:
+                self._hold_for_choice(plan, result, index, res.choice)
+                ok = False
+                break
             if not res.ok:
                 ok = False
                 break
             self.session.active_target = active_from_step(step, self.session.active_target)
-            if step.pick_value and step.alt_key:
-                self.db.set_choice(step.alt_key, "target", step.pick_value)
         result.ok = ok
 
     async def _step(self, step: Step) -> StepResult:
@@ -205,7 +268,7 @@ class DexEngine:
                 StepKind.APP_FOCUS: self._app_focus,
                 StepKind.URL_OPEN: self._url_open,
                 StepKind.PAGE_GOTO: self._page_goto,
-                StepKind.PAGE_CLICK: self._click,
+                StepKind.PAGE_CLICK: self._page_click,
                 StepKind.PROC_KILL: self._proc_kill,
                 StepKind.PROC_CLOSE: self._proc_close,
                 StepKind.PROC_RESTART: self._proc_restart,
@@ -220,6 +283,9 @@ class DexEngine:
                 StepKind.FILE_OPEN: self._file_open,
                 StepKind.FILE_REVEAL: self._file_reveal,
                 StepKind.FOLDER_OPEN: self._file_open,
+                StepKind.REC_START: self._rec_start,
+                StepKind.REC_STOP: self._rec_stop,
+                StepKind.REC_CANCEL: self._rec_cancel,
             }[step.kind]
             res = await handler(step)
         except Exception as exc:  # adapters are external; never crash the run loop
@@ -247,11 +313,14 @@ class DexEngine:
         return StepResult(False, f"{step.app} is not running")
 
     async def _url_open(self, step: Step) -> StepResult:
+        if step.wf_error:
+            return StepResult(False, step.wf_error)
         res = await self.browser.open_url(step.url, step.context, step.container_id)
         if res.ok:
             self.session.last_tab_id = res.tab_id
             self.session.last_host = res.host or _host(step.url)
             self._last_context = (step.context, step.container_id)
+            self.learner.register_tab(res.tab_id, step.to_dict())
             await self._track_browser()
         return StepResult(res.ok, res.detail or f"opened {step.url}", res.warning)
 
@@ -264,13 +333,24 @@ class DexEngine:
         return await self._settled(snap, query, timeout or self.config.browser.page_wait_s)
 
     async def _settled(
-        self, snapshot: Callable[[], Awaitable[list[AxNode]]], query: str, timeout: float
+        self,
+        snapshot: Callable[[], Awaitable[list[AxNode]]],
+        query: str,
+        timeout: float,
+        min_coverage: float = 0.0,
     ) -> ax_ranker.Ranked | None:
         deadline = time.monotonic() + timeout
         last: ax_ranker.Ranked | None = None
         while True:
             nodes = await snapshot()
-            hit = ax_ranker.best(query, nodes, self.embedder)
+            hit = next(
+                (
+                    r
+                    for r in ax_ranker.rank(query, nodes, self.embedder)
+                    if r.accepted and r.coverage >= min_coverage
+                ),
+                None,
+            )
             if hit is not None and last is not None and hit.node.name == last.node.name:
                 return hit
             if hit is not None:
@@ -543,3 +623,184 @@ class DexEngine:
             {"runtime": "window", "step": step.label(), "surface": win.process, "title": win.title}
         )
         return StepResult(res.ok, res.detail or f"{step.action} {win.title}")
+
+    # ---- workflows: recording
+    def _notify_recording(self, state: str, name: str) -> None:
+        if self.on_recording is not None:
+            self.on_recording(state, name)
+
+    async def _rec_start(self, step: Step) -> StepResult:
+        try:
+            await self.recorder.start(step.name)
+        except RecorderError as exc:
+            return StepResult(False, str(exc))
+        self._notify_recording("start", step.name)
+        return StepResult(
+            True, f"recording '{step.name}': do it once in the browser, then say 'stop recording'"
+        )
+
+    async def finish_recording(self) -> WorkflowDraft | None:
+        """Stop the recorder and compile what it saw (None when nothing was recording)."""
+        if not self.recorder.active:
+            return None
+        name = self.recorder.name
+        events = await self.recorder.stop()
+        self._notify_recording("stop", name)
+        return compile_events(" ".join(clean_name(name)) or name, events)
+
+    def save_workflow(self, draft: WorkflowDraft) -> int:
+        record = draft.to_record()
+        return self.db.workflow_save(
+            draft.name, draft.template, record["slots"], record["steps"], self.learner.clock()
+        )
+
+    async def _rec_stop(self, step: Step) -> StepResult:
+        if not self.recorder.active:
+            return StepResult(False, "nothing is being recorded")
+        draft = await self.finish_recording()
+        assert draft is not None
+        if not draft.steps:
+            return StepResult(False, "Nothing was recorded")
+        if self.review_hook is not None and self.review_hook(draft):
+            return StepResult(True, f"review workflow '{draft.name}' in the palette")
+        self.save_workflow(draft)
+        return StepResult(
+            True,
+            f"saved workflow '{draft.name}' ({len(draft.steps)} steps)",
+            "; ".join(draft.warnings),
+        )
+
+    async def _rec_cancel(self, step: Step) -> StepResult:
+        if not self.recorder.active:
+            return StepResult(False, "nothing is being recorded")
+        name = self.recorder.name
+        await self.recorder.stop()
+        self._notify_recording("stop", name)
+        return StepResult(True, f"discarded the recording '{name}'")
+
+    # ---- workflows: replay
+    def _touch_workflows(self, plan: Plan) -> None:
+        for wid in {s.workflow_id for s in plan.steps if s.workflow_id}:
+            self.db.workflow_touch(wid, self.learner.clock())
+
+    async def _page_click(self, step: Step) -> StepResult:
+        if step.workflow_id:
+            return await self._wf_click(step)
+        return await self._click(step)
+
+    @staticmethod
+    def _same_page(a: TabInfo | None, b: TabInfo | None) -> bool:
+        if a is None or b is None:
+            return True
+        return a.id == b.id and a.url.split("#")[0] == b.url.split("#")[0]
+
+    async def _await_nav(self, before: TabInfo | None, name: str) -> str:
+        """After a click that should navigate: wait for the URL to change or a new tab to take
+        over. Returns a warning when nothing happened."""
+        if before is None:
+            return ""
+        deadline = time.monotonic() + self.config.browser.page_wait_s
+        while True:
+            now = await self.browser.tab_info(None)
+            if now is not None and not self._same_page(before, now):
+                self.session.last_tab_id = now.id
+                self.session.last_host = _host(now.url) or self.session.last_host
+                return ""
+            if time.monotonic() >= deadline:
+                return f"page did not change after clicking '{name}'"
+            await asyncio.sleep(self.poll_interval_s)
+
+    def _click_options(self, query: str, nodes: list[AxNode]) -> list[str]:
+        ranked = ax_ranker.rank(query, nodes, None)
+        names: list[str] = []
+        for pool in ([r for r in ranked if r.digit_ok], ranked):
+            for r in sorted(pool, key=lambda r: (-r.lexical, -r.coverage)):
+                if r.node.name and r.node.name not in names:
+                    names.append(r.node.name)
+            if names:
+                break
+        return names[:MAX_CHOICE_OPTIONS]
+
+    async def _wf_click(self, step: Step) -> StepResult:
+        if step.wf_error:
+            return StepResult(False, step.wf_error)
+        if not self.browser.connected:
+            return StepResult(False, "browser extension not connected")
+        before = await self.browser.tab_info(self.session.last_tab_id) if step.expect_nav else None
+        seen: list[AxNode] = []
+
+        async def snap() -> list[AxNode]:
+            nodes = await self.browser.snapshot(self.session.last_tab_id)
+            seen[:] = nodes
+            return nodes
+
+        hit = await self._settled(
+            snap, step.query, self.config.browser.page_wait_s, WORKFLOW_MIN_COVERAGE
+        )
+        if hit is None:
+            options = self._click_options(step.query, seen)
+            prompt = f"Which one is '{step.query}'?"
+            choice = Choice(step.workflow_id, step.wf_step, step.slot_key, prompt, options)
+            if not options:
+                return StepResult(False, f"no element matching '{step.query}'")
+            self._choice_context = (before, options)
+            return StepResult(False, prompt, choice=choice)
+        if not await self.browser.click(self.session.last_tab_id, hit.node.id):
+            return StepResult(False, f"couldn't click '{hit.node.name}'")
+        warning = await self._await_nav(before, hit.node.name) if step.expect_nav else ""
+        return StepResult(True, f"clicked '{hit.node.name}'", warning)
+
+    def _hold_for_choice(self, plan: Plan, result: RunResult, index: int, choice: Choice) -> None:
+        before, options = self._choice_context
+        token = uuid.uuid4().hex
+        choice.resume_token = token
+        result.needs_choice = choice
+        self._pending_run = _PendingRun(
+            token, plan, index, list(result.results), options,
+            self.learner.clock() + RESUME_TTL_S, before,
+        )  # fmt: skip
+
+    async def resume(self, token: str, option_index: int) -> RunResult:
+        """Continue a workflow that stopped to ask which element to click."""
+        pending = self._pending_run
+        if pending is None or pending.token != token:
+            return self._resume_error("that question is no longer pending")
+        self._pending_run = None
+        if self.learner.clock() > pending.expires:
+            return self._resume_error("that question expired; run the workflow again")
+        plan = pending.plan
+        if not 0 <= option_index < len(pending.options):
+            return RunResult(plan=plan, results=pending.results, ok=False)
+        name = pending.options[option_index]
+        step = plan.steps[pending.index]
+        nodes = await self.browser.snapshot(self.session.last_tab_id)
+        node = next((n for n in nodes if n.name == name), None)
+        results = pending.results[:-1]
+        if node is None or not await self.browser.click(self.session.last_tab_id, node.id):
+            results.append(StepResult(False, f"couldn't click '{name}' (the page changed)"))
+            return RunResult(plan=plan, results=results, ok=False)
+        warning = await self._await_nav(pending.before, name) if step.expect_nav else ""
+        results.append(StepResult(True, f"clicked '{name}'", warning))
+        self.db.override_set(step.workflow_id, step.wf_step, step.slot_key, name)
+        where = f"workflow {step.workflow_id} step {step.wf_step + 1} [{step.slot_key}]"
+        self.db.log_learn(
+            "override", where, "workflow", name, 0.0, 1.0,
+            "chosen when the workflow asked", None, self.learner.clock(),
+        )  # fmt: skip
+        result = RunResult(plan=plan, results=results)
+        await self._execute(plan, result, True, start=pending.index + 1)
+        if result.needs_choice is None:
+            result.ok = result.ok and all(r.ok for r in result.results)
+        if result.ok:
+            self._touch_workflows(plan)
+        plan_dict = plan.to_dict()
+        trace = plan_dict.pop("trace", [])
+        result.log_id = self.db.add_log(
+            plan.utterance, json.dumps(plan_dict), result.ok, 0.0,
+            json.dumps([r.to_dict() for r in result.results]), json.dumps(trace, default=str),
+        )  # fmt: skip
+        return result
+
+    @staticmethod
+    def _resume_error(message: str) -> RunResult:
+        return RunResult(plan=Plan("", "", errors=[message]), ok=False)

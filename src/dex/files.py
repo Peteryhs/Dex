@@ -7,8 +7,8 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from rapidfuzz import fuzz
 
@@ -79,8 +79,7 @@ def _hidden(entry: os.DirEntry[str]) -> bool:
     return bool(attrs & HIDDEN_ATTRIBUTE)
 
 
-@dataclass(frozen=True)
-class Entry:
+class Entry(NamedTuple):
     name: str
     path: str
     is_dir: bool
@@ -97,14 +96,14 @@ def scan_dir(path: str) -> list[Entry]:
     out: list[Entry] = []
     for e in raw:
         try:
+            st = e.stat(follow_symlinks=False)
             is_dir = e.is_dir(follow_symlinks=False)
         except OSError:
             continue
-        try:
-            mtime = e.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        out.append(Entry(e.name, e.path, is_dir, mtime, _hidden(e)))
+        hidden = e.name.startswith(".") or bool(
+            getattr(st, "st_file_attributes", 0) & HIDDEN_ATTRIBUTE
+        )
+        out.append(Entry(e.name, e.path, is_dir, st.st_mtime, hidden))
     return out
 
 

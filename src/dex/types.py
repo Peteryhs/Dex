@@ -21,6 +21,8 @@ class Intent(StrEnum):
     KEYS = "keys"
     WINDOW = "window"
     SYSTEM = "system"
+    WORKFLOW = "workflow"
+    REC = "rec"
 
 
 class StepKind(StrEnum):
@@ -43,6 +45,9 @@ class StepKind(StrEnum):
     UI_CLICK = "ui_click"
     WINDOW = "window"
     SYSTEM = "system"
+    REC_START = "rec_start"
+    REC_STOP = "rec_stop"
+    REC_CANCEL = "rec_cancel"
 
 
 def _plain(value: Any) -> Any:
@@ -124,6 +129,13 @@ class ProcResult(_Dictable):
 
 
 @dataclass
+class TabInfo(_Dictable):
+    id: int
+    url: str = ""
+    title: str = ""
+
+
+@dataclass
 class OpenResult(_Dictable):
     ok: bool
     tab_id: int | None = None
@@ -148,6 +160,7 @@ class Alternative(_Dictable):
     detail: str = ""
     chosen: bool = False
     remembered: bool = False
+    strength: float = 0.0
 
     @property
     def pick(self) -> str:
@@ -177,6 +190,12 @@ class Step(_Dictable):
     tentative: bool = False
     alt_key: str = ""
     pick_value: str = ""
+    default_value: str = ""
+    expect_nav: bool = False
+    workflow_id: int = 0
+    wf_step: int = 0
+    slot_key: str = ""
+    wf_error: str = ""
     alternatives: list[Alternative] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -214,10 +233,23 @@ class Plan(_Dictable):
 
 
 @dataclass
+class Choice(_Dictable):
+    """A workflow click found nothing it trusts: the user picks, the run resumes."""
+
+    workflow_id: int
+    wf_step: int
+    slot_key: str
+    prompt: str
+    options: list[str] = field(default_factory=list)
+    resume_token: str = ""
+
+
+@dataclass
 class StepResult(_Dictable):
     ok: bool
     detail: str = ""
     warning: str = ""
+    choice: Choice | None = None
 
 
 @dataclass
@@ -228,6 +260,7 @@ class RunResult(_Dictable):
     ms: float = 0.0
     needs_confirm: bool = False
     log_id: int = 0
+    needs_choice: Choice | None = None
 
 
 @dataclass

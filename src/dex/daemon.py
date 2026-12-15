@@ -25,9 +25,15 @@ from dex.nlp.embeddings import load_embedder
 from dex.storage import zen_discovery
 from dex.storage.db import Database
 from dex.types import Preview, RunResult, WindowRef
+from dex.ui.format import format_combo
 from dex.ui.hotkey import HotkeyListener, default_hotkeys
 from dex.ui.palette_model import RunRequest, origin_label
 from dex.ui.preview_sched import PreviewScheduler
+from dex.workflows.compile import WorkflowDraft, compile_events
+from dex.workflows.events import RecEvent, Recorder
+from dex.workflows.sources import BrowserRecordSource, UiaRecordSource
+from dex.workflows.store import export_workflow, import_workflow
+from dex.workflows.store import to_dict as workflow_dict
 
 if TYPE_CHECKING:
     from dex.ui.palette import Palette
@@ -89,6 +95,15 @@ class Daemon:
         self._foreground: Callable[[], WindowRef | None] = self.ui_adapter.foreground
         self._origin: WindowRef | None = None
         self.engine.ui = self.ui_adapter
+        self.bridge.on_event = self.engine.handle_event
+        self.recorder = Recorder([BrowserRecordSource(self.bridge), UiaRecordSource()])
+        self.engine.recorder = self.recorder
+        self.engine.on_recording = self._on_recording_state
+        self.engine.review_hook = self._review_hook
+        self.recorder.on_event = self._on_rec_event
+        self.recorder.on_limit = self._on_rec_limit
+        self.indicator: Any = None
+        self.db.sweep_choices()
         self.engine.on_input_start = self._hide_palette_for_input
         self.palette: Palette | None = None
         self.preview_sched: PreviewScheduler | None = None
@@ -143,6 +158,15 @@ class Daemon:
             return preview.to_dict()
         if method == "dex.choices":
             return self._choices(str(params.get("action", "list")), params.get("query"))
+        if method == "dex.resume":
+            result = await self.engine.resume(
+                str(params.get("token", "")), int(params.get("index", -1))
+            )
+            return result.to_dict()
+        if method == "dex.workflows":
+            return self._workflows(str(params.get("action", "list")), params)
+        if method == "dex.learn":
+            return self._learn(str(params.get("action", "status")), params)
         if method == "dex.feedback":
             try:
                 row_id = self.engine.feedback(
@@ -182,6 +206,43 @@ class Daemon:
             self.kick_sync()
         return result
 
+    def _workflows(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        db = self.db
+        name = str(params.get("name", ""))
+        if action == "list":
+            return {"workflows": [workflow_dict(w) for w in db.workflows_all()]}
+        if action == "import":
+            try:
+                return {"id": import_workflow(db, params.get("data"))}
+            except ValueError as exc:
+                raise BridgeError("bad_params", str(exc)) from exc
+        wf = db.workflow_find(name)
+        if wf is None:
+            raise BridgeError("bad_params", f"no workflow named '{name}'")
+        if action == "show":
+            return workflow_dict(wf)
+        if action == "export":
+            return {"data": export_workflow(wf)}
+        if action == "delete":
+            return {"deleted": db.workflow_delete(wf.id)}
+        raise BridgeError("bad_params", f"unknown action {action!r}")
+
+    def _learn(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        learner = self.engine.learner
+        learner.flush_stale()
+        if action == "status":
+            return learner.status()
+        if action == "log":
+            return {"entries": learner.log(int(params.get("limit", 50)))}
+        if action == "undo":
+            try:
+                return {
+                    "message": learner.undo(int(params.get("id", 0)), bool(params.get("force")))
+                }
+            except ValueError as exc:
+                raise BridgeError("bad_params", str(exc)) from exc
+        raise BridgeError("bad_params", f"unknown action {action!r}")
+
     def _choices(self, action: str, query: Any) -> dict[str, Any]:
         db = self.db
         if action == "list":
@@ -192,7 +253,9 @@ class Daemon:
                         "query": r.query,
                         "kind": r.kind,
                         "value": r.value,
-                        "count": r.count,
+                        "count": r.picks,
+                        "strength": round(r.strength, 3),
+                        "origin": r.origin,
                         "ts": r.ts,
                     }
                     for r in rows
@@ -265,6 +328,7 @@ class Daemon:
     def run(self) -> int:
         if self.ui:
             try:
+                from dex.ui.indicator import RecordingIndicator
                 from dex.ui.palette import Palette
 
                 self.palette = Palette(
@@ -272,7 +336,11 @@ class Daemon:
                     self._palette_feedback,
                     self._palette_preview,
                     self._palette_cancel_listen,
+                    on_save_workflow=self._palette_save_workflow,
+                    on_resume=self._palette_resume,
                 )
+                hotkey = format_combo(self.config.hotkeys.palette or default_hotkeys()["palette"])
+                self.indicator = RecordingIndicator(self.palette.root, hotkey)
             except Exception as exc:
                 log.warning("UI unavailable (%s); running without it", exc)
                 self.ui = False
@@ -351,8 +419,100 @@ class Daemon:
             self.capture_origin()
         self.palette.post(self._voice_toggle)
 
+    # ---- workflow recording
+    def _templates(self) -> set[str]:
+        return {w.template for w in self.db.workflows_all()}
+
+    def _on_recording_state(self, state: str, name: str) -> None:
+        pal, ind = self.palette, self.indicator
+        if pal is None or ind is None:
+            return
+        if state == "start":
+
+            def begin() -> None:
+                pal.hide()
+                ind.update(name, 0)
+                ind.show()
+
+            pal.post(begin)
+        else:
+            pal.post(ind.hide)
+
+    def _on_rec_event(self, event: RecEvent) -> None:
+        pal, ind = self.palette, self.indicator
+        if pal is None or ind is None:
+            return
+        name = self.recorder.name
+        steps = len(compile_events(name, self.recorder.events).steps)
+        pal.post(lambda: ind.update(name, steps))
+
+    def _on_rec_limit(self) -> None:
+        if self.palette is not None:
+            self.palette.post(self._finish_recording_ui)
+
+    def _finish_recording_ui(self) -> None:
+        """Summoning the palette while recording stops the recorder and opens the review."""
+        assert self.loop is not None and self.palette is not None
+        pal = self.palette
+        fut = asyncio.run_coroutine_threadsafe(self.engine.finish_recording(), self.loop)
+
+        def done(f: Any) -> None:
+            exc = f.exception()
+            draft = None if exc is not None else f.result()
+            pal.post(lambda: self._open_review(draft, str(exc) if exc else ""))
+
+        fut.add_done_callback(done)
+
+    def _open_review(self, draft: WorkflowDraft | None, error: str = "") -> None:
+        pal = self.palette
+        if pal is None:
+            return
+        if draft is None or not draft.steps:
+            self._plain_show()
+            pal.notice_text(error or "Nothing was recorded", "warn")
+            return
+        pal.show_review(draft, self._templates())
+
+    def _review_hook(self, draft: WorkflowDraft) -> bool:
+        pal = self.palette
+        if pal is None:
+            return False
+        pal.post(lambda: self._open_review(draft))
+        return True
+
+    def _palette_save_workflow(self, draft: WorkflowDraft) -> None:
+        self.engine.save_workflow(draft)
+
+    def _palette_resume(self, token: str, index: int) -> None:
+        assert self.loop is not None and self.palette is not None
+        pal = self.palette
+        fut = asyncio.run_coroutine_threadsafe(self.engine.resume(token, index), self.loop)
+
+        def done(f: Any) -> None:
+            if index < 0:
+                return
+            exc = f.exception()
+            if exc is not None:
+                msg = str(exc)
+                pal.post(lambda: pal.show_error(msg))
+                return
+            result = f.result()
+            pal.post(lambda: pal.show_result(result))
+
+        fut.add_done_callback(done)
+
+    def _plain_show(self) -> None:
+        assert self.palette is not None
+        notice = "" if self.bridge.connected else "browser extension offline"
+        self.palette.show(
+            origin_label(self._origin), notice, self.db.recent_utterances(HISTORY_LIMIT)
+        )
+
     def _show_palette(self) -> None:
         assert self.palette is not None
+        if self.recorder.active:
+            self._finish_recording_ui()
+            return
         notice = "" if self.bridge.connected else "browser extension offline"
         self.palette.show(
             origin_label(self._origin), notice, self.db.recent_utterances(HISTORY_LIMIT)

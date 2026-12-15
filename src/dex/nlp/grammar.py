@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from dex.files import ALL_EXTENSIONS
 from dex.nlp.itn import number_fold
 from dex.types import Intent
+from dex.workflows.words import parse_rec, workflow_words
 
 if TYPE_CHECKING:
     from dex.nlp.embeddings import Embedder
@@ -178,6 +179,9 @@ def _window_target(raw: str | None) -> str:
 
 
 def parse_whole_clause(clause: str, aliases: Mapping[str, str] | None = None) -> Parsed | None:
+    rec = parse_rec(clause)
+    if rec is not None:
+        return Parsed(Intent.REC, action=rec[0], target=rec[1], raw=clause)
     system = parse_system(clause)
     if system is not None:
         return Parsed(Intent.SYSTEM, action=system[0], value=system[1], raw=clause)
@@ -286,6 +290,9 @@ def parse_clause(
     whole = parse_whole_clause(clause, key_aliases)
     if whole is not None:
         return whole
+    named = workflow_words(clause)
+    if named:
+        return Parsed(Intent.WORKFLOW, target=named, raw=clause)
     hit = match_verb(clause)
     if hit is None:
         if embedder is not None:

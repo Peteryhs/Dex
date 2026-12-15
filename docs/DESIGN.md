@@ -532,6 +532,171 @@ RPC: `dex.run {picks}`, `dex.preview {utterance, origin?}`, `dex.choices {action
 query?}`. CLI: `dex choices list [--json]`, `dex choices forget "<query>"`, `dex choices clear
 --yes`.
 
+## Learning
+Dex learns from use with two cheap layers: remembered choices that behave like an adaptive
+address-bar history, and implicit signals recorded after each run. No model, no embedder,
+nothing on a timer: every rule below is evaluated when the engine is next called.
+
+**Choice strength.** `choices` has one row per (query, kind, value) with `strength`, `ts`
+(last update), `picks` and `origin` (pick / rating / rephrase). Effective strength is
+`strength * 0.975 ** days_since(ts)`, computed on read. Reinforce: `strength = effective * 0.9 +
+1` (asymptote 10), `ts = now`, `picks += 1`. Weaken: `strength = effective * 0.5`. Rows whose
+effective strength is below 0.1 are ignored and deleted lazily (on read of that query by a real
+plan, never by a preview) and swept when the daemon starts. `get_choice` returns the value with
+the highest effective strength; the router order is unchanged (config alias > pick > stored
+choice > normal resolution) and `Alternative.remembered` / `.strength` mark it. Old single-row
+databases are migrated with strength 1.0.
+
+**Reinforcement.**
+- An explicit pick whose step succeeded reinforces the picked value; other stored values for the
+  query are weakened ("pick over remembered default"), otherwise a strong old default would
+  silently beat the new pick.
+- A run whose clause resolved through a stored choice and succeeded becomes a *pending outcome*.
+  It is reinforced the next time the engine is called (the next real run, a rating, or the
+  learning RPC) unless a negative signal landed on it, or 30 s have passed, whichever the engine
+  sees first. Nothing is scheduled.
+- Rating a run Good reinforces every clause target that came from a choice or pick, and for a
+  clause resolved normally with alternatives present it creates the choice at strength 1.0 (the
+  user confirmed the default). The pending outcome of that run is cancelled so it is counted once.
+
+**Weakening.** Rating a run Bad deletes the stored choice it came from (a pick is weakened);
+negative implicit signals weaken it (below). Destructive intents (kill, close, restart, window
+close), novel URLs and web searches are excluded from all learning.
+
+**Signals** (table `signals(id, ts, log_id, kind, data_json)`):
+- `pick {query, value, default_value}`: the user chose a non-default alternative.
+- `rephrase {prev_log_id, prev_query, prev_value, new_query, new_value, gap_s}`: run B starts
+  within `rephrase_window_s` (20) of run A finishing, A was not rated Good, A and B each have
+  exactly one resolved target clause of the same kind family (app / url / file), the targets
+  differ and B succeeds. Recorded against A; token overlap is not required. Effects: A's choice
+  is weakened if it came from one; the pair (prev_query -> new_value) is counted, and when it has
+  been seen `promote_after` (2) times, at any distance in time, a choice prev_query -> new_value
+  is created at strength 1.0 and a `learned {query, value, from: "rephrase"}` signal is stored.
+  A challenged run is never reinforced.
+- `quick_close {value, alive_s}`: a tab Dex opened is closed within `quick_close_s` (8). The
+  extension tracks tabs created by `tabs.open` (not reused ones) and sends
+  `{type: "event", event: "tab.closed", data: {tabId, aliveMs}}` from `tabs.onRemoved`; the
+  bridge hands it to `on_event`. Weakens the choice if the step came from one, else only recorded.
+- `rated {rating}`: mirror of feedback, for one timeline. `repeat {query, value}`: the same
+  normalized utterance resolved to the same target and succeeded again (recorded only).
+
+`[learning] enabled = true`, `rephrase_window_s = 20`, `quick_close_s = 8`, `promote_after = 2`.
+When disabled no signals are recorded and no automatic change is made; explicit picks still
+persist and stored choices still apply. Previews and dry runs never write.
+
+**Inspection and undo.** Every automatic change to `choices` (create, reinforce, weaken, delete,
+promote, undo) is appended to `learn_log(id, ts, action, query, kind, value, before, after,
+reason, signal_id)`. `dex learn status [--json]` shows choices with effective strength, picks,
+age and how each was created, pending rephrase pairs (seen fewer than `promote_after` times) and
+signal counts for 7 and 30 days; `dex learn log [--limit N] [--json]`; `dex learn undo <id>`
+restores that entry's `before` strength (deleting the row when it was 0) and refuses when a
+later entry touched the same row unless `--force`. RPC: `dex.learn {action status|log|undo, id?,
+force?}`. The plan trace records, per clause, the stored choice used and its effective strength
+(`choice: {value, strength}`); signals are linked to runs by `log_id` and appear in `dex feedback
+export`. The pending outcome, last-run memory and repeat counters live in memory, so a daemon
+restart forgets them (conservative: nothing is reinforced that was not seen to be unchallenged).
+
+## Workflows
+Record a task once in the browser, replay it with different values ("exam 115" -> "exam 117").
+Recording is browser-only and shortcuts-only for now (never typed text), but sources are
+pluggable: every source emits ONE event format and the compiler, storage, review and replay never
+know which source produced an event.
+
+**Events** (`workflows/events.py`). `RecEvent(ts, kind, surface, data)`, `Surface(kind page|window,
+host, url, title, process, context, tab_id)`. Kinds: `open` (a tab/window appeared), `navigate`
+{url, title, cause typed|link|redirect|reload|other}, `click` {name, role, href, nav}, `keys`
+{combo}, `download` {filename, url}, `focus`. `RecordSource` (`name`, async `start(sink)`, async
+`stop()`, `available() -> (bool, reason)`); `Recorder(sources)` starts the first available one and
+fails with its reason ("browser extension not connected"). It keeps at most 300 events / 10
+minutes; the limit is noticed on event arrival or the next palette summon (no timer) and the
+recording goes to review. `UiaRecordSource` is a stub that documents the events a UI Automation
+source will emit (window `focus`, `click` with a window surface, `keys`); the compiler already
+handles them.
+
+**Browser source.** The daemon calls `rec.start` / `rec.stop` on the extension; events come back as
+`{type: "event", event: "rec.event", data: {kind, surface, data, ts}}` (bridge `subscribe`).
+The extension (0.2.0, new `downloads` permission): `recorder.js` is pure logic over an injected
+browser API (tabs.onCreated -> open, onActivated -> focus, webNavigation.onCommitted main frame ->
+navigate with the cause from transitionType/qualifiers, emitted once the page completes or after
+1.5 s so the title is final, downloads.onCreated -> download, container name as `surface.context`).
+`rec_content.js` is injected into http(s) tabs while recording and uses the same selector,
+`nameOf` and `roleOf` as `content.js`. It sends clicks on interactive elements (named like the
+snapshot names them) and keyboard *shortcuts only*: combos with Ctrl/Alt/Meta plus a non-modifier
+key, or bare Enter/Escape/Tab/F-keys. Printable characters, input values and anything at all from
+a password field are never read. `click.nav` is set when a main-frame navigation or a new tab from
+that tab follows within 1.5 s.
+
+**Compiler** (`workflows/compile.py`, pure). `compile_events(name, events) -> WorkflowDraft(name,
+template, slots, steps, warnings)`, `WfStep(kind, text, descriptor, expect_nav, flags)`. Dropped:
+page `focus` events; `redirect`/`reload` navigations (a redirect updates the navigation that
+started it with the final URL/title); navigations and new tabs within 1.5 s after a click (they
+are its consequence: the click gets `expect_nav`); an `open` merges with the typed navigation that
+follows; a `download` adds the flag "downloads <file>" to the click before it; duplicates. Steps:
+`open_page` {url, title, host, context, mode}, `page_click` {name, role, href_host} (an empty name
+is flagged "unnamed element - this step will not replay"), `keys` {combo}; on a window surface
+`app_focus` {process, title}, `ui_click` {name, role}, `keys`. Consecutive identical steps collapse;
+at most 40 steps. Anchoring: the compiler tracks the tab the steps so far act on (the anchor starts
+as none and is set by any `open_page` or anchored step). Before a kept page `click` or `keys`
+becomes a step on a different tab, it inserts an `open_page` synthesized from that event's surface
+(url, title, host, context; normal templating), so a recording that begins by switching to an
+already-open tab still starts with an open step (replay reuses the tab when its URL is open).
+After a click with `expect_nav` the anchor stays on the tab; a click that opens a new tab (an
+`open` right after it, or the first event on a new tab within 1.5 s of a `nav` click) moves the
+anchor to the new tab without inserting anything. Window surfaces get the same effect from
+`app_focus`, now also before the first window click/keys. Slots: the name loses leading open/run/do/start/the/my/a and "workflow"; every
+number token that occurs as a whole token in a click name, page title or URL becomes a slot
+(`n1`, ...); words stay constants unless toggled (`toggle_slot`, kind "word", `w1`); a number found
+nowhere stays a constant with a warning. In steps the example is replaced by `{n1}` on whole
+tokens; an `open_page` whose URL contains it gets a URL template, one where only the title
+contains it becomes `mode: by_title` (the URL is opaque).
+
+**Storage and matching.** `workflows(id, name, template, slots_json, steps_json, created, updated,
+uses, last_used)` and `overrides(workflow_id, step_index, slot_key, value, ts)` (slot_key like
+`n1=117`). Invoke with `[run|open|do|start|launch] [the] workflow <words>` or `<words> workflow`;
+without the word "workflow" nothing changes. Matching is order-insensitive: every constant token of
+a template must appear (fuzzily: ratio >= 85, or one edit for words of 4+ letters), the remaining
+tokens fill the slots by kind (number slots take number tokens, including spoken numbers), leftover
+tokens mean no match. Best = most constants matched, ties go to the most recently used; no match ->
+"no workflow matching '<words>'" with the closest names. Recording commands: `learn|record|teach
+[a] [new] workflow <name>`, `stop|finish|done recording`, `cancel recording`; they are whole-clause
+commands and cannot be combined with others. While recording, any other command is refused with
+"finish or cancel the recording first". CLI: `dex workflows list|show|delete --yes|export -o
+FILE|import FILE`; RPC `dex.workflows`, `dex.resume`.
+
+**Replay.** Planning expands the workflow into ordinary steps (so the preview shows them):
+`open_page` -> `URL_OPEN` (url template filled; container from the recorded context);
+`by_title` -> `UrlResolver.resolve(<filled title>, host_hint)` restricted to the recorded host with
+the digit-lock; unresolved -> a step that fails with "couldn't find the '<title>' page on <host>"
+(never a web search or a novel URL); `page_click` -> `PAGE_CLICK` carrying `expect_nav`,
+`workflow_id`, `wf_step`, `slot_key` (a stored override replaces the query with its exact node
+name); `keys` -> `UI_KEYS`; `app_focus` / `ui_click` -> `APP_FOCUS` / `UI_CLICK`. A workflow click
+accepts only a ranked node that covers at least 80% of the recorded name's tokens (the general
+ranker also accepts partial matches). With `expect_nav` the engine remembers the tab's URL, clicks,
+then polls `tabs.get` until the URL changes or another tab takes over (warning "page did not
+change after clicking '<name>'" on timeout, then it continues).
+
+**Stop and ask.** When a workflow click finds nothing it trusts, the run stops with
+`RunResult.needs_choice = Choice(workflow_id, wf_step, slot_key, prompt, options, resume_token)`:
+the top five ranked names (digit-lock failures only when nothing else exists). The engine keeps the
+rest of the run in memory (one pending run, 5 minute TTL). `engine.resume(token, index)` clicks
+that node, stores the override (and a `learn_log` entry), and continues. The palette shows the
+prompt and the options in the alternatives rows (Tab / Alt+n, Enter continues, Esc abandons).
+`uses` / `last_used` change only on a fully successful run. Bad ratings on a workflow run never
+touch `choices`.
+
+**Recording UX.** `learn workflow <name>` starts the recorder, hides the palette and shows a small
+always-on-top, non-activating badge: `recording "<name>" - N steps - <hotkey> to finish`. Summoning
+the palette while recording (or hitting the limits) stops it, compiles and opens the palette in
+review mode: context "Review workflow", the name in the entry (edits re-run slot detection after a
+60 ms debounce), one row per step with `{n1}` placeholders and flagged steps coloured (row-level:
+warning colour for a row with a placeholder, failure colour with the flag text for a flagged
+one), a template + warnings line, and the hint `Enter save - Del remove step - Tab/Shift+Tab
+select - Esc discard`. Up to 12 rows are shown, the rest summarized as "+N more". Enter saves (a
+workflow with the same template needs a second Enter: "Replace existing workflow? Enter = yes");
+Esc asks once ("Discard recording? Esc again = discard"). Nothing recorded -> "Nothing was
+recorded". `cancel recording` discards without review. A daemon without a UI saves directly on
+`dex run "stop recording"`.
+
 ## Daemon, CLI, UI
 - `dex daemon [--no-ui]`: main thread = Tk (hidden palette) or, with `--no-ui`,
   just the asyncio loop. Engine + Bridge run on an asyncio loop in a worker

@@ -59,7 +59,8 @@ def test_db_choices_log_apps(db: Database) -> None:
     assert row is not None and row.count == 2
     db.set_choice("q", "target", "app:y")
     row = db.get_choice("q", "target")
-    assert row is not None and row.count == 1 and row.value == "app:y"
+    assert row is not None and row.picks == 2 and row.value == "app:x"  # strongest value wins
+    assert {c.value for c in db.get_choices("q", "target")} == {"app:x", "app:y"}
     db.replace_apps([("Spotify", "id", "startapps")])
     assert db.apps_all() == [("Spotify", "id", "startapps")]
 

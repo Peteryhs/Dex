@@ -224,7 +224,8 @@ async function rejectsWith(promise, code) {
 }
 
 test("handler: METHODS matches the dispatch table", async () => {
-  const h = createHandler(fakeBrowser());
+  const recorder = { start: async () => {}, stop: async () => {} };
+  const h = createHandler(fakeBrowser(), { recorder });
   assert.deepEqual(h.METHODS, METHODS);
   for (const m of METHODS.filter((x) => x !== "page.click" && x !== "tabs.activate")) {
     await h.handle(m, m === "tabs.open" ? { url: "https://z.test/" } : {});
@@ -294,4 +295,31 @@ test("bridge session", { skip: !process.env.DEX_BRIDGE_URL, timeout: 40000 }, as
   await done;
   await new Promise((r) => setTimeout(r, 100));
   conn.close();
+});
+
+test("handler: tracks created tabs and reports tab.closed with their age", async () => {
+  let clock = 1000;
+  const b = fakeBrowser();
+  const h = createHandler(b, { now: () => clock });
+  const fresh = await h.handle("tabs.open", { url: "https://new.test/x", reuse: true });
+  const reused = await h.handle("tabs.open", { url: "https://a.test/page", reuse: true });
+  assert.equal(reused.reused, true);
+  clock += 3200;
+  assert.equal(h.tabClosed(reused.tabId), null, "reused tabs were not created by Dex");
+  assert.equal(h.tabClosed(999), null);
+  assert.deepEqual(h.tabClosed(fresh.tabId), { tabId: fresh.tabId, aliveMs: 3200 });
+  assert.equal(h.tabClosed(fresh.tabId), null, "reported once");
+});
+
+test("handler: stops tracking tabs after a minute", async () => {
+  let clock = 0;
+  const h = createHandler(fakeBrowser(), { now: () => clock });
+  const t = await h.handle("tabs.open", { url: "https://new.test/y", reuse: false });
+  clock += 61000;
+  assert.equal(h.tabClosed(t.tabId), null);
+});
+
+test("handler: ping reports the extension version", async () => {
+  const h = createHandler(fakeBrowser());
+  assert.equal((await h.handle("ping", {})).version, "0.2.0");
 });

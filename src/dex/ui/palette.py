@@ -19,8 +19,11 @@ from dex.ui.palette_model import (
     NoteRequest,
     PaletteModel,
     PaletteView,
+    ResumeRequest,
     RunRequest,
+    SaveWorkflowRequest,
 )
+from dex.workflows.compile import WorkflowDraft
 
 BG = "#1b1d23"
 ENTRY_BG = "#23262e"
@@ -29,7 +32,7 @@ COLORS = {OK: "#7fd18b", WARN: "#f0b24a", FAIL: "#f06a6a", INFO: "#9aa0aa", "tex
 WIDTH = 680
 DEBOUNCE_MS = 60
 CHARS_PER_LINE = 78
-MAX_ALT_ROWS = 5
+MAX_ALT_ROWS = 13  # 12 step rows plus a "+N more" row
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 
@@ -58,11 +61,15 @@ class Palette:
         on_preview: PreviewCallback | None = None,
         on_cancel_listen: Callable[[], None] | None = None,
         root: tk.Tk | None = None,
+        on_save_workflow: Callable[[WorkflowDraft], None] | None = None,
+        on_resume: Callable[[str, int], None] | None = None,
     ) -> None:
         self.on_run = on_run
         self.on_feedback: FeedbackCallback = on_feedback or _ignore
         self.on_preview: PreviewCallback = on_preview or _ignore
         self.on_cancel_listen: Callable[[], None] = on_cancel_listen or _noop
+        self.on_save_workflow: Callable[[WorkflowDraft], None] = on_save_workflow or _ignore
+        self.on_resume: Callable[[str, int], None] = on_resume or _ignore
         self.model = PaletteModel()
         self._owns_root = root is None
         self.root = root or tk.Tk()
@@ -76,6 +83,7 @@ class Palette:
         self._programmatic = False
         self._hidden_for_input = False
         self._rounded = False
+        self.shown = False
         families = set(tkfont.families(self.root))
         family = "Segoe UI Variable Text" if "Segoe UI Variable Text" in families else "Segoe UI"
         self.fonts = {
@@ -122,8 +130,9 @@ class Palette:
         self.entry.bind("<Tab>", lambda e: self._move_alt(1))
         self.entry.bind("<Shift-Tab>", lambda e: self._move_alt(-1))
         self.entry.bind("<ISO_Left_Tab>", lambda e: self._move_alt(-1))
-        for n in range(1, MAX_ALT_ROWS + 1):
+        for n in range(1, 10):  # Alt+1..9; Tab reaches the rest
             self.entry.bind(f"<Alt-Key-{n}>", self._alt_binder(n - 1))
+        self.entry.bind("<Delete>", self._on_delete)
         self.entry.bind("<Control-g>", lambda e: self._key_rate("good"))
         self.entry.bind("<Control-b>", lambda e: self._key_rate("bad"))
         self.entry.bind("<Key>", lambda e: self._activity(), add="+")
@@ -219,7 +228,7 @@ class Palette:
             row.pack(fill="x")
             parts["tag"].configure(text=alt.kind, bg=bg)
             parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
-            parts["label"].configure(text=alt.label, bg=bg)
+            parts["label"].configure(text=alt.label, bg=bg, fg=COLORS.get(alt.level, FG))
             detail = alt.detail + ("   remembered" if alt.remembered else "")
             parts["detail"].configure(text=detail, bg=bg)
         if view.status:
@@ -309,6 +318,7 @@ class Palette:
         x = (self.root.winfo_screenwidth() - WIDTH) // 2
         y = self.root.winfo_screenheight() // 3 - height // 2
         self.root.geometry(f"{WIDTH}x{height}+{x}+{max(y, 0)}")
+        self.shown = True
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
@@ -346,6 +356,7 @@ class Palette:
     def hide(self) -> None:
         self._cancel_hide()
         self._cancel_debounce()
+        self.shown = False
         self.root.withdraw()
 
     def hide_for_input(self) -> None:
@@ -379,8 +390,23 @@ class Palette:
             return
         seq = self.model.on_text(self.var.get())
         self._cancel_hide()
+        if self.model.mode == "review":
+            self._cancel_debounce()
+            self._debounce_job = self.root.after(DEBOUNCE_MS, self._recompile)
+            return
         self.render()
         self._schedule_preview(seq)
+
+    def _recompile(self) -> None:
+        self._debounce_job = None
+        self.render()
+
+    def _on_delete(self, _event: object = None) -> str | None:
+        if self.model.mode != "review":
+            return None
+        self.model.review_delete()
+        self.render()
+        return "break"
 
     def _schedule_preview(self, seq: int) -> None:
         self._cancel_debounce()
@@ -420,6 +446,14 @@ class Palette:
             self._cancel_hide()
             self.render()
             self.on_run(req)
+        elif isinstance(req, SaveWorkflowRequest):
+            self.on_save_workflow(req.draft)
+            self.model.on_saved(req.draft.name)
+            self.render()
+            self._arm_hide()
+        elif isinstance(req, ResumeRequest):
+            self.render()
+            self.on_resume(req.token, req.index)
         elif isinstance(req, NoteRequest):
             if req.note and req.log_id:
                 self.on_feedback(req.log_id, "bad", req.note)
@@ -430,9 +464,15 @@ class Palette:
         self._on_enter(None)
 
     def _on_escape(self, _event: object = None) -> str:
+        token = self.model.choose.choice.resume_token if self.model.choose else ""
         action = self.model.on_escape()
+        if action == "stay":
+            self.render()
+            return "break"
         if action == "cancel_listen":
             self.on_cancel_listen()
+        elif action == "abandon_choice":
+            self.on_resume(token, -1)
         self.hide()
         return "break"
 
@@ -451,6 +491,13 @@ class Palette:
             self.entry.focus_set()
 
     # ---- results from the daemon
+    def show_review(self, draft: WorkflowDraft, existing_templates: set[str]) -> None:
+        """Open the palette in review mode for a just-recorded workflow."""
+        self._cancel_hide()
+        self.model.start_review(draft, existing_templates)
+        self.render()
+        self._present()
+
     def show_result(self, result: RunResult) -> None:
         reshow = self._hidden_for_input
         self._hidden_for_input = False

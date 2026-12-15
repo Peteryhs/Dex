@@ -107,6 +107,14 @@ class InputConfig:
 
 
 @dataclass
+class LearningConfig:
+    enabled: bool = True
+    rephrase_window_s: float = 20
+    quick_close_s: float = 8
+    promote_after: int = 2
+
+
+@dataclass
 class ContextConfig:
     name: str
     container: str | None = None
@@ -183,6 +191,7 @@ class Config:
     folders: dict[str, FolderConfig] = field(default_factory=dict)
     files: FilesConfig = field(default_factory=FilesConfig)
     input: InputConfig = field(default_factory=InputConfig)
+    learning: LearningConfig = field(default_factory=LearningConfig)
     keys: dict[str, str] = field(default_factory=dict)
     data_dir: Path = field(default_factory=default_data_dir)
     model_dir: Path | None = None
@@ -285,6 +294,7 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
             session=str(raw.get("session", base_agent.session)),
         )
     _overlay(cfg.input, data.get("input", {}))
+    _overlay(cfg.learning, data.get("learning", {}))
     for phrase, combo in data.get("keys", {}).items():
         try:
             cfg.keys[" ".join(str(phrase).lower().split())] = normalize_combo(str(combo))

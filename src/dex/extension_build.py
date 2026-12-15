@@ -12,7 +12,9 @@ PACKAGE_FILES = [
     "handler.js",
     "connect.js",
     "background.js",
+    "recorder.js",
     "content.js",
+    "rec_content.js",
     "config.json",
 ]
 

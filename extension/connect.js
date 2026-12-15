@@ -62,6 +62,15 @@
 
     open();
     return {
+      sendEvent: function (event, data) {
+        if (!ws || ws.readyState !== 1) return false;
+        try {
+          ws.send(JSON.stringify({ type: "event", event: event, data: data }));
+          return true;
+        } catch (e) {
+          return false;
+        }
+      },
       close: function () {
         closed = true;
         if (ws) ws.close();

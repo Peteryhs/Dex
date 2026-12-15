@@ -174,8 +174,11 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { createDex: createDex, nameOf: nameOf, roleOf: roleOf, MAX_NODES: MAX_NODES };
-  } else if (!root.__dex) {
-    root.__dex = createDex(root);
+    module.exports = {
+      createDex: createDex, nameOf: nameOf, roleOf: roleOf, INTERACTIVE: INTERACTIVE, MAX_NODES: MAX_NODES,
+    };
+  } else {
+    root.__dexHelpers = { nameOf: nameOf, roleOf: roleOf, INTERACTIVE: INTERACTIVE };
+    if (!root.__dex) root.__dex = createDex(root);
   }
 })(typeof window !== "undefined" ? window : globalThis);

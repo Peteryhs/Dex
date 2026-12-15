@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -28,6 +30,9 @@ from dex.nlp.itn import normalize
 from dex.nlp.splitter import split
 from dex.storage.db import Database
 from dex.types import Alternative, Intent, Plan, Step, StepKind, UrlCandidate, WindowRef
+from dex.workflows.compile import fill_template
+from dex.workflows.match import closest_names, find_workflow
+from dex.workflows.words import parse_rec
 
 if TYPE_CHECKING:
     from dex.adapters.base import AppAdapter, FileAdapter
@@ -73,6 +78,18 @@ class _Resolved:
     score: float = 100.0
     remembered: bool = False
     pick_value: str = ""
+    strength: float = 0.0
+    default_value: str = ""
+
+
+def _value_of(res: _Resolved | None) -> str:
+    if res is None:
+        return ""
+    if res.kind == "app":
+        return f"app:{res.name}"
+    if res.kind == "site" and res.candidate is not None and not res.candidate.novel:
+        return f"url:{res.candidate.url}"
+    return ""
 
 
 def _norm(text: str) -> str:
@@ -111,6 +128,8 @@ class Router:
         self._origin: WindowRef | None = None
         self._picks: dict[str, str] = {}
         self._preview = False
+        self._file_strength = 0.0
+        self.clock: Callable[[], float] = time.time
         self._opts: tuple[str, float, list[str], list[UrlCandidate]] | None = None
         self._key_aliases: dict[str, str] = {}
         self.config = config
@@ -139,6 +158,9 @@ class Router:
         clauses = split(normalized, lambda t: parse_whole_clause(t, self._key_aliases) is not None)
         if not clauses:
             plan.errors.append("empty command")
+            return plan
+        if len(clauses) > 1 and any(parse_rec(c) for c in clauses):
+            plan.errors.append("recording commands can't be combined with other commands")
             return plan
         agent_aliases = [a for ag in self.config.agents.values() for a in ag.aliases]
         active = session.active_target
@@ -173,6 +195,8 @@ class Router:
         Intent.TYPE: "type",
         Intent.KEYS: "keys",
         Intent.WINDOW: "window",
+        Intent.WORKFLOW: "workflow",
+        Intent.REC: "recording",
     }
 
     def _trace_entry(self, clause: str, p: Parsed, steps: list[Step], error: str) -> dict[str, Any]:
@@ -240,6 +264,17 @@ class Router:
         intent = p.intent
         if intent is Intent.SYSTEM:
             return [self._system_step(p)], ""
+        if intent is Intent.REC:
+            kind = {
+                "start": StepKind.REC_START,
+                "stop": StepKind.REC_STOP,
+                "cancel": StepKind.REC_CANCEL,
+            }[p.action]
+            if kind is StepKind.REC_START and not p.target:
+                return [], "name the workflow: 'learn workflow <name>'"
+            return [Step(kind, name=p.target)], ""
+        if intent is Intent.WORKFLOW:
+            return self._plan_workflow(p)
         if intent is Intent.TYPE:
             if not p.payload:
                 return [], "nothing to type"
@@ -284,6 +319,84 @@ class Router:
                 Step(StepKind.PAGE_GOTO, query=p.target.casefold(), fallback_host=span_host)
             ], ""
         return self._plan_target(p, active, in_span)
+
+    def _plan_workflow(self, p: Parsed) -> tuple[list[Step], str]:
+        workflows = self.db.workflows_all()
+        match = find_workflow(p.target, workflows)
+        if match is None:
+            hint = ""
+            if workflows:
+                hint = f" (closest: {', '.join(closest_names(p.target, workflows))})"
+            return [], f"no workflow matching '{p.target}'{hint}"
+        wf, values = match.workflow, match.values
+        slot_key = "&".join(f"{k}={v}" for k, v in sorted(values.items()))
+        steps: list[Step] = []
+        for index, raw in enumerate(wf.steps):
+            step = self._workflow_step(raw, values, wf.id, index, slot_key)
+            step.workflow_id, step.wf_step, step.slot_key = wf.id, index, slot_key
+            steps.append(step)
+        self._detail = {
+            "rule": "workflow",
+            "workflow": wf.name,
+            "slots": values,
+            "steps": [s.get("descriptor", {}) for s in wf.steps],
+        }
+        return steps, ""
+
+    def _workflow_step(
+        self, raw: dict[str, Any], values: dict[str, str], wid: int, index: int, slot_key: str
+    ) -> Step:
+        d = raw.get("descriptor", {})
+        kind = raw.get("kind", "")
+        if kind == "open_page":
+            ctx = d.get("context") or None
+            host = str(d.get("host", ""))
+            if d.get("mode") == "by_title":
+                title = fill_template(str(d.get("title", "")), values)
+                found = self._page_by_title(title, host)
+                if found is None:
+                    step = Step(
+                        StepKind.URL_OPEN,
+                        wf_error=f"couldn't find the '{title}' page on {host}",
+                        tentative=True,
+                    )
+                    return step
+                return self._open_step(found, ctx)
+            return self._open_step(fill_template(str(d.get("url", "")), values), ctx)
+        if kind in ("page_click", "ui_click"):
+            query = self.db.override_get(wid, index, slot_key) or fill_template(
+                str(d.get("name", "")), values
+            )
+            step_kind = StepKind.PAGE_CLICK if kind == "page_click" else StepKind.UI_CLICK
+            step = Step(step_kind, query=query, expect_nav=bool(raw.get("expect_nav")))
+            if not query.strip():
+                step.wf_error = f"step {index + 1} is an unnamed element and can't be replayed"
+            return step
+        if kind == "keys":
+            return Step(StepKind.UI_KEYS, combo=str(d.get("combo", "")))
+        if kind == "app_focus":
+            name = str(d.get("process", ""))
+            return Step(StepKind.APP_FOCUS, app=name, name=name)
+        return Step(StepKind.URL_OPEN, wf_error=f"unknown workflow step '{kind}'")
+
+    def _open_step(self, url: str, context: str | None) -> Step:
+        step = Step(StepKind.URL_OPEN, url=url)
+        if context:
+            step.context = context
+            step.container_id = self.resolver.container_for(context)
+            if step.container_id is None:
+                step.warnings.append(
+                    f"context '{context}' has no container; opening in the current space"
+                )
+        return step
+
+    def _page_by_title(self, title: str, host: str) -> str | None:
+        """History page on the recorded host whose title matches (digits must match)."""
+        cands = self.resolver.resolve(title, host_hint=host or None, preview=self._preview)
+        for c in cands:
+            if not c.novel and (not host or _host(c.url).endswith(host)):
+                return c.url
+        return None
 
     def _plan_click(self, p: Parsed, in_span: bool, surface_known: bool) -> tuple[list[Step], str]:
         query = p.target
@@ -370,11 +483,21 @@ class Router:
             return [], f"no file matching '{what}' in {where}"
         remembered = False
         pick_value = ""
+        default_value = ""
+        self._file_strength = 0.0
         if picked is not None:
             best_path, remembered, via = picked
             self._detail["rule"] = via
             if via == "pick":
                 pick_value = f"file:{best_path}"
+                self._picks, saved_picks = {}, self._picks
+                try:
+                    base = self._picked_file(key)
+                finally:
+                    self._picks = saved_picks
+                default_path = base[0] if base is not None else (hits[0].path if hits else "")
+                default_value = f"file:{default_path}" if default_path else ""
+                self._detail["rule"] = "pick"
         else:
             best_path = hits[0].path
         is_dir = req.kinds == {DIR_KIND} or os.path.isdir(best_path)
@@ -384,23 +507,31 @@ class Router:
             kind = StepKind.FOLDER_OPEN if is_dir else StepKind.FILE_OPEN
         step = Step(kind, path=best_path, name=os.path.basename(best_path), query=req.query)
         step.alternatives = [alt_file(best_path, chosen=True, remembered=remembered)]
+        step.alternatives[0].strength = self._file_strength if remembered else 0.0
         step.alternatives += [alt_file(h.path) for h in hits if h.path != best_path][
             : MAX_ALTERNATIVES + 1
         ]
         step.alt_key = key
         step.pick_value = pick_value
+        step.default_value = default_value
         return [step], ""
 
     def _picked_file(self, key: str) -> tuple[str, bool, str] | None:
         pick = self._picks.get(key)
         if pick and pick.startswith("file:") and os.path.exists(pick[5:]):
             return pick[5:], False, "pick"
-        choice = self.db.get_choice(key, "target")
-        if choice is not None and choice.value.startswith("file:"):
+        for choice in self.db.get_choices(key, "target", self.clock(), prune=not self._preview):
+            if not choice.value.startswith("file:"):
+                continue
             if os.path.exists(choice.value[5:]):
+                self._file_strength = choice.strength
+                self._detail["choice"] = {
+                    "value": choice.value,
+                    "strength": round(choice.strength, 2),
+                }
                 return choice.value[5:], True, "choice"
             if not self._preview:
-                self.db.delete_choice(key, "target")
+                self.db.delete_choice(key, "target", choice.value)
         return None
 
     @staticmethod
@@ -478,6 +609,7 @@ class Router:
         step = self._build_step(res, p.intent)
         step.alt_key = _norm(target)
         step.pick_value = res.pick_value
+        step.default_value = res.default_value
         return [step], ""
 
     @staticmethod
@@ -512,8 +644,10 @@ class Router:
         app_name, app_score, app_alts, cands = opts
         if res.kind == "app":
             default = alt_app(res.name, True, res.remembered)
+            default.strength = res.strength
         elif res.candidate is not None:
             default = alt_url(res.candidate.url, res.candidate.title, True, res.remembered)
+            default.strength = res.strength
         else:
             return []
         alts = [default]
@@ -636,17 +770,30 @@ class Router:
         if pick:
             res = self._from_value(pick, target, remembered=False)
             if res is not None:
+                saved = (self._picks, dict(self._detail), self._opts)
+                self._picks = {}
+                try:
+                    base = self._resolve_inner(target, intent, in_span, allow_history)
+                finally:
+                    self._picks, self._detail, self._opts = saved
                 self._detail["rule"] = "pick"
                 res.pick_value = pick
+                res.default_value = _value_of(base)
                 return res
-        choice = self.db.get_choice(q, "target")
-        if choice is not None:
+        for choice in self.db.get_choices(q, "target", self.clock(), prune=not self._preview):
+            if choice.value.startswith("file:"):
+                continue
             res = self._from_value(choice.value, target, remembered=True)
             if res is not None:
+                res.strength = choice.strength
                 self._detail["rule"] = "choice"
+                self._detail["choice"] = {
+                    "value": choice.value,
+                    "strength": round(choice.strength, 2),
+                }
                 return res
-            if not self._preview and not choice.value.startswith("file:"):
-                self.db.delete_choice(q, "target")
+            if not self._preview:
+                self.db.delete_choice(q, "target", choice.value)
 
         app_name, app_score, app_alts, cands = self._gather(target, allow_history)
         self._opts = (app_name, app_score, app_alts, cands)

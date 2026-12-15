@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from typing import TYPE_CHECKING, Any
 
 from dex.config import Config, find_config_path, load_config, platform_config_path
@@ -237,7 +238,13 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     rows = db.feedback_list(rating, since, args.limit if action == "list" else 10000)
     if action == "export":
-        text = feedback_cli.export_markdown(rows)
+        signals: dict[int, list[dict[str, Any]]] = {}
+        for r in rows:
+            signals[r["log_id"]] = [
+                {"kind": s["kind"], "data": json.loads(s["data_json"] or "{}")}
+                for s in reversed(db.signals(log_id=r["log_id"]))
+            ]
+        text = feedback_cli.export_markdown(rows, signals)
         if args.output:
             with open(args.output, "w", encoding="utf-8") as fh:
                 fh.write(text)
@@ -274,6 +281,9 @@ def _feedback_add(args: argparse.Namespace) -> int:
         print("nothing to rate yet: no runs logged", file=sys.stderr)
         return EXIT_FAILED
     row_id = db.save_feedback(log_id, args.rating, args.note, version_string())
+    from dex.learning import Learner
+
+    Learner(db, config.learning).on_rating(log_id, args.rating)
     print(f"saved {args.rating} feedback #{row_id} for run {log_id}")
     return EXIT_OK
 
@@ -301,8 +311,139 @@ def _cmd_choices(args: argparse.Namespace) -> int:
         print("no remembered choices")
     else:
         for r in rows:
-            print(f"{r.query!r:32} -> {r.value}  (x{r.count})")
+            print(f"{r.query!r:32} -> {r.value}  (strength {r.strength:.2f}, x{r.picks})")
     return EXIT_OK
+
+
+def _cmd_workflows(args: argparse.Namespace) -> int:
+    from dex.storage.db import Database
+    from dex.workflows.store import describe_slots, export_workflow, import_workflow
+    from dex.workflows.store import to_dict as workflow_dict
+
+    db = Database(load_config(args.config).db_path)
+    action = args.wf_command
+    if action == "list":
+        rows = db.workflows_all()
+        if getattr(args, "json", False):
+            print(json.dumps([workflow_dict(w) for w in rows], indent=2))
+        elif not rows:
+            print("no workflows yet: say 'learn workflow <name>' and do it once in the browser")
+        for w in rows if not getattr(args, "json", False) else []:
+            print(f"{w.name!r:28} template {w.template!r}  {len(w.steps)} steps, used {w.uses}x")
+        return EXIT_OK
+    if action == "import":
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                wid = import_workflow(db, json.load(fh))
+        except (OSError, ValueError) as exc:
+            print(f"couldn't import: {exc}", file=sys.stderr)
+            return EXIT_FAILED
+        print(f"imported workflow #{wid}")
+        return EXIT_OK
+    wf = db.workflow_find(args.name)
+    if wf is None:
+        print(f"no workflow named {args.name!r}", file=sys.stderr)
+        return EXIT_FAILED
+    if action == "show":
+        from dex.workflows.compile import WfStep, describe_wf_step
+
+        print(f"{wf.name}  (template {wf.template!r}, used {wf.uses}x)")
+        print(f"slots: {describe_slots(wf)}")
+        for i, raw in enumerate(wf.steps, start=1):
+            step = WfStep(
+                raw["kind"], raw.get("text", ""), raw.get("descriptor", {}),
+                bool(raw.get("expect_nav")), list(raw.get("flags", [])),
+            )  # fmt: skip
+            note = f"   ({'; '.join(step.flags)})" if step.flags else ""
+            nav = "  [waits for navigation]" if step.expect_nav else ""
+            print(f"  {i}. {describe_wf_step(step)}{nav}{note}")
+        return EXIT_OK
+    if action == "export":
+        text = json.dumps(export_workflow(wf), indent=2)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print(f"wrote {args.output}")
+        else:
+            print(text)
+        return EXIT_OK
+    if not args.yes:
+        print("this deletes the workflow; re-run with --yes", file=sys.stderr)
+        return EXIT_USAGE
+    db.workflow_delete(wf.id)
+    print(f"deleted workflow {wf.name!r}")
+    return EXIT_OK
+
+
+def _cmd_learn(args: argparse.Namespace) -> int:
+    from dex.client import DaemonError, DaemonUnavailable, call_daemon
+    from dex.learning import Learner
+    from dex.storage.db import Database
+
+    config = load_config(args.config)
+    action = args.learn_command
+    params: dict[str, Any] = {"action": action}
+    if action == "log":
+        params["limit"] = args.limit
+    if action == "undo":
+        params.update(id=args.id, force=args.force)
+    result: dict[str, Any] | None = None
+    try:  # the daemon owns the live (in-memory) state; fall back to the database
+        result = call_daemon(config, "dex.learn", params)
+    except DaemonUnavailable:
+        pass
+    except DaemonError as exc:
+        print(exc.message, file=sys.stderr)
+        return EXIT_FAILED
+    if result is None:
+        learner = Learner(Database(config.db_path), config.learning)
+        try:
+            if action == "status":
+                result = learner.status()
+            elif action == "log":
+                result = {"entries": learner.log(args.limit)}
+            else:
+                result = {"message": learner.undo(args.id, args.force)}
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_FAILED
+    if action == "undo":
+        print(result["message"])
+    elif args.json:
+        print(json.dumps(result, indent=2))
+    elif action == "log":
+        entries = result["entries"]
+        if not entries:
+            print("no learning changes yet")
+        for e in entries:
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
+            print(
+                f"#{e['id']:<4} {stamp} {e['action']:<9} {e['query']!r} -> {e['value']}"
+                f"  {e['before']:.2f} -> {e['after']:.2f}  ({e['reason']})"
+            )
+    else:
+        _print_learn_status(result)
+    return EXIT_OK
+
+
+def _print_learn_status(status: dict[str, Any]) -> None:
+    print(f"learning: {'on' if status['enabled'] else 'off'}")
+    print("choices:")
+    if not status["choices"]:
+        print("  (none)")
+    for c in status["choices"]:
+        print(
+            f"  {c['query']!r} -> {c['value']}  strength {c['strength']:.2f}, "
+            f"{c['picks']} pick(s), {c['age_days']} day(s) old, from {c['origin']}"
+        )
+    print("pending rephrase pairs (seen once):")
+    if not status["pending_pairs"]:
+        print("  (none)")
+    for p in status["pending_pairs"]:
+        print(f"  {p['query']!r} -> {p['value']}  seen {p['seen']}x")
+    for label in ("signals_7d", "signals_30d"):
+        counts = ", ".join(f"{k} {n}" for k, n in sorted(status[label].items())) or "none"
+        print(f"{label.replace('signals_', 'signals, last ')}: {counts}")
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -405,6 +546,38 @@ def build_parser() -> argparse.ArgumentParser:
     ch_clear = ch_sub.add_parser("clear", help="forget every choice")
     ch_clear.add_argument("--yes", action="store_true")
     ch_clear.set_defaults(func=_cmd_choices)
+    wfp = sub.add_parser("workflows", help="learned workflows (record once, replay with slots)")
+    wf_sub = wfp.add_subparsers(dest="wf_command", required=True)
+    wf_list = wf_sub.add_parser("list", help="stored workflows")
+    wf_list.add_argument("--json", action="store_true")
+    wf_list.set_defaults(func=_cmd_workflows)
+    wf_show = wf_sub.add_parser("show", help="steps and slots of one workflow")
+    wf_show.add_argument("name")
+    wf_show.set_defaults(func=_cmd_workflows)
+    wf_delete = wf_sub.add_parser("delete", help="delete a workflow")
+    wf_delete.add_argument("name")
+    wf_delete.add_argument("--yes", action="store_true")
+    wf_delete.set_defaults(func=_cmd_workflows)
+    wf_export = wf_sub.add_parser("export", help="write a workflow as JSON")
+    wf_export.add_argument("name")
+    wf_export.add_argument("-o", "--output", default=None)
+    wf_export.set_defaults(func=_cmd_workflows)
+    wf_import = wf_sub.add_parser("import", help="load a workflow exported with `export`")
+    wf_import.add_argument("file")
+    wf_import.set_defaults(func=_cmd_workflows)
+    ln = sub.add_parser("learn", help="what Dex has learned from use")
+    ln_sub = ln.add_subparsers(dest="learn_command", required=True)
+    ln_status = ln_sub.add_parser("status", help="choices, pending pairs and signal counts")
+    ln_status.add_argument("--json", action="store_true")
+    ln_status.set_defaults(func=_cmd_learn)
+    ln_log = ln_sub.add_parser("log", help="automatic changes to choices")
+    ln_log.add_argument("--limit", type=int, default=50)
+    ln_log.add_argument("--json", action="store_true")
+    ln_log.set_defaults(func=_cmd_learn)
+    ln_undo = ln_sub.add_parser("undo", help="restore the choice an entry changed")
+    ln_undo.add_argument("id", type=int)
+    ln_undo.add_argument("--force", action="store_true")
+    ln_undo.set_defaults(func=_cmd_learn)
     sub.add_parser("init", help="create a dex.toml from the example").set_defaults(func=_cmd_init)
     return parser
 

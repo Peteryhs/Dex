@@ -68,7 +68,9 @@ def _step_label(step: dict[str, Any]) -> str:
     return f"`{step.get('kind')}({target})`{extra}"
 
 
-def export_markdown(rows: list[sqlite3.Row]) -> str:
+def export_markdown(
+    rows: list[sqlite3.Row], signals: dict[int, list[dict[str, Any]]] | None = None
+) -> str:
     out = ["# Dex feedback export", "", f"{len(rows)} entr{'y' if len(rows) == 1 else 'ies'}", ""]
     for r in rows:
         d = row_to_dict(r)
@@ -104,5 +106,10 @@ def export_markdown(rows: list[sqlite3.Row]) -> str:
             out.append(line)
         if not results:
             out.append("(nothing executed)")
+        attached = (signals or {}).get(d["log_id"], [])
+        if attached:
+            out += ["", "### Signals", ""]
+            for sig in attached:
+                out.append(f"- {sig['kind']}: `{json.dumps(sig['data'], sort_keys=True)}`")
         out += ["", "### Trace", "", "```json", json.dumps(d["trace"], indent=2), "```", ""]
     return "\n".join(out)

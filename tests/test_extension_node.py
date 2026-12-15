@@ -45,10 +45,13 @@ def test_manifest() -> None:
     manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 2
     assert manifest["browser_specific_settings"]["gecko"]["id"] == "dex@local"
-    assert {"tabs", "cookies", "contextualIdentities", "<all_urls>", "webNavigation"} <= set(
-        manifest["permissions"]
-    )
-    assert manifest["background"]["scripts"] == ["handler.js", "connect.js", "background.js"]
+    assert {
+        "tabs", "cookies", "contextualIdentities", "<all_urls>", "webNavigation", "downloads",
+    } <= set(manifest["permissions"])  # fmt: skip
+    assert manifest["version"] == "0.2.0"
+    assert manifest["background"]["scripts"] == [
+        "handler.js", "recorder.js", "connect.js", "background.js",
+    ]  # fmt: skip
     assert manifest["background"]["persistent"] is True
 
 
@@ -117,3 +120,25 @@ async def test_real_handler_over_live_bridge(config: Config) -> None:
         if proc.returncode is None:
             proc.kill()
         await bridge.stop()
+
+
+def test_schema_covers_the_recording_protocol() -> None:
+    methods = SCHEMA["methods"]
+    for name in ("rec.start", "rec.stop", "dex.resume", "dex.workflows", "dex.learn"):
+        assert name in methods, name
+    assert methods["rec.start"]["direction"] == "dex->extension"
+    assert methods["dex.resume"]["direction"] == "client->daemon"
+    event = SCHEMA["$defs"]["event"]
+    assert set(event["properties"]["event"]["enum"]) == {"tab.closed", "rec.event"}
+    assert "event" in SCHEMA["frames"]
+    assert {"rec.start", "rec.stop"} <= set(handler_methods())
+
+
+def test_extension_package_lists_every_script_the_manifest_loads() -> None:
+    from dex.extension_build import PACKAGE_FILES
+
+    manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["background"]["scripts"]) <= set(PACKAGE_FILES)
+    assert {"rec_content.js", "content.js", "recorder.js"} <= set(PACKAGE_FILES)
+    for name in PACKAGE_FILES:
+        assert (ROOT / "extension" / name).is_file(), name

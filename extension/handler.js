@@ -1,10 +1,12 @@
 (function (root) {
   "use strict";
 
-  const METHODS = ["tabs.open", "tabs.activate", "tabs.get", "page.snapshot", "page.click", "containers.list", "ping"];
+  const METHODS = ["tabs.open", "tabs.activate", "tabs.get", "page.snapshot", "page.click", "containers.list", "rec.start", "rec.stop", "ping"];
   const SNAPSHOT_WAIT_MS = 5000;
   const SNAPSHOT_POLL_MS = 100;
-  const VERSION = "0.1.0";
+  const VERSION = "0.2.0";
+  const TRACK_MS = 60000;
+  const MAX_TRACKED = 200;
 
   class HandlerError extends Error {
     constructor(code, message) {
@@ -27,6 +29,8 @@
 
   function createHandler(browserApi, deps) {
     const b = browserApi;
+    const now = (deps && deps.now) || (() => Date.now());
+    const tracked = new Map(); // tabId -> creation time, for tabs this handler created
     const sleep = (deps && deps.sleep) || ((ms) => new Promise((r) => setTimeout(r, ms)));
 
     async function lastFocusedWindow() {
@@ -75,8 +79,31 @@
       if (win) create.windowId = win.id;
       if (store) create.cookieStoreId = store;
       const tab = await b.tabs.create(create);
+      track(tab.id);
       await b.windows.update(tab.windowId !== undefined ? tab.windowId : win && win.id, { focused: true });
       return { tabId: tab.id, url: url, reused: false };
+    }
+
+    function prune() {
+      const t = now();
+      for (const [id, born] of tracked) {
+        if (t - born > TRACK_MS || tracked.size > MAX_TRACKED) tracked.delete(id);
+      }
+    }
+
+    function track(tabId) {
+      if (tabId === undefined || tabId === null) return;
+      prune();
+      tracked.set(tabId, now());
+    }
+
+    // Called from tabs.onRemoved: returns the `tab.closed` event data for a tab we opened.
+    function tabClosed(tabId) {
+      prune();
+      if (!tracked.has(tabId)) return null;
+      const born = tracked.get(tabId);
+      tracked.delete(tabId);
+      return { tabId: tabId, aliveMs: Math.max(0, now() - born) };
     }
 
     async function tabsActivate(params) {
@@ -154,6 +181,16 @@
       "page.snapshot": pageSnapshot,
       "page.click": pageClick,
       "containers.list": containersList,
+      "rec.start": async () => {
+        if (!deps || !deps.recorder) throw new HandlerError("unsupported", "recording is not available");
+        await deps.recorder.start();
+        return { ok: true };
+      },
+      "rec.stop": async () => {
+        if (!deps || !deps.recorder) throw new HandlerError("unsupported", "recording is not available");
+        await deps.recorder.stop();
+        return { ok: true };
+      },
       ping: async () => ({ pong: true, version: VERSION }),
     };
 
@@ -163,7 +200,7 @@
       return fn(params || {});
     }
 
-    return { handle: handle, METHODS: METHODS };
+    return { handle: handle, METHODS: METHODS, tabClosed: tabClosed };
   }
 
   const api = { createHandler: createHandler, METHODS: METHODS, HandlerError: HandlerError, normalizeUrl: normalizeUrl };

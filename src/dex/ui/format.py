@@ -34,6 +34,14 @@ def format_combo(combo: str) -> str:
 def describe(step: Step) -> str:
     """Short human text for a planned step (preview, status line, `dex run`)."""
     k = step.kind
+    if step.wf_error:
+        return step.wf_error
+    if k is StepKind.REC_START:
+        return f'record workflow "{step.name}"'
+    if k is StepKind.REC_STOP:
+        return "finish recording"
+    if k is StepKind.REC_CANCEL:
+        return "cancel recording"
     if k is StepKind.URL_OPEN:
         if step.query:
             return f'search the web for "{step.query}"'

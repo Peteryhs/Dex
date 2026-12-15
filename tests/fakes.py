@@ -15,6 +15,7 @@ from dex.types import (
     OpenResult,
     ProcInfo,
     ProcResult,
+    TabInfo,
     WindowRef,
 )
 
@@ -88,8 +89,13 @@ class FakeBrowser:
         connected: bool = True,
         late_pages: dict[str, list[AxNode]] | None = None,
         late_after: int = 2,
+        nav: dict[str, dict[str, str]] | None = None,
+        nav_delay: int = 0,
     ) -> None:
         self._connected = connected
+        self.nav = nav or {}
+        self.nav_delay = nav_delay
+        self._pending_nav: list[Any] | None = None
         self.pages = pages or {}
         self.late_pages = late_pages or {}
         self.late_after = late_after
@@ -113,8 +119,24 @@ class FakeBrowser:
         warning = "" if self._connected else "extension not connected; opened via command line"
         return OpenResult(True, tab_id=self._tab, host=host, warning=warning)
 
+    def _tick(self) -> None:
+        """A scripted navigation (from `nav[url][node_id]`) lands after `nav_delay` polls."""
+        if self._pending_nav is None:
+            return
+        self._pending_nav[1] -= 1
+        if self._pending_nav[1] <= 0:
+            self.current_url = self._pending_nav[0]
+            self.snapshots_taken = 0
+            self._pending_nav = None
+
+    async def tab_info(self, tab_id: int | None) -> TabInfo | None:
+        self.calls.append(("tab_info", tab_id))
+        self._tick()
+        return TabInfo(self._tab or 1, self.current_url)
+
     async def snapshot(self, tab_id: int | None) -> list[AxNode]:
         self.calls.append(("snapshot", tab_id))
+        self._tick()
         self.snapshots_taken += 1
         nodes = list(self.pages.get(self.current_url, []))
         if self.snapshots_taken >= self.late_after:
@@ -123,6 +145,11 @@ class FakeBrowser:
 
     async def click(self, tab_id: int | None, node_id: str) -> bool:
         self.calls.append(("click", tab_id, node_id))
+        target = self.nav.get(self.current_url, {}).get(node_id)
+        if target is not None:
+            self._pending_nav = [target, self.nav_delay]
+            if self.nav_delay <= 0:
+                self._tick()
         return True
 
     def non_snapshot_calls(self) -> list[tuple[Any, ...]]:

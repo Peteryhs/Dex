@@ -287,3 +287,58 @@ def test_daemon_palette_wiring_with_a_fake_palette(config: Config, tmp_path: Pat
     while FakeHex.cancelled == 0 and time.time() < deadline:
         time.sleep(0.01)
     assert FakeHex.cancelled == 1 and daemon._listening is False
+
+
+def test_daemon_learn_rpc_round_trip(running_daemon) -> None:  # type: ignore[no-untyped-def]
+    config, daemon, _thread = running_daemon
+    now = time.time()
+    daemon.db.reinforce_choice("gemini", "target", "url:https://g/", now, "pick")
+    daemon.db.log_learn(
+        "create", "gemini", "target", "url:https://g/", 0.0, 1.0, "picked", None, now
+    )
+    status = call_daemon(config, "dex.learn", {"action": "status"})
+    assert status["enabled"] is True and status["choices"][0]["query"] == "gemini"
+    assert status["choices"][0]["strength"] == pytest.approx(1.0, abs=0.01)
+    entries = call_daemon(config, "dex.learn", {"action": "log", "limit": 5})["entries"]
+    assert entries[0]["action"] == "create"
+    undone = call_daemon(config, "dex.learn", {"action": "undo", "id": entries[0]["id"]})
+    assert "restored" in undone["message"]
+    assert daemon.db.choices_list() == []
+    with pytest.raises(DaemonError) as exc:
+        call_daemon(config, "dex.learn", {"action": "undo", "id": 12345})
+    assert exc.value.code == "bad_params"
+    with pytest.raises(DaemonError):
+        call_daemon(config, "dex.learn", {"action": "nope"})
+    assert daemon.bridge.on_event == daemon.engine.handle_event
+
+
+def test_daemon_workflows_and_resume_rpc(running_daemon) -> None:  # type: ignore[no-untyped-def]
+    from dex.workflows.compile import compile_events
+    from dex.workflows.store import export_workflow
+    from tests.test_workflows_compile import canonical
+
+    config, daemon, _thread = running_daemon
+    draft = compile_events("open exam 115", canonical())
+    rec = draft.to_record()
+    daemon.db.workflow_save(draft.name, draft.template, rec["slots"], rec["steps"])
+    listed = call_daemon(config, "dex.workflows", {"action": "list"})["workflows"]
+    assert [w["template"] for w in listed] == ["exam {n1}"]
+    shown = call_daemon(config, "dex.workflows", {"action": "show", "name": "exam 115"})
+    assert len(shown["steps"]) == 4
+    exported = call_daemon(config, "dex.workflows", {"action": "export", "name": "exam 115"})[
+        "data"
+    ]
+    assert exported == export_workflow(daemon.db.workflows_all()[0])
+    res = call_daemon(config, "dex.run", {"utterance": "run workflow exam 117", "dry_run": True})
+    assert res["ok"] and [s["query"] for s in res["plan"]["steps"][1:]][0] == "MATH 117"
+    assert call_daemon(config, "dex.workflows", {"action": "delete", "name": "exam 115"}) == {
+        "deleted": True
+    }
+    assert call_daemon(config, "dex.workflows", {"action": "import", "data": exported})["id"] > 0
+    with pytest.raises(DaemonError) as exc:
+        call_daemon(config, "dex.workflows", {"action": "show", "name": "nope"})
+    assert exc.value.code == "bad_params"
+    with pytest.raises(DaemonError):
+        call_daemon(config, "dex.workflows", {"action": "import", "data": {"format": "x"}})
+    gone = call_daemon(config, "dex.resume", {"token": "nope", "index": 0})
+    assert gone["ok"] is False and gone["plan"]["errors"] == ["that question is no longer pending"]

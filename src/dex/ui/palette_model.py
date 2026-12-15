@@ -7,11 +7,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from dex.types import Alternative, Preview, RunResult, WindowRef
-from dex.ui.format import FAIL, INFO, WARN, format_result, preview_segments
+from dex.types import Alternative, Choice, Preview, RunResult, WindowRef
+from dex.ui.format import FAIL, INFO, OK, WARN, format_result, preview_segments
+from dex.workflows.compile import WorkflowDraft, describe_wf_step
 
 Segment = tuple[str, str]
-Mode = Literal["idle", "running", "confirm", "note", "listening"]
+Mode = Literal["idle", "running", "confirm", "note", "listening", "review", "choose"]
 
 HINT = " · ".join(
     ("open", "go to", "click", "type", "press", "close", "kill", "find", "volume", "lock")
@@ -21,6 +22,15 @@ RECENT_RUN_S = 600
 AUTOHIDE_MS = 2500
 GOOD_HIDE_MS = 600
 MAX_ALT_ROWS = 5
+MAX_STEP_ROWS = 12
+REVIEW_HINT = "Enter save \u00b7 Del remove step \u00b7 Tab/Shift+Tab select \u00b7 Esc discard"
+CHOOSE_HINT = "Enter continue \u00b7 Tab/Alt+n select \u00b7 Esc abandon"
+REPLACE_PROMPT = "Replace existing workflow? Enter = yes"
+DISCARD_PROMPT = "Discard recording? Esc again = discard"
+STEP_TAGS = {
+    "open_page": "open", "page_click": "click", "ui_click": "click", "keys": "keys",
+    "app_focus": "focus",
+}  # fmt: skip
 LABEL_LIMIT = 70
 KIND_TAGS = {"app": "app", "url": "site", "file": "file"}
 
@@ -58,6 +68,17 @@ class FeedbackRequest:
 
 
 @dataclass
+class SaveWorkflowRequest:
+    draft: WorkflowDraft
+
+
+@dataclass
+class ResumeRequest:
+    token: str
+    index: int
+
+
+@dataclass
 class AltRow:
     label: str
     detail: str
@@ -65,6 +86,7 @@ class AltRow:
     selected: bool
     chosen: bool
     remembered: bool
+    level: str = ""
 
 
 @dataclass
@@ -81,6 +103,21 @@ class PaletteView:
     feedback: str  # "hidden" | "buttons" | "saved:good" | "saved:bad"
     hint: str
     mode: str
+
+
+@dataclass
+class _Review:
+    draft: WorkflowDraft
+    existing: set[str]
+    selected: int = 0
+    confirm_replace: bool = False
+    confirm_discard: bool = False
+
+
+@dataclass
+class _Choose:
+    choice: Choice
+    selected: int = 0
 
 
 @dataclass
@@ -113,6 +150,9 @@ class PaletteModel:
         self._saved: str | None = None
         self._armed = False
         self._hide_ms: int | None = None
+        self.review: _Review | None = None
+        self.choose: _Choose | None = None
+        self._rename_pending = False
 
     # ---- lifecycle
     def on_show(
@@ -128,7 +168,7 @@ class PaletteModel:
         self.history_pos = -1
         self._armed = False
         self._hide_ms = None
-        if self.mode in ("running", "listening"):
+        if self.mode in ("running", "listening", "review", "choose"):
             return
         self.mode = "idle"
         self.text = ""
@@ -151,7 +191,13 @@ class PaletteModel:
         self.seq += 1
         self._armed = False
         self._hide_ms = None
-        if self.mode == "note":
+        if self.mode == "note" or self.mode == "choose":
+            return self.seq
+        if self.mode == "review" and self.review is not None:
+            self._rename_pending = True
+            self.review.confirm_replace = False
+            self.review.confirm_discard = False
+            self.status_segments = []
             return self.seq
         if self.mode == "confirm":
             self.mode = "idle"
@@ -183,13 +229,108 @@ class PaletteModel:
         return list(alts) if len(alts) > 1 else []
 
     def move_alt(self, delta: int) -> None:
+        if self.mode in ("review", "choose"):
+            n = self._rows_count()
+            if n > 1:
+                self._set_selected((self._selected() + delta) % n)
+            self._clear_review_prompts()
+            return
         n = len(self._alts())
         if n > 1:
             self.selected_alt = (self.selected_alt + delta) % n
 
     def pick_alt(self, index: int) -> None:
+        if self.mode in ("review", "choose"):
+            if 0 <= index < self._rows_count():
+                self._set_selected(index)
+            self._clear_review_prompts()
+            return
         if 0 <= index < len(self._alts()):
             self.selected_alt = index
+
+    def _rows_count(self) -> int:
+        if self.mode == "review" and self.review is not None:
+            return len(self.review.draft.steps)
+        if self.mode == "choose" and self.choose is not None:
+            return len(self.choose.choice.options)
+        return 0
+
+    def _selected(self) -> int:
+        if self.mode == "review" and self.review is not None:
+            return self.review.selected
+        return self.choose.selected if self.choose is not None else 0
+
+    def _set_selected(self, index: int) -> None:
+        if self.mode == "review" and self.review is not None:
+            self.review.selected = index
+        elif self.choose is not None:
+            self.choose.selected = index
+
+    def _clear_review_prompts(self) -> None:
+        if self.review is not None and (self.review.confirm_replace or self.review.confirm_discard):
+            self.review.confirm_replace = self.review.confirm_discard = False
+            self.status_segments = []
+
+    # ---- workflow review (after a recording) and choices (a workflow asks which element)
+    def start_review(self, draft: WorkflowDraft, existing_templates: set[str]) -> None:
+        self.review = _Review(draft, set(existing_templates))
+        self.choose = None
+        self.mode = "review"
+        self.text = draft.name
+        self._entry_override = draft.name
+        self.preview = None
+        self.status_segments = []
+        self._showing_result = False
+        self._rename_pending = False
+        self._armed = False
+        self._hide_ms = None
+        self.seq += 1
+
+    def apply_rename(self) -> bool:
+        """Re-run slot detection on the same events with the edited name (debounced by the view)."""
+        if self.mode != "review" or self.review is None or not self._rename_pending:
+            return False
+        self._rename_pending = False
+        draft = self.review.draft
+        draft.rename(self.text.strip())
+        self.review.selected = min(self.review.selected, max(len(draft.steps) - 1, 0))
+        return True
+
+    def review_delete(self) -> bool:
+        if self.mode != "review" or self.review is None:
+            return False
+        self.apply_rename()
+        draft = self.review.draft
+        if not draft.steps:
+            return False
+        draft.remove_step(self.review.selected)
+        self.review.selected = min(self.review.selected, max(len(draft.steps) - 1, 0))
+        self._clear_review_prompts()
+        return True
+
+    def toggle_slot(self, token: str) -> None:
+        if self.mode == "review" and self.review is not None:
+            self.apply_rename()
+            self.review.draft.toggle_slot(token)
+
+    def start_choose(self, choice: Choice) -> None:
+        self.choose = _Choose(choice)
+        self.review = None
+        self.mode = "choose"
+        self.status_segments = []
+        self._showing_result = False
+        self._armed = False
+        self._hide_ms = None
+        self.seq += 1
+
+    def on_saved(self, name: str) -> None:
+        self.review = None
+        self.mode = "idle"
+        self.text = ""
+        self._entry_override = ""
+        self.status_segments = [(f"\u2713 Saved workflow '{name}'", OK)]
+        self._showing_result = True
+        self._hide_ms = GOOD_HIDE_MS
 
     def _picks(self) -> dict[str, str]:
         alts = self._alts()
@@ -229,9 +370,19 @@ class PaletteModel:
         return self.seq
 
     # ---- actions
-    def submit(self) -> RunRequest | NoteRequest | None:
+    def submit(self) -> RunRequest | NoteRequest | SaveWorkflowRequest | ResumeRequest | None:
         if self.mode in ("running", "listening"):
             return None
+        if self.mode == "review" and self.review is not None:
+            return self._submit_review()
+        if self.mode == "choose" and self.choose is not None:
+            choice = self.choose.choice
+            index = self.choose.selected
+            self.choose = None
+            self.mode = "running"
+            self.status_segments = [("\u2026", INFO)]
+            self._showing_result = True
+            return ResumeRequest(choice.resume_token, index)
         if self.mode == "note":
             run = self.last_run
             note = self.text.strip()
@@ -258,8 +409,33 @@ class PaletteModel:
         self._armed = False
         return RunRequest(utterance, False, picks)
 
+    def _submit_review(self) -> SaveWorkflowRequest | None:
+        assert self.review is not None
+        self.apply_rename()
+        review = self.review
+        draft = review.draft
+        if not draft.steps:
+            self.status_segments = [("Nothing to save: every step was removed", FAIL)]
+            self._showing_result = True
+            return None
+        if not draft.name.strip() or not draft.template.strip():
+            self.status_segments = [("Give the workflow a name first", FAIL)]
+            self._showing_result = True
+            return None
+        if draft.template in review.existing and not review.confirm_replace:
+            review.confirm_replace = True
+            review.confirm_discard = False
+            self.status_segments = [(REPLACE_PROMPT, WARN)]
+            self._showing_result = True
+            return None
+        return SaveWorkflowRequest(draft)
+
     def on_result(self, result: RunResult, now: float | None = None) -> None:
         stamp = self.clock() if now is None else now
+        if result.needs_choice is not None:
+            self.start_choose(result.needs_choice)
+            self.last_run = _LastRun(result.log_id, [], stamp)
+            return
         self.mode = "confirm" if result.needs_confirm and not result.ok else "idle"
         self.status_segments = format_result(result)
         self._showing_result = True
@@ -304,7 +480,22 @@ class PaletteModel:
             self.mode = "idle"
 
     def on_escape(self) -> str:
-        """What Esc does: 'skip_note', 'cancel_listen' or 'hide'."""
+        """What Esc does: 'skip_note', 'cancel_listen', 'hide', 'stay' (a prompt is showing),
+        'discard_review' or 'abandon_choice'."""
+        if self.mode == "review" and self.review is not None:
+            if self.review.confirm_discard:
+                self.review = None
+                self.mode = "idle"
+                return "discard_review"
+            self.review.confirm_discard = True
+            self.review.confirm_replace = False
+            self.status_segments = [(DISCARD_PROMPT, WARN)]
+            self._showing_result = True
+            return "stay"
+        if self.mode == "choose":
+            self.choose = None
+            self.mode = "idle"
+            return "abandon_choice"
         if self.mode == "note":
             self.mode = "idle"
             return "skip_note"
@@ -331,7 +522,62 @@ class PaletteModel:
             and self.clock() - run.ts < RECENT_RUN_S
         )
 
+    def _review_rows(self) -> list[AltRow]:
+        assert self.review is not None
+        steps = self.review.draft.steps
+        rows: list[AltRow] = []
+        for i, step in enumerate(steps[:MAX_STEP_ROWS]):
+            text = describe_wf_step(step)
+            level = "fail" if step.flags else ("warn" if "{" in text else "")
+            rows.append(
+                AltRow(
+                    text,
+                    "; ".join(step.flags),
+                    STEP_TAGS.get(step.kind, step.kind),
+                    i == self.review.selected,
+                    False,
+                    False,
+                    level,
+                )  # fmt: skip
+            )
+        if len(steps) > MAX_STEP_ROWS:
+            rows.append(
+                AltRow(f"+{len(steps) - MAX_STEP_ROWS} more", "", "", False, False, False, "info")
+            )
+        return rows
+
+    def _view_special(self) -> PaletteView | None:
+        override, self._entry_override = self._entry_override, None
+        if self.mode == "review" and self.review is not None:
+            self.apply_rename()
+            draft = self.review.draft
+            warnings = [(w, WARN) for w in draft.warnings]
+            tmpl = f"template: {draft.template or '(empty)'}"
+            preview: list[Segment] = [(tmpl, INFO)]
+            for w, level in warnings:
+                preview.append((f"   {w}", level))
+            return PaletteView(
+                "Review workflow", INFO, "", WARN, override, preview, False,
+                self._review_rows(), list(self.status_segments),
+                "hidden", REVIEW_HINT, "review",
+            )  # fmt: skip
+        if self.mode == "choose" and self.choose is not None:
+            choose = self.choose
+            rows = [
+                AltRow(name, "", "option", i == choose.selected, False, False)
+                for i, name in enumerate(choose.choice.options[:MAX_STEP_ROWS])
+            ]
+            return PaletteView(
+                "Workflow needs a choice", INFO, "", WARN, override,
+                [(choose.choice.prompt, WARN)], False, rows, [], "hidden", CHOOSE_HINT, "choose",
+            )  # fmt: skip
+        self._entry_override = override
+        return None
+
     def view(self) -> PaletteView:
+        special = self._view_special()
+        if special is not None:
+            return special
         text_empty = not self.text.strip()
         preview: list[Segment] = []
         dim = False

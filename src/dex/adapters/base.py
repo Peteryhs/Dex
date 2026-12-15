@@ -11,6 +11,7 @@ from dex.types import (
     OpenResult,
     ProcInfo,
     ProcResult,
+    TabInfo,
     WindowRef,
 )
 
@@ -50,6 +51,8 @@ class BrowserAdapter(Protocol):
     async def snapshot(self, tab_id: int | None) -> list[AxNode]: ...
 
     async def click(self, tab_id: int | None, node_id: str) -> bool: ...
+
+    async def tab_info(self, tab_id: int | None) -> TabInfo | None: ...
 
 
 class AgentAdapter(Protocol):

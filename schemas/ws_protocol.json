@@ -28,6 +28,27 @@
         "params": { "type": "object" }
       }
     },
+    "event": {
+      "type": "object",
+      "description": "extension -> dex notification; no reply. Event `tab.closed`: a tab created by tabs.open was closed.",
+      "required": ["type", "event", "data"],
+      "properties": {
+        "type": { "const": "event" },
+        "event": { "enum": ["tab.closed", "rec.event"] },
+        "data": {
+          "type": "object",
+          "description": "tab.closed: {tabId, aliveMs}. rec.event: {kind open|navigate|click|keys|download|focus, surface {kind, host, url, title, process, context, tab_id}, data, ts (seconds)}.",
+          "properties": {
+            "tabId": { "type": "integer" },
+            "aliveMs": { "type": "number" },
+            "kind": { "enum": ["open", "navigate", "click", "keys", "download", "focus"] },
+            "surface": { "type": "object" },
+            "data": { "type": "object" },
+            "ts": { "type": "number" }
+          }
+        }
+      }
+    },
     "error": {
       "type": "object",
       "required": ["code", "message"],
@@ -66,7 +87,8 @@
     "hello": { "$ref": "#/$defs/hello" },
     "hello_ok": { "$ref": "#/$defs/hello_ok" },
     "request": { "$ref": "#/$defs/request" },
-    "response": { "$ref": "#/$defs/response" }
+    "response": { "$ref": "#/$defs/response" },
+    "event": { "$ref": "#/$defs/event" }
   },
   "methods": {
     "tabs.open": {
@@ -166,6 +188,55 @@
       },
       "result": { "type": "object", "description": "RunResult.to_dict()" },
       "errors": ["internal"]
+    },
+    "rec.start": {
+      "direction": "dex->extension",
+      "params": { "type": "object" },
+      "result": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+      "errors": ["unsupported"]
+    },
+    "rec.stop": {
+      "direction": "dex->extension",
+      "params": { "type": "object" },
+      "result": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+      "errors": ["unsupported"]
+    },
+    "dex.resume": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "required": ["token", "index"],
+        "properties": { "token": { "type": "string" }, "index": { "type": "integer" } }
+      },
+      "result": { "type": "object", "description": "RunResult.to_dict()" },
+      "errors": []
+    },
+    "dex.workflows": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "properties": {
+          "action": { "enum": ["list", "show", "delete", "export", "import"] },
+          "name": { "type": "string" },
+          "data": { "type": "object" }
+        }
+      },
+      "result": { "type": "object" },
+      "errors": ["bad_params"]
+    },
+    "dex.learn": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "properties": {
+          "action": { "enum": ["status", "log", "undo"] },
+          "id": { "type": "integer" },
+          "force": { "type": "boolean" },
+          "limit": { "type": "integer" }
+        }
+      },
+      "result": { "type": "object" },
+      "errors": ["bad_params"]
     },
     "dex.preview": {
       "direction": "client->daemon",

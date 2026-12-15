@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -21,8 +22,9 @@ from websockets.exceptions import ConnectionClosed
 
 from dex.config import Config
 from dex.env import clean_env
-from dex.types import AxNode, OpenResult
+from dex.types import AxNode, OpenResult, TabInfo
 
+log = logging.getLogger("dex.bridge")
 HELLO_TIMEOUT_S = 3.0
 RPC_TIMEOUT_S = 5.0
 CREATE_NO_WINDOW = 0x08000000
@@ -76,6 +78,8 @@ class Bridge:
         self.port = port
         self.on_client_request = on_client_request
         self.hello_timeout_s = hello_timeout_s
+        self.on_event: Callable[[str, dict[str, Any]], None] | None = None
+        self._listeners: dict[str, list[Callable[[dict[str, Any]], None]]] = {}
         self._server: Server | None = None
         self._ext: _ExtensionConn | None = None
         self._connected = asyncio.Event()
@@ -155,6 +159,9 @@ class Bridge:
                     msg = json.loads(raw)
                 except ValueError:
                     continue
+                if isinstance(msg, dict) and msg.get("type") == "event":
+                    self._dispatch_event(msg)
+                    continue
                 rid = msg.get("id") if isinstance(msg, dict) else None
                 fut = conn.pending.pop(rid, None) if isinstance(rid, int) else None
                 if fut is None or fut.done():
@@ -171,6 +178,27 @@ class Bridge:
             if self._ext is conn:
                 self._ext = None
                 self._connected.clear()
+
+    def _dispatch_event(self, msg: dict[str, Any]) -> None:
+        name, data = msg.get("event"), msg.get("data")
+        if not isinstance(name, str) or not isinstance(data, dict):
+            return
+        callbacks = list(self._listeners.get(name, []))
+        if self.on_event is not None:
+            callbacks.append(lambda d: self.on_event(name, d) if self.on_event else None)
+        for callback in callbacks:
+            try:
+                callback(data)
+            except Exception:
+                log.exception("event handler failed for %s", name)
+
+    def subscribe(self, event: str, callback: Callable[[dict[str, Any]], None]) -> None:
+        self._listeners.setdefault(event, []).append(callback)
+
+    def unsubscribe(self, event: str, callback: Callable[[dict[str, Any]], None]) -> None:
+        listeners = self._listeners.get(event, [])
+        if callback in listeners:
+            listeners.remove(callback)
 
     async def _serve_client(self, ws: ServerConnection) -> None:
         try:
@@ -362,6 +390,16 @@ class ZenBrowser:
                 )
             )
         return nodes
+
+    async def tab_info(self, tab_id: int | None) -> TabInfo | None:
+        params: dict[str, Any] = {} if tab_id is None else {"tabId": tab_id}
+        try:
+            res = await self.bridge.call("tabs.get", params, timeout=5.0)
+        except BridgeError:
+            return None
+        if not isinstance(res, dict) or "id" not in res:
+            return None
+        return TabInfo(int(res["id"]), str(res.get("url", "")), str(res.get("title", "")))
 
     async def click(self, tab_id: int | None, node_id: str) -> bool:
         params: dict[str, Any] = {"nodeId": node_id}

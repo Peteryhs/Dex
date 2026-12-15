@@ -41,8 +41,31 @@ CREATE TABLE IF NOT EXISTS pins(url TEXT, title TEXT, container_id TEXT, workspa
 CREATE TABLE IF NOT EXISTS apps(name TEXT NOT NULL, app_id TEXT, source TEXT);
 CREATE TABLE IF NOT EXISTS choices(
     query TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
-    count INTEGER NOT NULL DEFAULT 1, ts REAL NOT NULL,
-    PRIMARY KEY (query, kind)
+    strength REAL NOT NULL DEFAULT 1.0, picks INTEGER NOT NULL DEFAULT 1,
+    ts REAL NOT NULL, origin TEXT NOT NULL DEFAULT 'pick',
+    PRIMARY KEY (query, kind, value)
+);
+CREATE TABLE IF NOT EXISTS workflows(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, template TEXT NOT NULL, slots_json TEXT NOT NULL,
+    steps_json TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0, last_used REAL
+);
+CREATE TABLE IF NOT EXISTS overrides(
+    workflow_id INTEGER NOT NULL, step_index INTEGER NOT NULL, slot_key TEXT NOT NULL,
+    value TEXT NOT NULL, ts REAL NOT NULL,
+    PRIMARY KEY (workflow_id, step_index, slot_key)
+);
+CREATE TABLE IF NOT EXISTS signals(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, log_id INTEGER, kind TEXT NOT NULL, data_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS signals_log ON signals(log_id);
+CREATE TABLE IF NOT EXISTS learn_log(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, action TEXT NOT NULL, query TEXT NOT NULL, kind TEXT NOT NULL,
+    value TEXT NOT NULL, before REAL NOT NULL, after REAL NOT NULL,
+    reason TEXT NOT NULL, signal_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS log(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,13 +122,59 @@ class PinRow:
     workspace: str | None
 
 
+DECAY_PER_DAY = 0.975
+MIN_STRENGTH = 0.1
+REINFORCE_KEEP = 0.9
+WEAKEN_FACTOR = 0.5
+
+
+def effective_strength(strength: float, ts: float, now: float) -> float:
+    days = max(0.0, now - ts) / 86400.0
+    return strength * DECAY_PER_DAY**days
+
+
 @dataclass
 class ChoiceRow:
+    """A remembered pick; `strength` is the effective (decayed) strength at read time."""
+
     query: str
     kind: str
     value: str
-    count: int
+    strength: float
+    picks: int
     ts: float
+    origin: str = "pick"
+
+    @property
+    def count(self) -> int:
+        return self.picks
+
+
+@dataclass
+class WorkflowRecord:
+    id: int
+    name: str
+    template: str
+    slots: list[dict[str, Any]]
+    steps: list[dict[str, Any]]
+    created: float
+    updated: float
+    uses: int = 0
+    last_used: float | None = None
+
+
+@dataclass
+class LearnEntry:
+    id: int
+    ts: float
+    action: str
+    query: str
+    kind: str
+    value: str
+    before: float
+    after: float
+    reason: str
+    signal_id: int | None
 
 
 class Database:
@@ -125,6 +194,15 @@ class Database:
         self._migrate()
 
     def _migrate(self) -> None:
+        choice_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(choices)")}
+        if "strength" not in choice_cols:
+            self.conn.execute("ALTER TABLE choices RENAME TO choices_old")
+            self.conn.executescript(SCHEMA)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO choices(query,kind,value,strength,picks,ts,origin)"
+                " SELECT query,kind,value,1.0,count,ts,'pick' FROM choices_old"
+            )
+            self.conn.execute("DROP TABLE choices_old")
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(log)")}
         for col in ("results_json", "trace_json"):
             if col not in cols:
@@ -343,38 +421,282 @@ class Database:
         result: list[tuple[str, str, str]] = self._cached("apps", load)
         return result
 
-    # choices
-    def get_choice(self, query: str, kind: str) -> ChoiceRow | None:
-        r = self._one("SELECT * FROM choices WHERE query=? AND kind=?", (query, kind))
-        return (
-            None if r is None else ChoiceRow(r["query"], r["kind"], r["value"], r["count"], r["ts"])
-        )
+    # choices: one row per (query, kind, value); strength decays lazily, on read
+    @staticmethod
+    def _choice(r: sqlite3.Row, now: float) -> ChoiceRow:
+        return ChoiceRow(
+            r["query"], r["kind"], r["value"],
+            effective_strength(r["strength"], r["ts"], now), r["picks"], r["ts"], r["origin"],
+        )  # fmt: skip
 
-    def set_choice(self, query: str, kind: str, value: str) -> None:
-        prev = self.get_choice(query, kind)
-        count = 1 if prev is None or prev.value != value else prev.count + 1
+    def get_choices(
+        self, query: str, kind: str, now: float | None = None, prune: bool = True
+    ) -> list[ChoiceRow]:
+        """Live values for a query, strongest first; faded rows are dropped (and, with `prune`,
+        deleted)."""
+        stamp = time.time() if now is None else now
+        rows = self._all("SELECT * FROM choices WHERE query=? AND kind=?", (query, kind))
+        live: list[ChoiceRow] = []
+        for r in rows:
+            row = self._choice(r, stamp)
+            if row.strength >= MIN_STRENGTH:
+                live.append(row)
+            elif prune:
+                self.delete_choice(query, kind, row.value)
+        live.sort(key=lambda c: -c.strength)
+        return live
+
+    def get_choice(
+        self, query: str, kind: str, now: float | None = None, prune: bool = True
+    ) -> ChoiceRow | None:
+        rows = self.get_choices(query, kind, now, prune)
+        return rows[0] if rows else None
+
+    def choice_row(
+        self, query: str, kind: str, value: str, now: float | None = None
+    ) -> ChoiceRow | None:
+        r = self._one(
+            "SELECT * FROM choices WHERE query=? AND kind=? AND value=?", (query, kind, value)
+        )
+        return None if r is None else self._choice(r, time.time() if now is None else now)
+
+    def reinforce_choice(
+        self,
+        query: str,
+        kind: str,
+        value: str,
+        now: float | None = None,
+        origin: str = "pick",
+    ) -> tuple[float, float]:
+        """strength = effective * 0.9 + 1 (asymptote 10). Returns (before, after) effective."""
+        stamp = time.time() if now is None else now
+        prev = self.choice_row(query, kind, value, stamp)
+        before = prev.strength if prev is not None else 0.0
+        after = before * REINFORCE_KEEP + 1.0
+        picks = (prev.picks if prev is not None else 0) + 1
         self._exec(
-            "INSERT OR REPLACE INTO choices(query,kind,value,count,ts) VALUES(?,?,?,?,?)",
-            (query, kind, value, count, time.time()),
+            "INSERT OR REPLACE INTO choices(query,kind,value,strength,picks,ts,origin)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (query, kind, value, after, picks, stamp, prev.origin if prev else origin),
+        )
+        return before, after
+
+    def weaken_choice(
+        self, query: str, kind: str, value: str, now: float | None = None
+    ) -> tuple[float, float]:
+        stamp = time.time() if now is None else now
+        prev = self.choice_row(query, kind, value, stamp)
+        if prev is None:
+            return 0.0, 0.0
+        after = prev.strength * WEAKEN_FACTOR
+        self._exec(
+            "UPDATE choices SET strength=?, ts=? WHERE query=? AND kind=? AND value=?",
+            (after, stamp, query, kind, value),
+        )
+        return prev.strength, after
+
+    def restore_choice(
+        self, query: str, kind: str, value: str, strength: float, now: float | None = None
+    ) -> None:
+        stamp = time.time() if now is None else now
+        if strength < MIN_STRENGTH:
+            self.delete_choice(query, kind, value)
+            return
+        self._exec(
+            "INSERT INTO choices(query,kind,value,strength,picks,ts,origin)"
+            " VALUES(?,?,?,?,1,?,'undo') ON CONFLICT(query,kind,value)"
+            " DO UPDATE SET strength=excluded.strength, ts=excluded.ts",
+            (query, kind, value, strength, stamp),
         )
 
-    def delete_choice(self, query: str, kind: str | None = None) -> int:
-        with self._lock:
-            if kind is None:
-                cur = self.conn.execute("DELETE FROM choices WHERE query=?", (query,))
-            else:
-                cur = self.conn.execute(
-                    "DELETE FROM choices WHERE query=? AND kind=?", (query, kind)
-                )
-            return int(cur.rowcount)
+    def set_choice(
+        self, query: str, kind: str, value: str, now: float | None = None, origin: str = "pick"
+    ) -> None:
+        self.reinforce_choice(query, kind, value, now, origin)
 
-    def choices_list(self) -> list[ChoiceRow]:
+    def delete_choice(self, query: str, kind: str | None = None, value: str | None = None) -> int:
+        sql = "DELETE FROM choices WHERE query=?"
+        args: list[Any] = [query]
+        if kind is not None:
+            sql += " AND kind=?"
+            args.append(kind)
+        if value is not None:
+            sql += " AND value=?"
+            args.append(value)
+        with self._lock:
+            return int(self.conn.execute(sql, args).rowcount)
+
+    def choices_list(self, now: float | None = None) -> list[ChoiceRow]:
+        stamp = time.time() if now is None else now
         rows = self._all("SELECT * FROM choices ORDER BY ts DESC")
-        return [ChoiceRow(r["query"], r["kind"], r["value"], r["count"], r["ts"]) for r in rows]
+        return [self._choice(r, stamp) for r in rows]
 
     def choices_clear(self) -> int:
         with self._lock:
             return int(self.conn.execute("DELETE FROM choices").rowcount)
+
+    def sweep_choices(self, now: float | None = None) -> int:
+        stamp = time.time() if now is None else now
+        gone = [c for c in self.choices_list(stamp) if c.strength < MIN_STRENGTH]
+        for c in gone:
+            self.delete_choice(c.query, c.kind, c.value)
+        return len(gone)
+
+    # workflows
+    @staticmethod
+    def _workflow(r: sqlite3.Row) -> WorkflowRecord:
+        return WorkflowRecord(
+            r["id"], r["name"], r["template"], json.loads(r["slots_json"]),
+            json.loads(r["steps_json"]), r["created"], r["updated"], r["uses"], r["last_used"],
+        )  # fmt: skip
+
+    def workflows_all(self) -> list[WorkflowRecord]:
+        return [self._workflow(r) for r in self._all("SELECT * FROM workflows ORDER BY id")]
+
+    def workflow_get(self, workflow_id: int) -> WorkflowRecord | None:
+        r = self._one("SELECT * FROM workflows WHERE id=?", (workflow_id,))
+        return None if r is None else self._workflow(r)
+
+    def workflow_find(self, name_or_template: str) -> WorkflowRecord | None:
+        from dex.workflows.compile import clean_name
+
+        needle = " ".join(name_or_template.lower().split())
+        cleaned = " ".join(clean_name(name_or_template))
+        for wf in self.workflows_all():
+            names = {" ".join(wf.name.lower().split()), " ".join(clean_name(wf.name)), wf.template}
+            if needle in names or cleaned in names:
+                return wf
+        return None
+
+    def workflow_save(
+        self,
+        name: str,
+        template: str,
+        slots: list[dict[str, Any]],
+        steps: list[dict[str, Any]],
+        now: float | None = None,
+    ) -> int:
+        """Insert, or replace the workflow with the same template (dropping its overrides)."""
+        stamp = time.time() if now is None else now
+        existing = self._one("SELECT id FROM workflows WHERE template=?", (template,))
+        with self._lock:
+            if existing is not None:
+                wid = int(existing["id"])
+                self.conn.execute(
+                    "UPDATE workflows SET name=?, slots_json=?, steps_json=?, updated=? WHERE id=?",
+                    (name, json.dumps(slots), json.dumps(steps), stamp, wid),
+                )
+                self.conn.execute("DELETE FROM overrides WHERE workflow_id=?", (wid,))
+                return wid
+            cur = self.conn.execute(
+                "INSERT INTO workflows(name,template,slots_json,steps_json,created,updated)"
+                " VALUES(?,?,?,?,?,?)",
+                (name, template, json.dumps(slots), json.dumps(steps), stamp, stamp),
+            )
+            return int(cur.lastrowid or 0)
+
+    def workflow_delete(self, workflow_id: int) -> bool:
+        with self._lock:
+            self.conn.execute("DELETE FROM overrides WHERE workflow_id=?", (workflow_id,))
+            return bool(
+                self.conn.execute("DELETE FROM workflows WHERE id=?", (workflow_id,)).rowcount
+            )
+
+    def workflow_touch(self, workflow_id: int, now: float | None = None) -> None:
+        stamp = time.time() if now is None else now
+        self._exec("UPDATE workflows SET uses=uses+1, last_used=? WHERE id=?", (stamp, workflow_id))
+
+    def override_get(self, workflow_id: int, step_index: int, slot_key: str) -> str | None:
+        r = self._one(
+            "SELECT value FROM overrides WHERE workflow_id=? AND step_index=? AND slot_key=?",
+            (workflow_id, step_index, slot_key),
+        )
+        return None if r is None else str(r["value"])
+
+    def override_set(
+        self, workflow_id: int, step_index: int, slot_key: str, value: str, now: float | None = None
+    ) -> None:
+        stamp = time.time() if now is None else now
+        self._exec(
+            "INSERT OR REPLACE INTO overrides(workflow_id,step_index,slot_key,value,ts)"
+            " VALUES(?,?,?,?,?)",
+            (workflow_id, step_index, slot_key, value, stamp),
+        )
+
+    # signals and the learning log
+    def add_signal(
+        self, kind: str, data: dict[str, Any], log_id: int | None = None, now: float | None = None
+    ) -> int:
+        stamp = time.time() if now is None else now
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO signals(ts,log_id,kind,data_json) VALUES(?,?,?,?)",
+                (stamp, log_id, kind, json.dumps(data, default=str)),
+            )
+            return int(cur.lastrowid or 0)
+
+    def signals(
+        self, kind: str | None = None, log_id: int | None = None, limit: int = 1000
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM signals WHERE 1=1"
+        args: list[Any] = []
+        if kind is not None:
+            sql += " AND kind=?"
+            args.append(kind)
+        if log_id is not None:
+            sql += " AND log_id=?"
+            args.append(log_id)
+        return self._all(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))
+
+    def signal_counts_since(self, since_ts: float) -> dict[str, int]:
+        rows = self._all(
+            "SELECT kind, COUNT(*) AS n FROM signals WHERE ts>=? GROUP BY kind", (since_ts,)
+        )
+        return {r["kind"]: int(r["n"]) for r in rows}
+
+    def log_learn(
+        self,
+        action: str,
+        query: str,
+        kind: str,
+        value: str,
+        before: float,
+        after: float,
+        reason: str,
+        signal_id: int | None = None,
+        now: float | None = None,
+    ) -> int:
+        stamp = time.time() if now is None else now
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO learn_log(ts,action,query,kind,value,before,after,reason,signal_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (stamp, action, query, kind, value, before, after, reason, signal_id),
+            )
+            return int(cur.lastrowid or 0)
+
+    @staticmethod
+    def _learn_entry(r: sqlite3.Row) -> LearnEntry:
+        return LearnEntry(
+            r["id"], r["ts"], r["action"], r["query"], r["kind"], r["value"],
+            r["before"], r["after"], r["reason"], r["signal_id"],
+        )  # fmt: skip
+
+    def learn_entries(self, limit: int = 50) -> list[LearnEntry]:
+        rows = self._all("SELECT * FROM learn_log ORDER BY id DESC LIMIT ?", (limit,))
+        return [self._learn_entry(r) for r in rows]
+
+    def learn_entry(self, entry_id: int) -> LearnEntry | None:
+        r = self._one("SELECT * FROM learn_log WHERE id=?", (entry_id,))
+        return None if r is None else self._learn_entry(r)
+
+    def learn_later_touch(self, entry: LearnEntry) -> LearnEntry | None:
+        r = self._one(
+            "SELECT * FROM learn_log WHERE id>? AND query=? AND kind=? AND value=?"
+            " ORDER BY id LIMIT 1",
+            (entry.id, entry.query, entry.kind, entry.value),
+        )
+        return None if r is None else self._learn_entry(r)
 
     def recent_utterances(self, limit: int = 50) -> list[str]:
         rows = self._all(
