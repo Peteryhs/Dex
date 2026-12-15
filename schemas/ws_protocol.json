@@ -165,6 +165,20 @@
       "result": { "type": "object", "description": "RunResult.to_dict()" },
       "errors": ["internal"]
     },
+    "dex.feedback": {
+      "direction": "client->daemon",
+      "params": {
+        "type": "object",
+        "required": ["rating"],
+        "properties": {
+          "log_id": { "type": "integer" },
+          "rating": { "enum": ["good", "bad"] },
+          "note": { "type": "string" }
+        }
+      },
+      "result": { "type": "object", "properties": { "id": { "type": "integer" } } },
+      "errors": ["bad_params"]
+    },
     "dex.status": {
       "direction": "client->daemon",
       "params": { "type": "object" },

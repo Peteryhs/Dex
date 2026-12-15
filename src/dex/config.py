@@ -80,6 +80,23 @@ class AgentConfig:
 
 
 @dataclass
+class FolderConfig:
+    name: str
+    path: str = ""
+    aliases: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FilesConfig:
+    roots: list[str] = field(default_factory=lambda: ["desktop", "documents", "downloads"])
+    max_depth: int = 4
+    max_entries: int = 20000
+    skip: list[str] = field(
+        default_factory=lambda: [".git", "node_modules", "__pycache__", ".venv", "AppData"]
+    )
+
+
+@dataclass
 class ContextConfig:
     name: str
     container: str | None = None
@@ -153,6 +170,8 @@ class Config:
     sites: dict[str, SiteConfig] = field(default_factory=dict)
     agents: dict[str, AgentConfig] = field(default_factory=_default_agents)
     contexts: dict[str, ContextConfig] = field(default_factory=dict)
+    folders: dict[str, FolderConfig] = field(default_factory=dict)
+    files: FilesConfig = field(default_factory=FilesConfig)
     data_dir: Path = field(default_factory=default_data_dir)
     model_dir: Path | None = None
     source: Path | None = None
@@ -252,6 +271,19 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
             command=_str_list(raw.get("command"), base_agent.command),
             cwd=str(raw.get("cwd", base_agent.cwd)),
             session=str(raw.get("session", base_agent.session)),
+        )
+    raw_files = data.get("files", {})
+    cfg.files = FilesConfig(
+        roots=_str_list(raw_files.get("roots"), cfg.files.roots),
+        max_depth=int(raw_files.get("max_depth", cfg.files.max_depth)),
+        max_entries=int(raw_files.get("max_entries", cfg.files.max_entries)),
+        skip=_str_list(raw_files.get("skip"), cfg.files.skip),
+    )
+    for name, raw in data.get("folders", {}).items():
+        cfg.folders[name.lower()] = FolderConfig(
+            name=name.lower(),
+            path=str(raw.get("path", "")),
+            aliases=_str_list(raw.get("aliases")),
         )
     for name, raw in data.get("contexts", {}).items():
         container = raw.get("container")

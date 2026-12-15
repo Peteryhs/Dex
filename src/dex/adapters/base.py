@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal, Protocol
 
-from dex.types import AgentResult, AppInfo, AxNode, OpenResult, ProcInfo, ProcResult
+from dex.types import AgentResult, AppInfo, AxNode, FileHit, OpenResult, ProcInfo, ProcResult
 
 
 class ProcessAdapter(Protocol):
     def find(self, name: str) -> list[ProcInfo]: ...
 
     def kill(self, name: str, force: bool) -> ProcResult: ...
+
+    def close(self, name: str) -> ProcResult: ...
 
     def restart(self, name: str) -> ProcResult: ...
 
@@ -58,3 +61,19 @@ class SystemAdapter(Protocol):
     def mute_toggle(self) -> ProcResult: ...
 
     def media(self, key: Literal["play_pause", "next", "previous"]) -> ProcResult: ...
+
+
+class FileAdapter(Protocol):
+    def search(
+        self,
+        query: str,
+        folder: str | None,
+        kinds: set[str] | None,
+        recent: bool = False,
+    ) -> list[FileHit]: ...
+
+    def open(self, path: str) -> ProcResult: ...
+
+    def reveal(self, path: str) -> ProcResult: ...
+
+    def folder_path(self, name: str) -> Path | None: ...

@@ -11,16 +11,18 @@ from dex.adapters.base import (
     AgentAdapter,
     AppAdapter,
     BrowserAdapter,
+    FileAdapter,
     ProcessAdapter,
     SystemAdapter,
 )
-from dex.adapters.null import NullSystem
+from dex.adapters.null import NullFiles, NullSystem
 from dex.adapters.url_resolver import UrlResolver
 from dex.config import Config
 from dex.nlp import ax_ranker
 from dex.nlp.router import Router, Session, active_from_step
 from dex.storage.db import Database
 from dex.types import Plan, RunResult, Step, StepKind, StepResult
+from dex.version import version_string
 
 if TYPE_CHECKING:
     from dex.nlp.embeddings import Embedder
@@ -43,6 +45,7 @@ class DexEngine:
         agents: Mapping[str, AgentAdapter],
         embedder: Embedder | None = None,
         system: SystemAdapter | None = None,
+        files: FileAdapter | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -52,8 +55,9 @@ class DexEngine:
         self.agents = agents
         self.embedder = embedder
         self.system: SystemAdapter = system or NullSystem()
+        self.files: FileAdapter = files or NullFiles()
         self.resolver = UrlResolver(config, db, embedder)
-        self.router = Router(config, db, apps, self.resolver, embedder)
+        self.router = Router(config, db, apps, self.resolver, embedder, self.files)
         self.session = Session()
         self.poll_interval_s = POLL_INTERVAL_S
         self._last_context: tuple[str | None, str | None] = (None, None)
@@ -79,8 +83,24 @@ class DexEngine:
         else:
             await self._execute(plan, result, confirm)
         result.ms = (time.perf_counter() - start) * 1000
-        self.db.add_log(utterance, json.dumps(plan.to_dict()), result.ok, result.ms)
+        plan_dict = plan.to_dict()
+        trace = plan_dict.pop("trace", [])
+        result.log_id = self.db.add_log(
+            utterance,
+            json.dumps(plan_dict),
+            result.ok,
+            result.ms,
+            json.dumps([r.to_dict() for r in result.results]),
+            json.dumps(trace, default=str),
+        )
         return result
+
+    def feedback(self, log_id: int | None, rating: str, note: str = "") -> int:
+        """Rate a run (default: the most recent). Re-rating the same run replaces the row."""
+        target = log_id or self.db.latest_log_id()
+        if not target:
+            raise ValueError("nothing to rate yet")
+        return self.db.save_feedback(target, rating, note, version_string())
 
     async def _execute(self, plan: Plan, result: RunResult, confirm: bool) -> None:
         ok = True
@@ -107,11 +127,15 @@ class DexEngine:
                 StepKind.PAGE_GOTO: self._page_goto,
                 StepKind.PAGE_CLICK: self._page_click,
                 StepKind.PROC_KILL: self._proc_kill,
+                StepKind.PROC_CLOSE: self._proc_close,
                 StepKind.PROC_RESTART: self._proc_restart,
                 StepKind.AGENT_OPEN: self._agent_open,
                 StepKind.AGENT_FOCUS: self._agent_focus,
                 StepKind.AGENT_SEND: self._agent_send,
                 StepKind.SYSTEM: self._system,
+                StepKind.FILE_OPEN: self._file_open,
+                StepKind.FILE_REVEAL: self._file_reveal,
+                StepKind.FOLDER_OPEN: self._file_open,
             }[step.kind]
             res = await handler(step)
         except Exception as exc:  # adapters are external; never crash the run loop
@@ -197,6 +221,10 @@ class DexEngine:
         res = await asyncio.to_thread(self.procs.kill, step.name, step.force)
         return StepResult(res.ok, res.detail or f"killed {step.name}")
 
+    async def _proc_close(self, step: Step) -> StepResult:
+        res = await asyncio.to_thread(self.procs.close, step.name)
+        return StepResult(res.ok, res.detail or f"closed {step.name}")
+
     async def _proc_restart(self, step: Step) -> StepResult:
         res = await asyncio.to_thread(self.procs.restart, step.name)
         return StepResult(res.ok, res.detail or f"restarted {step.name}")
@@ -245,3 +273,11 @@ class DexEngine:
         else:
             return StepResult(False, f"unknown system action {step.action}")
         return StepResult(res.ok, res.detail or step.label())
+
+    async def _file_open(self, step: Step) -> StepResult:
+        res = await asyncio.to_thread(self.files.open, step.path)
+        return StepResult(res.ok, res.detail or f"opened {step.path}")
+
+    async def _file_reveal(self, step: Step) -> StepResult:
+        res = await asyncio.to_thread(self.files.reveal, step.path)
+        return StepResult(res.ok, res.detail or f"revealed {step.path}")

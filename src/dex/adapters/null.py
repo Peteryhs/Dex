@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
-from dex.types import AgentResult, AppInfo, AxNode, OpenResult, ProcInfo, ProcResult
+from dex.types import AgentResult, AppInfo, AxNode, FileHit, OpenResult, ProcInfo, ProcResult
 
 
 class NullProcesses:
@@ -10,6 +11,9 @@ class NullProcesses:
         return []
 
     def kill(self, name: str, force: bool) -> ProcResult:
+        return ProcResult(False, "no process adapter")
+
+    def close(self, name: str) -> ProcResult:
         return ProcResult(False, "no process adapter")
 
     def restart(self, name: str) -> ProcResult:
@@ -70,3 +74,19 @@ class NullSystem:
 
     def media(self, key: Literal["play_pause", "next", "previous"]) -> ProcResult:
         return ProcResult(False, "no system adapter")
+
+
+class NullFiles:
+    def search(
+        self, query: str, folder: str | None, kinds: set[str] | None, recent: bool = False
+    ) -> list[FileHit]:
+        return []
+
+    def open(self, path: str) -> ProcResult:
+        return ProcResult(False, "no file adapter")
+
+    def reveal(self, path: str) -> ProcResult:
+        return ProcResult(False, "no file adapter")
+
+    def folder_path(self, name: str) -> Path | None:
+        return None

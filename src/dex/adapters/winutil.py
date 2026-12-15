@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import psutil
 
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
 VK_MENU = 0x12
 VK_CONTROL = 0x11
 VK_V = 0x56
@@ -192,3 +193,11 @@ def tk_toplevel_hwnd(winfo_id: int) -> int:
     user32.GetParent.argtypes = [wintypes.HWND]
     user32.GetParent.restype = wintypes.HWND
     return int(user32.GetParent(winfo_id) or winfo_id)
+
+
+def post_close(hwnd: int) -> bool:
+    from ctypes import wintypes
+
+    user32 = _user32()
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))

@@ -83,6 +83,22 @@ container = "2"             # only if the name can't be discovered
 Run `uv run dex sync` after changing Zen workspaces or containers. Dex re-syncs on its own
 after a command when the history file changed.
 
+## Files, processes, feedback
+
+- Files: "open resume from downloads", "open the budget spreadsheet", "open resume.pdf",
+  "show me the latest screenshot", "open downloads". "find ..." / "reveal ..." shows the file
+  in Explorer instead of opening it. Search is on demand over `[files] roots`; add folders
+  with `[folders.<name>]` in `dex.toml`. A file request never falls back to a web search.
+- Closing and killing: targets are matched by process name, then by window title
+  ("kill task manager"), then by installed app name. "close x" asks its windows to close
+  and never force-ends it; "kill x" ends it; "force kill x" is immediate. Elevated programs
+  (Task Manager) can't be ended unless Dex itself runs elevated; the palette says so.
+- Feedback: after a command the palette shows `Good` / `Bad` (Ctrl+G / Ctrl+B). Bad asks
+  what you expected; Enter saves a note, Esc skips. Summon the palette again within 10
+  minutes to rate a run you have since looked at. Review with `uv run dex feedback list --bad`
+  and hand `uv run dex feedback export --bad -o bad.md` to a developer: it has the plan,
+  per-step results and the decision trace.
+
 ## Troubleshooting
 
 **Extension not connected.** Check `dex doctor`. The daemon must be running. The token in

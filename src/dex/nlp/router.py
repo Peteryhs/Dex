@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from rapidfuzz import fuzz
 
+from dex.adapters.null import NullFiles
 from dex.config import Config
+from dex.files import DIR_KIND, query_tokens
 from dex.nlp.ax_ranker import tokens
+from dex.nlp.files_nl import FileRequest, folder_lookup, parse_file_request
 from dex.nlp.grammar import PRONOUNS, Parsed, literal_url, parse_clause
 from dex.nlp.itn import normalize
 from dex.nlp.splitter import split
@@ -15,7 +18,7 @@ from dex.storage.db import Database
 from dex.types import Intent, Plan, Step, StepKind, UrlCandidate
 
 if TYPE_CHECKING:
-    from dex.adapters.base import AppAdapter
+    from dex.adapters.base import AppAdapter, FileAdapter
     from dex.adapters.url_resolver import UrlResolver
     from dex.nlp.embeddings import Embedder
 
@@ -66,7 +69,7 @@ def active_from_step(step: Step, previous: ActiveTarget | None) -> ActiveTarget 
         return ActiveTarget("site", step.url)
     if k in (StepKind.AGENT_OPEN, StepKind.AGENT_FOCUS, StepKind.AGENT_SEND):
         return ActiveTarget("agent", step.agent)
-    if k in (StepKind.PROC_KILL, StepKind.PROC_RESTART):
+    if k in (StepKind.PROC_KILL, StepKind.PROC_CLOSE, StepKind.PROC_RESTART):
         return ActiveTarget("proc", step.name)
     return previous
 
@@ -79,7 +82,10 @@ class Router:
         apps: AppAdapter,
         resolver: UrlResolver,
         embedder: Embedder | None = None,
+        files: FileAdapter | None = None,
     ) -> None:
+        self.files: FileAdapter = files or NullFiles()
+        self._detail: dict[str, Any] = {}
         self.config = config
         self.db = db
         self.apps = apps
@@ -101,7 +107,9 @@ class Router:
         can_click = bool(session.last_host)
         for clause in clauses:
             parsed = parse_clause(clause, agent_aliases, self.embedder)
+            self._detail = {}
             steps, error = self._plan_clause(parsed, active, in_span, span_host, can_click)
+            plan.trace.append(self._trace_entry(clause, parsed, steps, error))
             if error:
                 plan.errors.append(error)
                 break
@@ -111,6 +119,36 @@ class Router:
             in_span, span_host = self._span_after(parsed, steps, in_span, span_host)
         plan.steps = self._collapse(plan.steps)
         return plan
+
+    _DEFAULT_RULES = {
+        Intent.SYSTEM: "system",
+        Intent.TELL: "agent",
+        Intent.CLOSE: "process",
+        Intent.KILL: "process",
+        Intent.RESTART: "process",
+        Intent.CLICK: "page",
+        Intent.SEARCH: "search",
+    }
+
+    def _trace_entry(self, clause: str, p: Parsed, steps: list[Step], error: str) -> dict[str, Any]:
+        detail = dict(self._detail)
+        rule = detail.pop("rule", None) or self._DEFAULT_RULES.get(p.intent, "page")
+        target = p.target or p.agent
+        entry: dict[str, Any] = {
+            "clause": clause,
+            "intent": p.intent.value,
+            "verb": p.verb,
+            "target": target,
+            "implicit": p.implicit,
+            "rule": rule,
+        }
+        if p.payload:
+            entry["payload"] = p.payload
+        entry.update(detail)
+        entry["steps"] = [s.label() for s in steps]
+        if error:
+            entry["error"] = error
+        return entry
 
     # span handling
     def _is_browser_app(self, name: str) -> bool:
@@ -157,9 +195,16 @@ class Router:
         intent = p.intent
         if intent is Intent.SYSTEM:
             return [self._system_step(p)], ""
+        if intent in (Intent.OPEN, Intent.REVEAL) and not p.implicit:
+            filed = self._plan_file(p)
+            if filed is not None:
+                return filed
+        if intent is Intent.REVEAL:
+            return [], f"didn't understand '{p.raw}'"
         if intent in (Intent.OPEN, Intent.GOTO):
             literal = literal_url(p.target)
             if literal is not None:
+                self._detail = {"rule": "literal", "url": literal}
                 return [Step(StepKind.URL_OPEN, url=literal)], ""
         if intent is Intent.SEARCH:
             if not p.target:
@@ -179,6 +224,52 @@ class Router:
                 Step(StepKind.PAGE_GOTO, query=p.target.casefold(), fallback_host=span_host)
             ], ""
         return self._plan_target(p, active, in_span)
+
+    def _plan_file(self, p: Parsed) -> tuple[list[Step], str] | None:
+        folders = folder_lookup({f.name: f.aliases for f in self.config.folders.values()})
+        req = parse_file_request(p.target, folders)
+        reveal = p.intent is Intent.REVEAL
+        if req is None:
+            if not reveal:
+                return None
+            req = FileRequest(query=" ".join(query_tokens(p.target)), detected=True)
+        if req.open_folder:
+            self._detail = {"rule": "folder", "folder": req.folder}
+            key = _norm(p.target)
+            if not reveal and (self._alias_hits(key) or key in self._app_pool()):
+                return None
+            assert req.folder is not None
+            path = self.files.folder_path(req.folder)
+            if path is None:
+                return [], f"I don't know where your {req.folder} folder is"
+            kind = StepKind.FILE_REVEAL if reveal else StepKind.FOLDER_OPEN
+            return [Step(kind, path=str(path), name=req.folder)], ""
+        self._detail = {
+            "rule": "file",
+            "query": req.query,
+            "folder": req.folder,
+            "kinds": sorted(req.kinds) if req.kinds else None,
+            "recent": req.recent,
+        }
+        if not req.query and not req.recent:
+            return [], "which file? name part of it, or say 'latest'"
+        hits = self.files.search(req.query, req.folder, req.kinds, req.recent)
+        self._detail["hits"] = [
+            {"path": h.path, "score": round(h.score, 1), "mtime": h.mtime} for h in hits[:5]
+        ]
+        if not hits:
+            what = req.query or "that kind of file"
+            where = req.folder.capitalize() if req.folder else "your folders"
+            return [], f"no file matching '{what}' in {where}"
+        best = hits[0]
+        is_dir = req.kinds == {DIR_KIND}
+        if reveal:
+            kind = StepKind.FILE_REVEAL
+        else:
+            kind = StepKind.FOLDER_OPEN if is_dir else StepKind.FILE_OPEN
+        step = Step(kind, path=best.path, name=best.name, query=req.query)
+        step.alternatives = [h.path for h in hits[1 : 1 + MAX_ALTERNATIVES + 2]]
+        return [step], ""
 
     @staticmethod
     def _system_step(p: Parsed) -> Step:
@@ -204,6 +295,8 @@ class Router:
         name = self._proc_name(target)
         if p.intent is Intent.RESTART:
             return [Step(StepKind.PROC_RESTART, name=name)], ""
+        if p.intent is Intent.CLOSE:
+            return [Step(StepKind.PROC_CLOSE, name=name)], ""
         return [Step(StepKind.PROC_KILL, name=name, force=p.force)], ""
 
     def _plan_tell(self, p: Parsed, active: ActiveTarget | None) -> tuple[list[Step], str]:
@@ -311,7 +404,35 @@ class Router:
             pool.setdefault(_norm(name), name)
         return pool
 
+    def _record_candidates(self, cands: list[UrlCandidate]) -> None:
+        self._detail["candidates"] = [
+            {
+                "url": c.url,
+                "title": c.title[:80],
+                "score": round(c.score, 1),
+                "source": c.source,
+                "coverage": round(c.coverage, 2),
+            }
+            for c in cands[:5]
+        ]
+        notes = [c.note for c in cands[:1] if c.note]
+        if notes:
+            self._detail["typo"] = notes[0]
+
     def _resolve(
+        self, target: str, intent: Intent, in_span: bool, allow_history: bool = True
+    ) -> _Resolved | None:
+        self.resolver.last_embedded = False
+        res = self._resolve_inner(target, intent, in_span, allow_history)
+        d = self._detail
+        if res is None:
+            d.setdefault("rule", "none")
+        else:
+            d.setdefault("rule", "app" if res.kind == "app" else res.kind)
+        d["embedder_used"] = self.resolver.last_embedded
+        return res
+
+    def _resolve_inner(
         self, target: str, intent: Intent, in_span: bool, allow_history: bool = True
     ) -> _Resolved | None:
         q = _norm(target)
@@ -325,13 +446,17 @@ class Router:
                 order = ["app", "agent", "site"]
             for kind in order:
                 if kind in hits:
+                    self._detail["rule"] = "alias"
+                    self._detail["alias_kind"] = kind
                     if kind == "site":
                         cands = self.resolver.resolve(target)
+                        self._record_candidates(cands)
                         return _Resolved("site", hits[kind], cands[0])
                     return _Resolved(kind, hits[kind])
 
         choice = self.db.get_choice(q, "target")
         if choice is not None:
+            self._detail["rule"] = "choice"
             if choice.value.startswith("app:"):
                 return _Resolved("app", choice.value[4:])
             if choice.value.startswith("url:"):
@@ -350,6 +475,8 @@ class Router:
         app_alts = [d for k, d in pool.items() if d != app_name and fuzz.WRatio(q, k) >= 80]
 
         cands = self.resolver.resolve(target, allow_history=allow_history)
+        self._record_candidates(cands)
+        self._detail["app"] = {"name": app_name, "score": round(app_score, 1)}
         site = cands[0] if cands and not cands[0].novel else None
         site_alts = [c.url for c in cands[1 : 1 + MAX_ALTERNATIVES] if not c.novel]
 

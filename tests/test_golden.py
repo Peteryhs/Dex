@@ -239,8 +239,6 @@ async def test_tell_greedy_sink_swallows_later_verbs(make_rig: Any) -> None:
         ("force kill Spotify.", True),
         ("Force quit spotify", True),
         ("kill spotify", False),
-        ("close spotify", False),
-        ("please close Spotify", False),
     ],
 )
 async def test_golden5_kill_and_close(make_rig: Any, utterance: str, force: bool) -> None:
@@ -252,6 +250,15 @@ async def test_golden5_kill_and_close(make_rig: Any, utterance: str, force: bool
     assert (await rig.engine.run(utterance)).ok
     assert rig.procs.calls == [("kill", "spotify", force)]
     assert rig.apps.calls == [] and rig.browser.calls == []
+
+
+@pytest.mark.parametrize("utterance", ["close spotify", "please close Spotify", "Quit spotify."])
+async def test_golden5_close_is_graceful(make_rig: Any, utterance: str) -> None:
+    rig: Rig = make_rig()
+    plan = rig.engine.plan(utterance)
+    assert [(s.kind, s.name) for s in plan.steps] == [(StepKind.PROC_CLOSE, "spotify")]
+    assert (await rig.engine.run(utterance)).ok
+    assert rig.procs.calls == [("close", "spotify")]
 
 
 @pytest.mark.parametrize(

@@ -23,6 +23,7 @@ def build_engine(config: Config, db: Database) -> DexEngine:
     """In-process engine with real adapters; the browser extension is unavailable here."""
     from dex.adapters.agent_bridge import CommandAgent
     from dex.adapters.browser import Bridge, ZenBrowser
+    from dex.adapters.files_os import OsFiles
     from dex.adapters.os_apps import PsutilProcessAdapter, make_app_adapter
     from dex.adapters.system_win import make_system_adapter
     from dex.engine import DexEngine
@@ -33,7 +34,15 @@ def build_engine(config: Config, db: Database) -> DexEngine:
     browser = ZenBrowser(config, Bridge(""), expect_extension=False)
     agents = {n: CommandAgent(n, a, config.data_dir) for n, a in config.agents.items()}
     return DexEngine(
-        config, db, apps, procs, browser, agents, load_embedder(config), make_system_adapter()
+        config,
+        db,
+        apps,
+        procs,
+        browser,
+        agents,
+        load_embedder(config),
+        make_system_adapter(),
+        OsFiles(config),
     )
 
 
@@ -193,6 +202,74 @@ def _cmd_quit(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _feedback_db(args: argparse.Namespace) -> Database:
+    from dex.storage.db import Database
+
+    return Database(load_config(args.config).db_path)
+
+
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    from dex import feedback_cli
+
+    action = args.fb_command
+    if action == "add":
+        return _feedback_add(args)
+    db = _feedback_db(args)
+    if action == "clear":
+        if not args.yes:
+            print("this deletes all saved feedback; re-run with --yes", file=sys.stderr)
+            return EXIT_USAGE
+        print(f"deleted {db.feedback_clear()} feedback entr(ies)")
+        return EXIT_OK
+    rating = "bad" if args.bad and not args.good else "good" if args.good and not args.bad else None
+    try:
+        since = feedback_cli.parse_since(args.since) if args.since else None
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    rows = db.feedback_list(rating, since, args.limit if action == "list" else 10000)
+    if action == "export":
+        text = feedback_cli.export_markdown(rows)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print(f"wrote {len(rows)} entr(ies) to {args.output}")
+        else:
+            print(text)
+        return EXIT_OK
+    if args.json:
+        print(json.dumps([feedback_cli.row_to_dict(r) for r in rows], indent=2))
+    else:
+        print(feedback_cli.format_list(rows))
+    return EXIT_OK
+
+
+def _feedback_add(args: argparse.Namespace) -> int:
+    from dex.client import DaemonError, DaemonUnavailable, call_daemon
+    from dex.version import version_string
+
+    config = load_config(args.config)
+    try:
+        res = call_daemon(config, "dex.feedback", {"rating": args.rating, "note": args.note})
+        print(f"saved {args.rating} feedback #{res['id']} (via daemon)")
+        return EXIT_OK
+    except DaemonUnavailable:
+        pass
+    except DaemonError as exc:
+        print(f"couldn't save feedback: {exc.message}", file=sys.stderr)
+        return EXIT_FAILED
+    from dex.storage.db import Database
+
+    db = Database(config.db_path)
+    log_id = db.latest_log_id()
+    if log_id is None:
+        print("nothing to rate yet: no runs logged", file=sys.stderr)
+        return EXIT_FAILED
+    row_id = db.save_feedback(log_id, args.rating, args.note, version_string())
+    print(f"saved {args.rating} feedback #{row_id} for run {log_id}")
+    return EXIT_OK
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from dex.doctor import run_doctor
 
@@ -261,6 +338,26 @@ def build_parser() -> argparse.ArgumentParser:
     ext_sub.add_parser("build", help="write config.json and dist/dex.xpi").set_defaults(
         func=_cmd_extension_build
     )
+    fb = sub.add_parser("feedback", help="review Good/Bad ratings saved from the palette")
+    fb_sub = fb.add_subparsers(dest="fb_command", required=True)
+    for name, helptext in (("list", "show saved feedback"), ("export", "write a Markdown report")):
+        sp = fb_sub.add_parser(name, help=helptext)
+        sp.add_argument("--bad", action="store_true")
+        sp.add_argument("--good", action="store_true")
+        sp.add_argument("--since", default=None, help="e.g. 7d, 12h, 30m")
+        if name == "list":
+            sp.add_argument("--limit", type=int, default=50)
+            sp.add_argument("--json", action="store_true")
+        else:
+            sp.add_argument("-o", "--output", default=None)
+        sp.set_defaults(func=_cmd_feedback)
+    add = fb_sub.add_parser("add", help="rate the most recent run")
+    add.add_argument("rating", choices=["good", "bad"])
+    add.add_argument("--note", default="")
+    add.set_defaults(func=_cmd_feedback)
+    clear = fb_sub.add_parser("clear", help="delete all feedback")
+    clear.add_argument("--yes", action="store_true")
+    clear.set_defaults(func=_cmd_feedback)
     sub.add_parser("init", help="create a dex.toml from the example").set_defaults(func=_cmd_init)
     return parser
 

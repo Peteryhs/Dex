@@ -45,6 +45,7 @@ class UrlResolver:
         self.db = db
         self.embedder = embedder
         self._idx: _Indexes | None = None
+        self.last_embedded = False
 
     def resolve(
         self, query: str, host_hint: str | None = None, allow_history: bool = True
@@ -315,6 +316,7 @@ class UrlResolver:
         if not pool:
             return []
         texts = [q] + [f"{r.title} {url_words(r.url)}"[:EMBED_TEXT_CHARS] for r in pool]
+        self.last_embedded = True
         vecs = self.embedder.embed(texts)
         out: list[UrlCandidate] = []
         for i, row in enumerate(pool, start=1):

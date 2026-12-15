@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import threading
@@ -45,7 +46,17 @@ CREATE TABLE IF NOT EXISTS choices(
 );
 CREATE TABLE IF NOT EXISTS log(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts REAL, utterance TEXT, plan_json TEXT, ok INTEGER, ms REAL
+    ts REAL, utterance TEXT, plan_json TEXT, ok INTEGER, ms REAL,
+    results_json TEXT, trace_json TEXT
+);
+CREATE TABLE IF NOT EXISTS feedback(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    log_id INTEGER NOT NULL,
+    rating TEXT NOT NULL CHECK (rating IN ('good','bad')),
+    note TEXT NOT NULL DEFAULT '',
+    utterance TEXT, normalized TEXT, plan_json TEXT, results_json TEXT, trace_json TEXT,
+    version TEXT
 );
 """
 
@@ -111,6 +122,13 @@ class Database:
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(log)")}
+        for col in ("results_json", "trace_json"):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE log ADD COLUMN {col} TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -341,15 +359,74 @@ class Database:
         )
 
     # log
-    def add_log(self, utterance: str, plan_json: str, ok: bool, ms: float) -> None:
+    def add_log(
+        self,
+        utterance: str,
+        plan_json: str,
+        ok: bool,
+        ms: float,
+        results_json: str = "[]",
+        trace_json: str = "[]",
+    ) -> int:
         with self._lock:
-            self.conn.execute(
-                "INSERT INTO log(ts,utterance,plan_json,ok,ms) VALUES(?,?,?,?,?)",
-                (time.time(), utterance, plan_json, int(ok), ms),
+            cur = self.conn.execute(
+                "INSERT INTO log(ts,utterance,plan_json,ok,ms,results_json,trace_json)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (time.time(), utterance, plan_json, int(ok), ms, results_json, trace_json),
             )
+            row_id = int(cur.lastrowid or 0)
             self.conn.execute(
                 "DELETE FROM log WHERE id <= (SELECT MAX(id) FROM log) - ?", (LOG_CAP,)
             )
+        return row_id
+
+    def latest_log_id(self) -> int | None:
+        row = self._one("SELECT MAX(id) AS m FROM log")
+        return int(row["m"]) if row and row["m"] is not None else None
+
+    # feedback
+    def save_feedback(self, log_id: int, rating: str, note: str, version: str) -> int:
+        """Copy the log row into `feedback` (replacing any earlier rating of the same run)."""
+        if rating not in ("good", "bad"):
+            raise ValueError(f"rating must be 'good' or 'bad', not {rating!r}")
+        row = self._one("SELECT * FROM log WHERE id=?", (log_id,))
+        if row is None:
+            raise ValueError(f"no run with id {log_id}")
+        try:
+            normalized = json.loads(row["plan_json"] or "{}").get("normalized", "")
+        except ValueError:
+            normalized = ""
+        with self._lock:
+            self.conn.execute("DELETE FROM feedback WHERE log_id=?", (log_id,))
+            cur = self.conn.execute(
+                "INSERT INTO feedback(ts,log_id,rating,note,utterance,normalized,plan_json,"
+                "results_json,trace_json,version) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    time.time(), log_id, rating, note, row["utterance"], normalized,
+                    row["plan_json"], row["results_json"], row["trace_json"], version,
+                ),
+            )  # fmt: skip
+            return int(cur.lastrowid or 0)
+
+    def feedback_list(
+        self, rating: str | None = None, since_ts: float | None = None, limit: int = 50
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM feedback WHERE 1=1"
+        args: list[object] = []
+        if rating:
+            sql += " AND rating=?"
+            args.append(rating)
+        if since_ts is not None:
+            sql += " AND ts>=?"
+            args.append(since_ts)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return self._all(sql, args)
+
+    def feedback_clear(self) -> int:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM feedback")
+            return int(cur.rowcount)
 
     def log_rows(self, limit: int = 50) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM log ORDER BY id DESC LIMIT ?", (limit,))

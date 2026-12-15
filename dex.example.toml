@@ -60,3 +60,17 @@ command = ["hermes", "chat", "--query-file", "-", "-Q", "-c", "dex", "--create-i
 # Contexts: override the container a context name resolves to.
 # [contexts.School]
 # container = "2"
+
+# Folders: named folders for "open downloads" / "resume from documents". The defaults
+# (downloads, documents, desktop, pictures, videos, music, home) come from the OS; add or
+# override with a path and extra spoken names.
+# [folders.projects]
+# path = 'C:\Users\me\code'
+# aliases = ["code", "repos"]
+
+# File search used by "open <name> [pdf|spreadsheet|...] [from <folder>]". On demand, no index.
+[files]
+roots = ["desktop", "documents", "downloads"]   # searched when no folder is spoken
+max_depth = 4
+max_entries = 20000                              # directory entries scanned per search
+skip = [".git", "node_modules", "__pycache__", ".venv", "AppData"]

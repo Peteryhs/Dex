@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 import sys
 import threading
@@ -155,3 +156,39 @@ def test_quit_subcommand(running_daemon, monkeypatch: pytest.MonkeyPatch) -> Non
     thread.join(5)
     assert not thread.is_alive()
     assert main(["quit"]) == 0
+
+
+def test_daemon_feedback_rpc_round_trip(running_daemon) -> None:  # type: ignore[no-untyped-def]
+    config, daemon, _thread = running_daemon
+    first = call_daemon(config, "dex.run", {"utterance": "open gemini", "dry_run": True})
+    second = call_daemon(config, "dex.run", {"utterance": "open learn", "dry_run": True})
+    assert first["log_id"] > 0 and second["log_id"] == first["log_id"] + 1
+    saved = call_daemon(
+        config, "dex.feedback", {"log_id": first["log_id"], "rating": "bad", "note": "meh"}
+    )
+    assert saved["id"] > 0
+    latest = call_daemon(config, "dex.feedback", {"rating": "good"})
+    rows = {r["log_id"]: r for r in daemon.db.feedback_list()}
+    assert rows[first["log_id"]]["rating"] == "bad" and rows[first["log_id"]]["note"] == "meh"
+    assert rows[second["log_id"]]["rating"] == "good" and latest["id"] > saved["id"]
+    trace = json.loads(rows[first["log_id"]]["trace_json"])
+    assert trace[0]["clause"] == "open gemini"
+    with pytest.raises(DaemonError) as exc:
+        call_daemon(config, "dex.feedback", {"rating": "great"})
+    assert exc.value.code == "bad_params"
+    with pytest.raises(DaemonError):
+        call_daemon(config, "dex.feedback", {"log_id": 99999, "rating": "good"})
+
+
+def test_cli_feedback_add_goes_through_the_daemon(  # type: ignore[no-untyped-def]
+    running_daemon, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dex.main import main
+
+    config, daemon, _thread = running_daemon
+    call_daemon(config, "dex.run", {"utterance": "open gemini", "dry_run": True})
+    monkeypatch.setenv("DEX_DATA_DIR", str(config.data_dir))
+    monkeypatch.setenv("DEX_PORT", str(config.browser.port))
+    assert main(["feedback", "add", "bad", "--note", "wrong tab"]) == 0
+    assert "via daemon" in capsys.readouterr().out
+    assert daemon.db.feedback_list()[0]["note"] == "wrong tab"

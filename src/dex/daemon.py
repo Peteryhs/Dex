@@ -13,6 +13,7 @@ import psutil
 
 from dex.adapters.agent_bridge import CommandAgent
 from dex.adapters.browser import Bridge, BridgeError, ZenBrowser, load_or_create_token
+from dex.adapters.files_os import OsFiles
 from dex.adapters.hex_bridge import HexBridge, HexError
 from dex.adapters.os_apps import PsutilProcessAdapter, make_app_adapter
 from dex.adapters.system_win import make_system_adapter
@@ -54,6 +55,7 @@ class Daemon:
             agents,
             self.embedder,
             make_system_adapter(),
+            OsFiles(config),
         )
         self.hex = HexBridge()
         self.palette: Palette | None = None
@@ -94,6 +96,14 @@ class Daemon:
                 bool(params.get("confirm", False)),
             )
             return {**result.to_dict(), "served_by": "daemon", "pid": os.getpid()}
+        if method == "dex.feedback":
+            try:
+                row_id = self.engine.feedback(
+                    params.get("log_id"), str(params.get("rating", "")), str(params.get("note", ""))
+                )
+            except ValueError as exc:
+                raise BridgeError("bad_params", str(exc)) from exc
+            return {"id": row_id}
         if method == "dex.status":
             return self.status()
         if method == "dex.palette":
@@ -164,7 +174,7 @@ class Daemon:
             try:
                 from dex.ui.palette import Palette
 
-                self.palette = Palette(self._palette_run)
+                self.palette = Palette(self._palette_run, self._palette_feedback)
             except Exception as exc:
                 log.warning("UI unavailable (%s); running without it", exc)
                 self.ui = False
@@ -256,6 +266,23 @@ class Daemon:
                 pal.post(lambda: pal.show_error(msg))
                 return
             pal.post(lambda: pal.show_result(result))
+
+        fut.add_done_callback(done)
+
+    def _palette_feedback(self, log_id: int, rating: str, note: str) -> None:
+        assert self.loop is not None and self.palette is not None
+        pal = self.palette
+
+        async def save() -> int:
+            return self.engine.feedback(log_id, rating, note)
+
+        fut = asyncio.run_coroutine_threadsafe(save(), self.loop)
+
+        def done(f: Any) -> None:
+            exc = f.exception()
+            if exc is not None:
+                msg = str(exc)
+                pal.post(lambda: pal.show_error(f"couldn't save feedback: {msg}"))
 
         fut.add_done_callback(done)
 

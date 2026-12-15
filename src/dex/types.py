@@ -16,6 +16,7 @@ class Intent(StrEnum):
     TELL = "tell"
     CLICK = "click"
     SEARCH = "search"
+    REVEAL = "reveal"
     SYSTEM = "system"
 
 
@@ -26,10 +27,14 @@ class StepKind(StrEnum):
     PAGE_GOTO = "page_goto"
     PAGE_CLICK = "page_click"
     PROC_KILL = "proc_kill"
+    PROC_CLOSE = "proc_close"
     PROC_RESTART = "proc_restart"
     AGENT_OPEN = "agent_open"
     AGENT_FOCUS = "agent_focus"
     AGENT_SEND = "agent_send"
+    FILE_OPEN = "file_open"
+    FILE_REVEAL = "file_reveal"
+    FOLDER_OPEN = "folder_open"
     SYSTEM = "system"
 
 
@@ -63,6 +68,14 @@ class UrlCandidate(_Dictable):
     coverage: float = 1.0
     title_coverage: float = 0.0
     note: str = ""
+
+
+@dataclass
+class FileHit(_Dictable):
+    path: str
+    name: str
+    score: float = 0.0
+    mtime: float = 0.0
 
 
 @dataclass
@@ -127,11 +140,12 @@ class Step(_Dictable):
     payload: str = ""
     action: str = ""
     value: int = 0
+    path: str = ""
     alternatives: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def label(self) -> str:
-        target = self.url or self.app or self.name or self.agent or self.query
+        target = self.url or self.path or self.app or self.name or self.agent or self.query
         if self.kind is StepKind.SYSTEM:
             arg = self.name or (str(self.value) if self.action.startswith("volume") else "")
             return f"system({self.action}{', ' + arg if arg else ''})"
@@ -145,6 +159,7 @@ class Plan(_Dictable):
     normalized: str
     steps: list[Step] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    trace: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -165,3 +180,4 @@ class RunResult(_Dictable):
     ok: bool = False
     ms: float = 0.0
     needs_confirm: bool = False
+    log_id: int = 0

@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from dex.files import ALL_EXTENSIONS
 from dex.nlp.itn import number_fold
 from dex.types import Intent
 
@@ -21,6 +22,7 @@ _PHRASES: dict[Intent, tuple[str, ...]] = {
     Intent.TELL: ("tell", "ask"),
     Intent.CLICK: ("click on", "click", "press", "tap", "select", "hit"),
     Intent.SEARCH: ("search for", "search", "google", "look up"),
+    Intent.REVEAL: ("reveal", "find", "show"),
 }
 
 VERBS: list[tuple[str, Intent]] = sorted(
@@ -96,10 +98,7 @@ def parse_system(clause: str) -> tuple[str, int] | None:
 _LITERAL = re.compile(
     r"^(?:https?://)?(?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?(?:/\S*)?$", re.I
 )
-_FILE_EXTENSIONS = {
-    "txt", "md", "py", "js", "ts", "json", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
-    "png", "jpg", "jpeg", "gif", "exe", "zip", "csv", "log", "toml", "yaml", "yml", "html",
-}  # fmt: skip
+_FILE_EXTENSIONS = ALL_EXTENSIONS | {"txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx"}
 
 
 def literal_url(target: str) -> str | None:

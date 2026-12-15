@@ -3,10 +3,19 @@ from __future__ import annotations
 import math
 import re
 import zlib
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from dex.types import AgentResult, AppInfo, AxNode, OpenResult, ProcInfo, ProcResult
+from dex.types import (
+    AgentResult,
+    AppInfo,
+    AxNode,
+    FileHit,
+    OpenResult,
+    ProcInfo,
+    ProcResult,
+)
 
 
 class FakeProcessAdapter:
@@ -21,6 +30,10 @@ class FakeProcessAdapter:
     def kill(self, name: str, force: bool) -> ProcResult:
         self.calls.append(("kill", name, force))
         return ProcResult(True, f"killed {name}", 1)
+
+    def close(self, name: str) -> ProcResult:
+        self.calls.append(("close", name))
+        return ProcResult(True, f"closed {name}", 1)
 
     def restart(self, name: str) -> ProcResult:
         self.calls.append(("restart", name))
@@ -168,3 +181,35 @@ class FakeSystem:
     def media(self, key: str) -> ProcResult:
         self.calls.append(("media", key))
         return ProcResult(True)
+
+
+class FakeFiles:
+    def __init__(
+        self, hits: list[FileHit] | None = None, folders: dict[str, str] | None = None
+    ) -> None:
+        self.hits = hits or []
+        self.folders = folders or {
+            "downloads": "/home/u/Downloads",
+            "documents": "/home/u/Documents",
+            "desktop": "/home/u/Desktop",
+            "pictures": "/home/u/Pictures",
+        }
+        self.calls: list[tuple[Any, ...]] = []
+
+    def search(
+        self, query: str, folder: str | None, kinds: set[str] | None, recent: bool = False
+    ) -> list[FileHit]:
+        self.calls.append(("search", query, folder, kinds and sorted(kinds), recent))
+        return list(self.hits)
+
+    def open(self, path: str) -> ProcResult:
+        self.calls.append(("open", path))
+        return ProcResult(True, f"opened {path}")
+
+    def reveal(self, path: str) -> ProcResult:
+        self.calls.append(("reveal", path))
+        return ProcResult(True, f"revealed {path}")
+
+    def folder_path(self, name: str) -> Path | None:
+        found = self.folders.get(name)
+        return Path(found) if found else None

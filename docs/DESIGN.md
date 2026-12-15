@@ -96,12 +96,13 @@ utterance
 | OPEN    | open, launch, start, run, bring up, pull up, show me | apps or sites |
 | GOTO    | go to, navigate to, head to, visit, take me to, load | prefers page/site |
 | FOCUS   | switch to, focus on, focus, jump to, go back to | |
-| CLOSE   | close, quit, exit | graceful: `kill(force=False)` |
+| CLOSE   | close, quit, exit | graceful: `close()` posts WM_CLOSE (see Processes) |
 | KILL    | force kill, force quit, force close, kill, terminate, end task | force=True iff phrase starts with "force" |
 | RESTART | restart, relaunch, reboot | |
 | TELL    | tell, ask | `tell <agent> to <payload>` / `tell <agent> that ...` / `tell <agent> <payload>` |
 | CLICK   | click on, click, press, tap, select, hit | in-page |
 | SEARCH  | search for, search, google, look up | web search URL |
+| REVEAL  | reveal, find, show | file request shown in the file manager; "show me" stays OPEN |
 | SYSTEM  | whole-clause patterns, checked before verb parsing (below) | lock, volume, mute, media keys |
 
 Verbs match only when followed by whitespace or the end of the clause, so
@@ -134,6 +135,22 @@ Target slot cleanup (not payloads): strip articles, possessive `'s`, trailing
 DB and adapters' read-only views only.
 
 Pronouns (it, that, them, there) resolve to `session.active_target`.
+
+File requests (OPEN and REVEAL, never implicit open, checked before literal domains):
+a target is a file request when it
+- ends with `(from|in|inside|under) [my|the] <known folder> [folder|directory]` (search
+  only that folder; the rest is the query),
+- contains a kind word (`file`, `document`/`doc`, `pdf`, `spreadsheet`, `presentation`/
+  `slides`, `image`/`photo`/`picture`/`screenshot`, `video`, `folder`), removed from the
+  query and mapped to an extension set (`file` = any, `folder` = directories only), or
+- has a literal file extension token (`resume.pdf`).
+`latest|newest|most recent|last|recent` set a recency flag: results are ordered by mtime,
+and with an otherwise empty query the newest file of that kind/folder wins. A target equal
+to a known folder ("open downloads", "open my documents folder") becomes `FOLDER_OPEN`,
+unless a config app/site alias or an installed app has that exact name. A file request
+never falls back to URL/history/novel: no hit -> error "no file matching 'x' in Downloads".
+The plan carries the concrete path (planning does the search) and the other hits as
+`alternatives`.
 
 Literal domains/URLs: an OPEN/GOTO target (after cleanup) that looks like
 `[https://]label(.label)+[:port][/path]` with an alphabetic TLD of 2+ characters (not a
@@ -179,11 +196,12 @@ container via workspace name, then container name (case-insensitive).
 ### Step kinds (types.py)
 `APP_OPEN(app)`, `APP_FOCUS(name)`, `URL_OPEN(url, context, novel, needs_confirm)`,
 `PAGE_GOTO(query, fallback_host)`, `PAGE_CLICK(query)`, `PROC_KILL(name, force)`,
-`PROC_RESTART(name)`, `AGENT_OPEN(agent)`, `AGENT_FOCUS(agent)`,
+`PROC_CLOSE(name)`, `PROC_RESTART(name)`, `FILE_OPEN(path)`, `FILE_REVEAL(path)`,
+`FOLDER_OPEN(path)`, `AGENT_OPEN(agent)`, `AGENT_FOCUS(agent)`,
 `AGENT_SEND(agent, payload)`, `SYSTEM(action, value | name)` (`lock`, `volume_set`,
 `volume_step`, `mute_toggle`, `media` with the key in `name`).
-`Plan(utterance, normalized, steps, errors)`; `StepResult(ok, detail, warning)`;
-`RunResult(plan, results, ok, ms, needs_confirm)`. All JSON-serializable
+`Plan(utterance, normalized, steps, errors, trace)`; `StepResult(ok, detail, warning)`;
+`RunResult(plan, results, ok, ms, needs_confirm, log_id)`. All JSON-serializable
 (`to_dict()`).
 
 ## Resolution components
@@ -261,7 +279,12 @@ the model dir or packages are missing.
 - `pins(url, title, container_id, workspace)`
 - `apps(name, app_id, source)`
 - `choices(query, kind, value, count, ts)`
-- `log(ts, utterance, plan_json, ok, ms)` (capped at 2000 rows)
+- `log(ts, utterance, plan_json, ok, ms, results_json, trace_json)` (capped at 2000 rows;
+  `plan_json` has no trace; older DBs are migrated with `ALTER TABLE`)
+- `feedback(ts, log_id, rating good|bad, note, utterance, normalized, plan_json,
+  results_json, trace_json, version)`: a denormalized copy so ratings survive the log cap;
+  rating the same run again replaces the row. `version` = package version + short git sha
+  read from `.git` (no subprocess).
 
 `storage/zen_discovery.py`: locate data root + profile (config override >
 installs.ini > profiles.ini Default=1), `snapshot_places()` (copy main + `-wal`
@@ -273,7 +296,9 @@ when stale, in the background after a command completes.
 
 ## Adapters (adapters/base.py Protocols)
 - `ProcessAdapter`: `find(name) -> list[ProcInfo]`, `kill(name, force) -> ProcResult`,
-  `restart(name) -> ProcResult`.
+  `close(name) -> ProcResult`, `restart(name) -> ProcResult`.
+- `FileAdapter`: `search(query, folder, kinds, recent=False) -> list[FileHit]`,
+  `open(path)`, `reveal(path)`, `folder_path(name) -> Path | None`.
 - `AppAdapter`: `list_apps()`, `launch(app)`, `focus(name) -> bool`, `running_names()`.
 - `BrowserAdapter` (async): `connected`, `open_url(url, context) -> OpenResult`,
   `snapshot(tab_id)`, `click(tab_id, node_id)`.
@@ -290,10 +315,37 @@ then round(percent/2) up. This is deliberately the media-key route (shows the OS
 switch to IAudioEndpointVolume if exact levels matter. Other platforms return
 `ProcResult(False, "not supported on this OS")`. The engine defaults to a null adapter.
 
+### Files (files.py, adapters/files_os.py)
+Known folders: downloads, documents, desktop, pictures, videos, music, home, with
+synonyms (download, docs, my documents, photos, movies). Windows resolves them with
+`SHGetKnownFolderPath` (so OneDrive-redirected Documents/Desktop work), falling back to
+`~/<Name>`. Config `[folders.<name>] path, aliases` adds or overrides folders.
+Search is on demand, without an index: a breadth-first `os.scandir` walk of the chosen
+folder or of `[files] roots`, bounded by `max_depth` (4) and `max_entries` (20000), skipping
+dot/hidden entries and the `skip` names. Name stems are tokenized on non-alphanumerics and
+camelCase. Every query token must be accounted for by a name token (equal, a prefix of >= 3
+characters, or `fuzz.ratio >= 85`); numbers must match whole tokens. Score = 100 - 5 per
+extra name token (max 4); order = `(-score, -mtime)`, or `-mtime` with the recency flag.
+Open: `os.startfile` / `open` / `xdg-open`. Reveal: `explorer.exe /select,<path>` /
+`open -R` / open the parent directory.
+
 ### Processes (adapters/os_apps.py, psutil)
-Name match: config `apps.<x>.process` > exact stem (case-insensitive, `.exe`
-dropped) > fuzzy >= 90. Kill acts on the whole matching set, children first;
-`force` -> `kill()`, else `terminate()` then `kill()` after 3 s. Never touches
+Target resolution, in order (first rule that matches wins):
+1. config `apps.<x>.process`; 2. exact process stem (case-insensitive, `.exe` dropped);
+3. visible window title: the whole normalized title, or one segment of the title split on
+   " - ", an en dash, an em dash or " | ", equals the target ("Untitled - Notepad" matches
+   "notepad"; Task Manager's `Taskmgr.exe` matches "task manager"). Matches spanning several
+   distinct program stems prefer whole-title matches; anything still ambiguous fails with
+   "ambiguous: a, b" (never several different programs);
+4. installed app name whose `app_id` is an existing `.exe` -> that stem;
+5. fuzzy `fuzz.ratio >= 90` on stems.
+Kill acts on the whole matching set, children first;
+`force` -> `kill()`, else `terminate()` then `kill()` after 3 s. `psutil.AccessDenied`
+reports "<name> is running as administrator; Dex can't end it unless it is started
+elevated". CLOSE is different: when the matched processes own visible top-level
+windows, post `WM_CLOSE` to each and wait up to 3 s; exited -> "closed <name>", still
+running -> ok with "asked <name> to close (it may be waiting on a prompt)", never
+escalating. With no windows it falls back to terminate-then-kill. Never touches
 Dex's own process or ancestors, PID 0/4, or the protected list (csrss, wininit,
 winlogon, lsass, services, smss, svchost, dwm, explorer, system, registry, init,
 systemd, launchd, kernel_task, windowserver, loginwindow). Restart: remember exe
@@ -373,11 +425,31 @@ launched by "open <agent>" when no window exists), `strategies` (ordered), `comm
   daemon (so the extension connection is used); otherwise runs in-process with a
   note that browser features are degraded.
 - `dex repl`, `dex palette` (ask the daemon to show it), `dex doctor`, `dex sync`,
-  `dex extension build`.
+  `dex extension build`, `dex quit`.
+- `dex feedback list [--bad] [--good] [--since 7d] [--limit N] [--json]`,
+  `dex feedback export [--bad] [--since ..] [-o FILE]` (Markdown: utterance, rating, note,
+  time, version, plan steps, per-step results and warnings, trace as a JSON block),
+  `dex feedback add good|bad [--note TEXT]` (rates the most recent run, through the daemon
+  when it runs), `dex feedback clear --yes`. Client RPC: `dex.feedback {log_id?, rating, note}`.
+
+### Trace
+While planning, the router records one entry per clause on `plan.trace`: clause, parsed
+intent/verb/target, the rule that fired (`alias`, `choice`, `app`, `site`, `file`, `folder`,
+`system`, `literal`, `agent`, `process`, `page`, `search`), the best app name and score, the
+top-5 URL candidates (url, title[:80], score, source, coverage) or top-5 file hits, typo
+repairs, whether the embedder was used, the resulting step labels and any error. It reuses
+what was already computed (no extra resolver calls) and is stored in `log.trace_json`.
 - Palette (`ui/palette.py`, tkinter, lazy): borderless topmost entry. Enter runs;
-  result line underneath; hides ~1 s after success, stays on failure or
+  result line underneath; hides ~2.5 s after success, stays on failure or
   confirmation (Enter again confirms a novel URL); Esc hides; Up recalls the last
-  utterance.
+  utterance; any key press or mouse motion over it cancels the auto-hide.
+  Feedback: under the status line, right-aligned flat `Good` / `Bad` text buttons (Ctrl+G /
+  Ctrl+B) appear for the last run. Good saves, shows "Saved: good" and hides after 600 ms.
+  Bad saves at once, clears the entry and asks "What did you expect? Enter to add a note,
+  Esc to skip"; Enter with text updates the note (it is not run as a command). Summoning
+  the palette again within 10 minutes of an unrated run shows that run's summary dimmed
+  with the buttons until the user types. The palette only calls `on_feedback(log_id,
+  rating, note)`; the daemon wires it to the engine.
 - Hotkeys (`ui/hotkey.py`): Windows `RegisterHotKey` via ctypes (no dependency);
   other OSes via optional `pynput`. Defaults: palette `ctrl+alt+space`
   (`cmd+shift+space` on macOS), voice toggle `ctrl+alt+d` (start Hex dictation;
@@ -388,6 +460,8 @@ launched by "open <agent>" when no window exists), `strategies` (ordered), `comm
 Data dir: `$DEX_DATA_DIR` > `%LOCALAPPDATA%\dex` / `~/.local/share/dex` /
 `~/Library/Application Support/dex`. Model dir: `$DEX_MODEL_DIR` > `<data>/models`.
 Auth token: generated once at `<data>/token`.
+Files: `[folders.<name>] path, aliases`; `[files] roots = [desktop, documents, downloads]`,
+`max_depth = 4`, `max_entries = 20000`, `skip = [.git, node_modules, __pycache__, .venv, AppData]`.
 
 ## Budgets (scripts/benchmark.py, fresh subprocess)
 Peak RSS < 300 MB with the embedder loaded and 200 nodes encoded; plan latency

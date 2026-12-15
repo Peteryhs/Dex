@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Protocol
 
 import psutil
 from rapidfuzz import fuzz
 
+from dex.adapters.winutil import WindowInfo
 from dex.config import Config
 from dex.env import clean_env
 from dex.storage.db import Database
@@ -75,6 +77,7 @@ def match_processes(
     procs: Iterable[Any],
     config: Config | None = None,
     exclude: set[int] | None = None,
+    fuzzy: bool = True,
 ) -> list[Any]:
     """Exact stem match (config process override first), else fuzzy >= 90 on the best stem."""
     target = _target_stem(name, config)
@@ -89,7 +92,7 @@ def match_processes(
             continue
         candidates.append((stem(pname), p))
     exact = [p for s, p in candidates if s == target]
-    if exact:
+    if exact or not fuzzy:
         return exact
     best_score, best_stem = 0.0, ""
     for s, _ in candidates:
@@ -99,6 +102,56 @@ def match_processes(
     if best_score >= FUZZY_THRESHOLD:
         return [p for s, p in candidates if s == best_stem]
     return []
+
+
+_TITLE_SEP = re.compile(r"\s+[-\u2013\u2014|]\s+")
+
+
+def _norm_title(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def match_windows(
+    name: str,
+    procs: Iterable[Any],
+    windows: Iterable[WindowInfo],
+    exclude: set[int] | None = None,
+) -> tuple[list[Any], str]:
+    """Processes owning a visible window titled `name` (whole title or one " - " segment).
+
+    Returns (processes, error). Several distinct programs never match: whole-title matches
+    win, and anything still ambiguous is an error.
+    """
+    target = _norm_title(name)
+    skip = own_pids() if exclude is None else exclude
+    by_pid: dict[int, tuple[str, Any]] = {}
+    for p in procs:
+        try:
+            pname = p.name()
+        except (psutil.Error, OSError):
+            continue
+        if not is_protected(p.pid, pname, skip):
+            by_pid[p.pid] = (stem(pname), p)
+    whole: set[str] = set()
+    segment: set[str] = set()
+    for w in windows:
+        hit = by_pid.get(w.pid)
+        if hit is None:
+            continue
+        title = _norm_title(w.title)
+        if title == target:
+            whole.add(hit[0])
+        elif target in _TITLE_SEP.split(title):
+            segment.add(hit[0])
+    stems = whole | segment
+    if len(stems) > 1 and whole:
+        stems = whole
+    if len(stems) > 1:
+        return [], f"ambiguous: {', '.join(sorted(stems))}"
+    if not stems:
+        return [], ""
+    only = next(iter(stems))
+    return [p for s, p in by_pid.values() if s == only], ""
 
 
 def _with_children(procs: list[psutil.Process]) -> list[psutil.Process]:
@@ -116,7 +169,7 @@ def _with_children(procs: list[psutil.Process]) -> list[psutil.Process]:
     return ordered
 
 
-def _terminate(procs: list[psutil.Process], force: bool) -> ProcResult:
+def _terminate(procs: list[psutil.Process], force: bool, label: str = "") -> ProcResult:
     skip = own_pids()
     targets: list[psutil.Process] = []
     for p in _with_children(procs):
@@ -128,14 +181,13 @@ def _terminate(procs: list[psutil.Process], force: bool) -> ProcResult:
         targets.append(p)
     if not targets:
         return ProcResult(False, "no killable processes")
-    count = 0
+    denied = False
     if force:
         for p in targets:
             try:
                 p.kill()
-                count += 1
-            except psutil.NoSuchProcess:
-                count += 1
+            except psutil.AccessDenied:
+                denied = True
             except psutil.Error:
                 pass
         psutil.wait_procs(targets, timeout=GRACE_S)
@@ -143,17 +195,28 @@ def _terminate(procs: list[psutil.Process], force: bool) -> ProcResult:
         for p in targets:
             try:
                 p.terminate()
+            except psutil.AccessDenied:
+                denied = True
             except psutil.Error:
                 pass
         _gone, alive = psutil.wait_procs(targets, timeout=GRACE_S)
         for p in alive:
             try:
                 p.kill()
+            except psutil.AccessDenied:
+                denied = True
             except psutil.Error:
                 pass
         psutil.wait_procs(alive, timeout=GRACE_S)
     still = [p for p in targets if p.is_running() and _alive(p)]
     count = len(targets) - len(still)
+    if still and denied:
+        who = label or "the process"
+        return ProcResult(
+            False,
+            f"{who} is running as administrator; Dex can't end it unless it is started elevated",
+            count,
+        )
     if still:
         return ProcResult(False, f"{len(still)} process(es) refused to exit", count)
     return ProcResult(True, f"ended {count} process(es)", count)
@@ -187,16 +250,56 @@ class _Remembered:
 
 
 class PsutilProcessAdapter:
-    def __init__(self, config: Config | None = None, apps: AppAdapterLike | None = None) -> None:
+    def __init__(
+        self,
+        config: Config | None = None,
+        apps: AppAdapterLike | None = None,
+        windows: Callable[[], list[WindowInfo]] | None = None,
+        post_close: Callable[[int], bool] | None = None,
+        wait: Callable[[list[Any], float], list[Any]] | None = None,
+        process_source: Callable[[], list[Any]] | None = None,
+    ) -> None:
         self.config = config
         self.apps = apps
+        self._windows = windows or _default_windows
+        self._post_close = post_close or _default_post_close
+        self._wait = wait or _default_wait
+        self._process_source = process_source
 
-    def _procs(self) -> list[psutil.Process]:
+    def _procs(self) -> list[Any]:
+        if self._process_source is not None:
+            return self._process_source()
         return list(psutil.process_iter())
+
+    def _installed_stem(self, name: str) -> str | None:
+        if self.apps is None:
+            return None
+        target = _norm_title(name)
+        for app in self.apps.list_apps():
+            if _norm_title(app.name) == target and app.app_id.lower().endswith(".exe"):
+                if Path(app.app_id).is_file():
+                    return stem(Path(app.app_id).name)
+        return None
+
+    def resolve(self, name: str) -> tuple[list[Any], str]:
+        """config process > exact stem > window title > installed app exe > fuzzy stem."""
+        procs = self._procs()
+        found = match_processes(name, procs, self.config, fuzzy=False)
+        if found:
+            return found, ""
+        found, err = match_windows(name, procs, self._windows())
+        if err or found:
+            return found, err
+        exe_stem = self._installed_stem(name)
+        if exe_stem:
+            found = match_processes(exe_stem, procs, None, fuzzy=False)
+            if found:
+                return found, ""
+        return match_processes(name, procs, self.config), ""
 
     def find(self, name: str) -> list[ProcInfo]:
         out = []
-        for p in match_processes(name, self._procs(), self.config):
+        for p in self.resolve(name)[0]:
             try:
                 out.append(ProcInfo(p.pid, p.name(), _safe_exe(p)))
             except psutil.Error:
@@ -204,10 +307,34 @@ class PsutilProcessAdapter:
         return out
 
     def kill(self, name: str, force: bool) -> ProcResult:
-        matched = match_processes(name, self._procs(), self.config)
+        matched, err = self.resolve(name)
+        if err:
+            return ProcResult(False, err)
         if not matched:
             return ProcResult(False, f"{name} is not running")
-        return _terminate(matched, force)
+        return _terminate(matched, force, name)
+
+    def close(self, name: str) -> ProcResult:
+        """Ask windows to close (WM_CLOSE); never escalates when windows exist."""
+        matched, err = self.resolve(name)
+        if err:
+            return ProcResult(False, err)
+        if not matched:
+            return ProcResult(False, f"{name} is not running")
+        pids = {p.pid for p in matched}
+        owned = [w for w in self._windows() if w.pid in pids]
+        if not owned:
+            return _terminate(matched, False, name)
+        for w in owned:
+            self._post_close(w.hwnd)
+        alive = self._wait(matched, GRACE_S)
+        if not alive:
+            return ProcResult(True, f"closed {name}", len(matched))
+        return ProcResult(
+            True,
+            f"asked {name} to close (it may be waiting on a prompt)",
+            len(matched) - len(alive),
+        )
 
     def _known_app(self, name: str) -> str | None:
         if self.apps is None:
@@ -223,7 +350,9 @@ class PsutilProcessAdapter:
         return None
 
     def restart(self, name: str) -> ProcResult:
-        matched = match_processes(name, self._procs(), self.config)
+        matched, err = self.resolve(name)
+        if err:
+            return ProcResult(False, err)
         remembered: _Remembered | None = None
         if matched:
             pids = {p.pid for p in matched}
@@ -232,7 +361,7 @@ class PsutilProcessAdapter:
                 remembered = _Remembered(_safe_exe(root), root.cmdline()[1:], _safe_cwd(root))
             except psutil.Error:
                 remembered = None
-            res = _terminate(matched, False)
+            res = _terminate(matched, False, name)
             if not res.ok:
                 return res
         app = self._known_app(name)
@@ -243,6 +372,28 @@ class PsutilProcessAdapter:
             _popen_detached([remembered.exe, *remembered.args], remembered.cwd or None)
             return ProcResult(True, f"relaunched {remembered.exe}")
         return ProcResult(False, f"{name} was not running and is not a known app")
+
+
+def _default_windows() -> list[WindowInfo]:
+    if sys.platform != "win32":
+        return []
+    from dex.adapters import winutil
+
+    try:
+        return winutil.list_windows()
+    except RuntimeError:
+        return []
+
+
+def _default_post_close(hwnd: int) -> bool:
+    from dex.adapters import winutil
+
+    return winutil.post_close(hwnd)
+
+
+def _default_wait(procs: list[Any], timeout: float) -> list[Any]:
+    _gone, alive = psutil.wait_procs(procs, timeout=timeout)
+    return list(alive)
 
 
 class AppAdapterLike(Protocol):
