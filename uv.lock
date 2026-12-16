@@ -2,9 +2,12 @@ version = 1
 revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version >= '3.12' and python_full_version < '3.15'",
-    "python_full_version < '3.12'",
+    "python_full_version >= '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
+    "python_full_version >= '3.12' and python_full_version < '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version >= '3.12' and python_full_version < '3.15' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
+    "python_full_version < '3.12' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
 ]
 
 [options]
@@ -231,7 +234,8 @@ handsfree = [
     { name = "sherpa-onnx" },
     { name = "sherpa-onnx-core" },
     { name = "sounddevice" },
-    { name = "webrtcvad-wheels" },
+    { name = "webrtcvad-wheels", version = "2.0.14.post1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'ARM64' or sys_platform != 'win32'" },
+    { name = "webrtcvad-wheels", version = "2.0.14.post1", source = { git = "https://github.com/Peteryhs/py-webrtcvad-wheels.git?rev=b25a942c855b8fe74e75a3c0c5dcbffad8e4a81e#b25a942c855b8fe74e75a3c0c5dcbffad8e4a81e" }, marker = "platform_machine == 'ARM64' and sys_platform == 'win32'" },
 ]
 hotkeys = [
     { name = "pynput", marker = "sys_platform != 'win32'" },
@@ -265,7 +269,8 @@ requires-dist = [
     { name = "sherpa-onnx-core", marker = "extra == 'handsfree'", specifier = "==1.13.8" },
     { name = "sounddevice", marker = "extra == 'handsfree'", specifier = ">=0.5" },
     { name = "tokenizers", marker = "extra == 'ml'" },
-    { name = "webrtcvad-wheels", marker = "extra == 'handsfree'", specifier = ">=2.0.14" },
+    { name = "webrtcvad-wheels", marker = "platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'handsfree'", git = "https://github.com/Peteryhs/py-webrtcvad-wheels.git?rev=b25a942c855b8fe74e75a3c0c5dcbffad8e4a81e" },
+    { name = "webrtcvad-wheels", marker = "(platform_machine != 'ARM64' or sys_platform != 'win32') and extra == 'handsfree'", specifier = ">=2.0.14" },
     { name = "websockets", specifier = ">=15" },
 ]
 provides-extras = ["ml", "handsfree", "hotkeys"]
@@ -613,7 +618,8 @@ name = "numpy"
 version = "2.4.6"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version < '3.12'",
+    "python_full_version < '3.12' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d0/ad/fed0499ce6a338d2a03ebae59cd15093910c8875328855781952abf6c2fe/numpy-2.4.6.tar.gz", hash = "sha256:f3a3570c4a2a16746ac2c31a7c7c7b0c186b95ce902e33db6f28094ed7387dda", size = 20735807, upload-time = "2026-05-18T23:37:14.07Z" }
 wheels = [
@@ -695,8 +701,10 @@ name = "numpy"
 version = "2.5.5"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version >= '3.12' and python_full_version < '3.15'",
+    "python_full_version >= '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
+    "python_full_version >= '3.12' and python_full_version < '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version >= '3.12' and python_full_version < '3.15' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz", hash = "sha256:5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf", size = 20873892, upload-time = "2026-11-15T21:32:28.607Z" }
 wheels = [
@@ -1443,6 +1451,11 @@ wheels = [
 name = "webrtcvad-wheels"
 version = "2.0.14.post1"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.15' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
+    "python_full_version >= '3.12' and python_full_version < '3.15' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
+    "python_full_version < '3.12' and (platform_machine != 'ARM64' or sys_platform != 'win32')",
+]
 sdist = { url = "https://files.pythonhosted.org/packages/5a/8d/0597fa376df2f11dbd28fd4dca333d063d6f8fd993eb32563b80d09c6fc6/webrtcvad_wheels-2.0.14.post1.tar.gz", hash = "sha256:c740e93d24b5d0d7ecdd5548c43e37e2c88564826e869c861d5e3fa7f1cee7ff", size = 187822, upload-time = "2026-10-02T03:17:54.396Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2f/c1/99d6402467dcf1ac87ec0480660cac1b69bb306156e26aba1234e51a6d2f/webrtcvad_wheels-2.0.14.post1-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:56fa558cb7b360aa7e9cb91d684dfa6b64863bd00be3f3ae8f9267e3d5a26c71", size = 30502, upload-time = "2026-10-02T03:16:51.921Z" },
@@ -1499,6 +1512,16 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/be/33/6194d3c0a2f82db4584d7afa8710b3014d33909a0a9f68ba28188f64c290/webrtcvad_wheels-2.0.14.post1-pp311-pypy311_pp73-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:9c9b0623cdf7b2a00ab13518b933bf2fbd0b3288278ecaa2e2c07df448a3b308", size = 29212, upload-time = "2026-10-02T03:17:51.09Z" },
     { url = "https://files.pythonhosted.org/packages/1b/13/1c9ce99196aa0f54de32dd8ac6c64245c02792f7b31b1ceda9ffb8c24192/webrtcvad_wheels-2.0.14.post1-pp311-pypy311_pp73-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:10d5ff44b589586514a754eff4e43fa31e725ce8ef07a1a5c0a62a3f9d7bd232", size = 27881, upload-time = "2026-10-02T03:17:52.195Z" },
     { url = "https://files.pythonhosted.org/packages/84/ea/5267f5c429af6146cd73b35eda045dcd77c02ba766ee93c9d514ee662343/webrtcvad_wheels-2.0.14.post1-pp311-pypy311_pp73-win_amd64.whl", hash = "sha256:f4a11f75eff4437f71e4418884b20b36e4f5f5072b6c1c3d0d96626949e887ac", size = 20854, upload-time = "2026-10-02T03:17:53.277Z" },
+]
+
+[[package]]
+name = "webrtcvad-wheels"
+version = "2.0.14.post1"
+source = { git = "https://github.com/Peteryhs/py-webrtcvad-wheels.git?rev=b25a942c855b8fe74e75a3c0c5dcbffad8e4a81e#b25a942c855b8fe74e75a3c0c5dcbffad8e4a81e" }
+resolution-markers = [
+    "python_full_version >= '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version >= '3.12' and python_full_version < '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and platform_machine == 'ARM64' and sys_platform == 'win32'",
 ]
 
 [[package]]
