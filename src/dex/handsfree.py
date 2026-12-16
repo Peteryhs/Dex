@@ -367,6 +367,7 @@ class HandsFree:
         segments = Segmenter(self.config.max_s)
         epoch = self.epoch
         ready = False
+        holding = False
         for chunk, gap in blocks:
             if self.stop_event.is_set():
                 break
@@ -374,6 +375,12 @@ class HandsFree:
                 self._state("armed")
                 ready = True
             if gap or epoch != self.epoch or self.busy():
+                if not holding:
+                    holding = True
+                    log.info(
+                        "listener paused (gap=%s busy=%s epoch=%s)",
+                        gap, self.busy(), epoch != self.epoch,
+                    )  # fmt: skip
                 epoch = self.epoch
                 session.sleep()
                 if not segments.dropping:
@@ -381,6 +388,9 @@ class HandsFree:
                     segments.dropping = True
                 model.release()
                 continue
+            if holding:
+                holding = False
+                log.info("listener resumed")
             if not segments.frames:
                 session.expire()
                 if not session.awake:
@@ -391,6 +401,12 @@ class HandsFree:
                 if pcm is None:
                     continue
                 command = model.recognize(pcm, session.awake)
+                if command is None:
+                    log.info(
+                        "segment %.1fs ignored: %s",
+                        len(pcm) / (RATE * 2),
+                        getattr(model, "diagnostic", "") or "no wake phrase",
+                    )
                 if self.stop_event.is_set() or self.busy() or epoch != self.epoch:
                     break
                 if command is not None:

@@ -660,6 +660,7 @@ class Daemon:
 
     def _on_wake_state(self, state: str) -> None:
         pal, badge = self.palette, self.badge
+        log.info("Hey Dex: %s", state)
         if self._closing or pal is None or badge is None:
             return
 
