@@ -32,6 +32,7 @@ FADE_STEPS = (0.55, 0.8, 0.92, 1.0)
 PLACEHOLDER = "What should Dex do?"
 KEY_HINTS = (("Enter", "run"), ("Tab", "choose"), ("\u2191\u2193", "history"), ("Esc", "close"))
 DEBOUNCE_MS = 60
+BLUR_CHECK_MS = 100  # lets focus settle before deciding the palette was left
 CHARS_PER_LINE = 78
 MAX_ALT_ROWS = 13  # 12 step rows plus a "+N more" row
 DWMWA_BORDER_COLOR = 34
@@ -87,6 +88,7 @@ class Palette:
         self._hide_job: str | None = None
         self._debounce_job: str | None = None
         self._fade_job: str | None = None
+        self._blur_job: str | None = None
         self._programmatic = False
         self._hidden_for_input = False
         self._styled = False
@@ -163,6 +165,7 @@ class Palette:
         self.entry.bind("<Key>", lambda e: self._activity(), add="+")
         self.root.bind("<<DexWake>>", self._drain)
         self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<FocusOut>", self._on_focus_out)
         self.render()
 
     def _alt_binder(self, index: int) -> Callable[[object], str]:
@@ -355,6 +358,7 @@ class Palette:
         history: list[str] | None = None,
     ) -> None:
         self._cancel_hide()
+        self._hidden_for_input = False
         self.model.on_show(
             self.model.origin_label if origin_label is None else origin_label,
             self.model.notice if notice is None else notice,
@@ -430,9 +434,37 @@ class Palette:
     def hide(self) -> None:
         self._cancel_hide()
         self._cancel_debounce()
+        self._cancel_blur()
         self.shown = False
         self._cancel_fade()
         self.root.withdraw()
+
+    def _on_focus_out(self, _event: object = None) -> None:
+        self._cancel_blur()
+        if self.shown:
+            self._blur_job = self.root.after(BLUR_CHECK_MS, self._hide_if_unfocused)
+
+    def _hide_if_unfocused(self) -> None:
+        """Close when the user moves to another window, like a launcher. State is kept, so a
+        running command, choice or workflow review is still there on the next summon."""
+        self._blur_job = None
+        if not self.shown or self._has_focus():
+            return
+        if self.model.mode == "running":
+            self.hide_for_input()  # stays away on success, comes back if it needs attention
+        else:
+            self.hide()
+
+    def _has_focus(self) -> bool:
+        try:
+            return self.root.focus_displayof() is not None
+        except (KeyError, tk.TclError):
+            return True
+
+    def _cancel_blur(self) -> None:
+        if self._blur_job is not None:
+            self.root.after_cancel(self._blur_job)
+            self._blur_job = None
 
     def hide_for_input(self) -> None:
         """Get out of the way so the target window can receive typed input."""
@@ -624,13 +656,14 @@ class Palette:
     def destroy(self) -> None:
         self._cancel_hide()
         self._cancel_debounce()
+        self._cancel_blur()
         self._cancel_fade()
         try:
             if self._owns_root:
                 self.root.destroy()
             else:
                 self.frame.destroy()
-                for seq in ("<<DexWake>>", "<Escape>"):
+                for seq in ("<<DexWake>>", "<Escape>", "<FocusOut>"):
                     self.root.unbind(seq)
         except tk.TclError:
             pass

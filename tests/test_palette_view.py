@@ -254,3 +254,31 @@ def test_placeholder_shows_only_while_the_entry_is_empty(palette: Any) -> None:
     assert palette.placeholder.winfo_manager() == "place"
     palette.entry.insert("end", "o")
     assert palette.placeholder.winfo_manager() == ""
+
+
+def test_leaving_the_palette_closes_it(palette: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    focused = [True]
+    monkeypatch.setattr(palette, "_has_focus", lambda: focused[0])
+    palette.show("Zen", "", [])
+    palette._on_focus_out()  # focus moved between the palette's own widgets
+    pump(palette.root, 0.25)
+    assert palette.shown
+    focused[0] = False
+    palette._on_focus_out()
+    pump(palette.root, 0.25)
+    assert not palette.shown
+
+
+def test_leaving_during_a_run_still_brings_a_failure_back(
+    palette: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(palette, "_has_focus", lambda: False)
+    palette.show("Zen", "", [])
+    palette.set_text("open learn")
+    palette.submit()
+    palette._on_focus_out()
+    pump(palette.root, 0.25)
+    assert not palette.shown
+    palette.show_result(RunResult(Plan("x", "x"), [StepResult(False, "nope")], False, log_id=0))
+    assert palette.shown
+    palette.hide()
