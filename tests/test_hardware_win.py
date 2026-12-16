@@ -46,6 +46,8 @@ def test_brightness_reads_back_panel_and_handles_failure(monkeypatch: pytest.Mon
     assert run.call_args.args[0][-1].startswith("$target = 100\n")
     assert system.brightness_step(-10).ok
     assert run.call_args.args[0][-1].startswith("$target = $null\n$delta = -10\n")
+    assert "$null -ne $result.ReturnValue" in hardware_win._BRIGHTNESS
+    assert "$result.ReturnValue -ne $true" in hardware_win._BRIGHTNESS
     run.return_value = subprocess.CompletedProcess([], 1, "")
     assert not system.brightness_get().ok
     run.side_effect = subprocess.TimeoutExpired("powershell", 8)

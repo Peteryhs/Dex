@@ -202,9 +202,9 @@ class Palette:
 
         self.preview_wrap = tk.Frame(self.frame, bg=BG)
         self.preview_icon = tk.Label(self.preview_wrap, bg=BG, bd=0)
-        self.preview_icon.pack(side="left", anchor="n", padx=(0, self._px(10)), pady=self._px(2))
+        self.preview_icon.pack(side="left", anchor="center", padx=(0, self._px(10)))
         self.preview_box = self._text_box(self.preview_wrap, BG)
-        self.preview_box.pack(side="left", fill="x", expand=True)
+        self.preview_box.pack(side="left", anchor="center", fill="x", expand=True)
 
         self.alt_frame = tk.Frame(self.frame, bg=BG)
         self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_STEP_ROWS)]
@@ -215,16 +215,15 @@ class Palette:
             highlightthickness=1,
             highlightbackground=theme.BORDER_SUBTLE,
         )
-        self.status_bar = tk.Frame(self.status_card, bg=theme.ACCENT, width=self._px(3))
-        self.status_bar.pack(side="left", fill="y")
         self.status_icon = tk.Label(self.status_card, bg=theme.CARD, bd=0)
         self.status_icon.pack(
-            side="left", anchor="n", padx=(self._px(12), self._px(10)), pady=self._px(11)
+            side="left", anchor="center", padx=(self._px(14), self._px(10)), pady=self._px(11)
         )
         self.status_box = self._text_box(self.status_card, theme.CARD)
-        self.status_box.configure(tabs=(self._px(104),), spacing1=self._px(3), spacing3=self._px(3))
+        self.status_box.configure(tabs=(self._px(104),))
         self.status_box.pack(
-            side="left", fill="x", expand=True, padx=(0, self._px(14)), pady=self._px(10)
+            side="left", anchor="center", fill="x", expand=True,
+            padx=(0, self._px(14)), pady=self._px(11),
         )
 
         self.edit_bar = tk.Frame(self.frame, bg=BG)
@@ -295,8 +294,8 @@ class Palette:
     def _text_box(self, parent: tk.Frame, bg: str) -> tk.Text:
         box = tk.Text(
             parent, font=self.fonts["body"], bg=bg, fg=FG, height=1, width=1, wrap="word",
-            relief="flat", borderwidth=0, highlightthickness=0, state="disabled", cursor="arrow",
-            takefocus=0,
+            relief="flat", borderwidth=0, highlightthickness=0, padx=0, pady=0,
+            state="disabled", cursor="arrow", takefocus=0,
         )  # fmt: skip
         for level, color in COLORS.items():
             box.tag_configure(level, foreground=color)
@@ -308,6 +307,37 @@ class Palette:
         box.tag_configure("metric_val", foreground=FG, font=self.fonts["mono"])
         box.tag_configure("metric_muted", foreground=theme.MUTED, font=self.fonts["mono"])
         return box
+
+    def _icon_for_command(self, text: str, kind: str = "") -> str:
+        low = text.lower()
+        if any(k in low for k in ("storage", "gib free", "gb free", "disk")):
+            return "storage_sm"
+        if any(k in low for k in ("volume", "mute", "unmute", "muted")):
+            return "volume_sm"
+        if any(k in low for k in ("brightness", "brighter", "dimmer")):
+            return "brightness_sm"
+        if any(k in low for k in ("battery", "plugged")):
+            return "battery_sm"
+        if any(k in low for k in ("memory", "ram ", "cpu")):
+            return "memory_sm"
+        if "uptime" in low:
+            return "clock_sm"
+        if "system status" in low or "system_status" in low:
+            return "system_sm"
+        if kind in (
+            "app_open", "app_focus", "proc_close", "proc_kill", "proc_restart",
+            "agent_open", "agent_focus", "agent_send",
+        ):
+            return "app_sm"
+        if kind in ("url_open", "page_goto", "page_click"):
+            return "site_sm"
+        if kind in ("file_open", "file_reveal", "folder_open"):
+            return "file_sm"
+        for verb in ("opened ", "focused ", "closed ", "restarted ", "force-killed ", "sent to "):
+            if verb in low:
+                rest = low.split(verb, 1)[1].split()[0] if low.split(verb, 1)[1].strip() else ""
+                return "site_sm" if "." in rest else "app_sm"
+        return ""
 
     def _alt_row(self, index: int) -> dict[str, Any]:
         row = tk.Frame(self.alt_frame, bg=BG)
@@ -460,7 +490,21 @@ class Palette:
                 )
 
         segments = view.preview if (not view.status or view.mode == "review") else []
-        self._fill(self.preview_box, segments, dim=view.preview_dim)
+        preview_steps = (
+            self.model.preview.steps
+            if (self.model.preview and self.model.preview_text == self.model.text)
+            else []
+        )
+        if (
+            not view.preview_dim
+            and preview_steps
+            and preview_steps[0].kind in ("agent_open", "agent_focus")
+            and len(segments) == 1
+        ):
+            verb, sep, rest = segments[0][0].partition(" ")
+            if sep and rest and rest[0].islower():
+                segments = [(f"{verb} {rest[0].upper() + rest[1:]}", segments[0][1])]
+        p_lines = self._fill(self.preview_box, segments, dim=view.preview_dim)
         self._fill_status(view.status)
 
         for w in (
@@ -486,9 +530,12 @@ class Palette:
         if segments:
             if view.preview_dim:
                 first = segments[0][0]
-                key = "fail_sm" if first.startswith("\u2717 ") else (
-                    "warn_sm" if first.startswith("! ") else "ok_sm"
-                )
+                if first.startswith("\u2717 "):
+                    key = "fail_sm"
+                elif first.startswith("! "):
+                    key = "warn_sm"
+                else:
+                    key = self._icon_for_command(first) or "ok_sm"
                 p_bg = theme.CARD
                 self.preview_wrap.configure(
                     bg=p_bg,
@@ -498,8 +545,17 @@ class Palette:
                     pady=self._px(10),
                 )
             else:
-                key, p_bg = "info_sm", BG
+                step_kind = preview_steps[0].kind if preview_steps else ""
+                step_text = preview_steps[0].text if preview_steps else segments[0][0]
+                key = self._icon_for_command(step_text, step_kind) or "info_sm"
+                p_bg = BG
                 self.preview_wrap.configure(bg=p_bg, highlightthickness=0, padx=0, pady=0)
+            if p_lines <= 1:
+                self.preview_icon.pack_configure(anchor="center", pady=0)
+                self.preview_box.pack_configure(anchor="center")
+            else:
+                self.preview_icon.pack_configure(anchor="n", pady=(self._px(3), 0))
+                self.preview_box.pack_configure(anchor="n")
             self.preview_icon.configure(image=self.icons.get(key, ""), bg=p_bg)
             self.preview_box.configure(bg=p_bg)
             self.preview_wrap.pack(fill="x", padx=self._px(16), pady=(self._px(12), 0))
@@ -571,7 +627,7 @@ class Palette:
             self.placeholder.configure(text=text)
             self.placeholder.place(x=self._px(4), rely=0.5, anchor="w")
 
-    def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> None:
+    def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> int:
         box.configure(state="normal")
         box.delete("1.0", "end")
         for i, (text, level) in enumerate(segments):
@@ -581,8 +637,10 @@ class Palette:
                 box.insert("end", text, "info" if dim else level)
         lines = str(box.get("1.0", "end-1c")).split("\n")
         count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
-        box.configure(height=min(count, 3), state="disabled")
+        h = min(count, 3)
+        box.configure(height=h, state="disabled")
         box.yview_moveto(0)
+        return h
 
     def _fill_status(self, segments: list[tuple[str, str]]) -> None:
         box = self.status_box
@@ -593,18 +651,18 @@ class Palette:
             return
 
         levels = [lvl for _, lvl in segments]
+        combined = " ".join(t for t, _ in segments)
         if "metrics" in levels:
-            accent, icon_key = theme.ACCENT, "system_sm"
+            icon_key = "system_sm"
         elif FAIL in levels:
-            accent, icon_key = COLORS[FAIL], "fail_sm"
+            icon_key = "fail_sm"
         elif WARN in levels:
-            accent, icon_key = COLORS[WARN], "warn_sm"
+            icon_key = "warn_sm"
         elif OK in levels:
-            accent, icon_key = COLORS[OK], "ok_sm"
+            icon_key = self._icon_for_command(f"{self.model.text} {combined}") or "ok_sm"
         else:
-            accent, icon_key = theme.ACCENT, "info_sm"
+            icon_key = "info_sm"
 
-        self.status_bar.configure(bg=accent)
         self.status_icon.configure(image=self.icons.get(icon_key, ""))
 
         for i, (text, level) in enumerate(segments):
@@ -632,7 +690,16 @@ class Palette:
 
         lines = str(box.get("1.0", "end-1c")).split("\n")
         count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
-        box.configure(height=min(count, 7), state="disabled")
+        h = min(count, 7)
+        multi = h > 1 or "metrics" in levels
+        sp = self._px(3) if multi else 0
+        box.configure(height=h, spacing1=sp, spacing3=sp, state="disabled")
+        if multi:
+            self.status_icon.pack_configure(anchor="n", pady=(self._px(14), 0))
+            box.pack_configure(anchor="n", pady=self._px(10))
+        else:
+            self.status_icon.pack_configure(anchor="center", pady=self._px(11))
+            box.pack_configure(anchor="center", pady=self._px(11))
         box.yview_moveto(0)
 
     def _resize(self) -> None:

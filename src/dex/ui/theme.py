@@ -65,6 +65,8 @@ ICON_NAMES = (
     "memory",
     "battery",
     "clock",
+    "volume",
+    "brightness",
 )
 SMALL_ICON_NAMES = ICON_NAMES[1:]
 

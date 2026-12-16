@@ -66,7 +66,13 @@ if ($null -ne $target -or $delta -ne 0) {
     $params = @{Timeout = [uint32]0; Brightness = [byte]$target}
     $result = Invoke-CimMethod -InputObject $controls[0] -MethodName WmiSetBrightness `
         -Arguments $params
-    if ($result.ReturnValue -ne 0) { throw 'Display rejected brightness change' }
+    if (
+        $null -ne $result.ReturnValue
+        -and $result.ReturnValue -ne 0
+        -and $result.ReturnValue -ne $true
+    ) {
+        throw 'Display rejected brightness change'
+    }
     $panel = Read-Panel
 }
 $panel.CurrentBrightness
