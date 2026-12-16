@@ -35,6 +35,8 @@ reports which step failed, including the similarity score for a speaker mismatch
 microphone and allow desktop microphone access in Windows. The audio input must support
 16 kHz, mono, 16-bit PCM. Linux also needs PortAudio. The Windows x64 Python 3.12
 environment is the primary target. Availability of audio wheels varies on other platforms.
+On Windows ARM64, `webrtcvad-wheels` compiles from a pinned fork that adds the MSVC ARM64
+case to its typedefs; the first sync builds it locally.
 
 Open the config from the tray or use `uv run dex init` to locate it. Edit the existing
 `[voice]` section, adding any missing keys. Set `speaker_only = true` if you enrolled.
