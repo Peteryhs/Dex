@@ -59,7 +59,9 @@ class NullBrowser:
     ) -> OpenResult:
         return OpenResult(False, detail="no browser adapter")
 
-    async def snapshot(self, tab_id: int | None) -> list[AxNode]:
+    async def snapshot(
+        self, tab_id: int | None, *, context: bool = False
+    ) -> list[AxNode]:
         return []
 
     async def click(self, tab_id: int | None, node_id: str) -> bool:

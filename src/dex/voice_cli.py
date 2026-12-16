@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dex.config import Config, load_config
 from dex.handsfree import FRAME_BYTES, Segmenter, microphone
-from dex.offline_voice import PROFILE, RATE, OfflineVoice, Speaker
+from dex.offline_voice import PROFILE, RATE, OfflineVoice, Speaker, calibrate_wake
 
 PROMPTS = (
     "Hey Dex, what is my battery level?",
@@ -48,7 +48,12 @@ def _enroll(root: Path) -> None:
         input(f"\n{i}/{len(PROMPTS)}  {phrase}  [Enter] ")
         print("Listening…", flush=True)
         samples.append(_sample())
-    speaker.enroll(samples)
+    labeled = [
+        (pcm, prompt.startswith("Hey Dex")) for pcm, prompt in zip(samples, PROMPTS, strict=True)
+    ]
+    paths, hits = calibrate_wake(root, labeled)
+    speaker.enroll(samples, wake_paths=paths)
+    print(f"Wake calibration detected {hits} of {sum(wake for _, wake in labeled)} prompts.")
     print("Profile saved. Set speaker_only = true in [voice] and restart Dex.")
 
 
@@ -57,13 +62,13 @@ def _test(config: Config, root: Path) -> None:
     print("Say “Hey Dex” with a command. No actions will run.", flush=True)
     text = model.recognize(_sample(), False)
     if text is None:
-        raise RuntimeError("No matching wake phrase or speaker detected.")
+        raise RuntimeError(model.diagnostic or "No matching wake phrase or speaker detected.")
     print("Wake detected.", text or "Try a follow-up command.")
     if not text:
         print("Listening…", flush=True)
         text = model.recognize(_sample(), True)
         if not text:
-            raise RuntimeError("No matching command or speaker detected.")
+            raise RuntimeError(model.diagnostic or "No matching command or speaker detected.")
         print(text)
 
 

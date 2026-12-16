@@ -63,6 +63,10 @@ UI_KINDS = {
 }
 
 
+class _AmbiguousClick(Exception):
+    """The user needs to specify which visible control to click."""
+
+
 def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
 
@@ -319,6 +323,10 @@ class DexEngine:
                 StepKind.REC_CANCEL: self._rec_cancel,
             }[step.kind]
             res = await handler(step)
+        except _AmbiguousClick:
+            return StepResult(
+                False, "Several matches. Specify a position or nearby text.", ambiguous_click=True
+            )
         except Exception as exc:  # adapters are external; never crash the run loop
             return StepResult(False, f"{step.label()} failed: {exc}", warn)
         if warn:
@@ -357,12 +365,16 @@ class DexEngine:
         return StepResult(res.ok, res.detail or f"opened {step.url}", res.warning)
 
     async def _wait_for_node(
-        self, query: str, timeout: float | None = None
+        self, query: str, timeout: float | None = None, *, direct_click: bool = False
     ) -> ax_ranker.Ranked | None:
-        async def snap() -> list[AxNode]:
-            return await self.browser.snapshot(self.session.last_tab_id)
+        context = ax_ranker.is_contextual(query)
 
-        return await self._settled(snap, query, timeout or self.config.browser.page_wait_s)
+        async def snap() -> list[AxNode]:
+            return await self.browser.snapshot(self.session.last_tab_id, context=context)
+
+        return await self._settled(
+            snap, query, timeout or self.config.browser.page_wait_s, direct_click=direct_click
+        )
 
     async def _settled(
         self,
@@ -370,6 +382,8 @@ class DexEngine:
         query: str,
         timeout: float,
         min_coverage: float = 0.0,
+        *,
+        direct_click: bool = False,
     ) -> ax_ranker.Ranked | None:
         deadline = time.monotonic() + timeout
         last: ax_ranker.Ranked | None = None
@@ -384,6 +398,8 @@ class DexEngine:
                 await asyncio.sleep(self.poll_interval_s)
                 continue
             previous = list(nodes)
+            if direct_click and ax_ranker.ambiguous_click(query, nodes):
+                raise _AmbiguousClick
             hit = next(
                 (
                     r
@@ -392,6 +408,17 @@ class DexEngine:
                 ),
                 None,
             )
+            # A fuzzy match may also point at a label repeated in several rows.
+            if (
+                direct_click and hit is not None and not ax_ranker.is_contextual(query)
+                and not ax_ranker.is_reference(query)
+                and any(
+                    n is not hit.node and n.in_viewport
+                    and n.name.casefold() == hit.node.name.casefold()
+                    for n in nodes
+                )
+            ):
+                raise _AmbiguousClick
             if hit is not None and last is not None and hit.node == last.node:
                 return hit
             last = hit
@@ -412,6 +439,10 @@ class DexEngine:
                 warning = f"no link matching '{step.query}' on the page; "
         else:
             warning = "browser extension not connected; "
+        if ax_ranker.is_contextual(step.query):
+            return StepResult(
+                False, f"couldn't find a unique match for '{step.query}'", warning.rstrip("; ")
+            )
         cands = [c for c in self.resolver.resolve(step.query, step.fallback_host) if not c.novel]
         if not cands:
             return StepResult(False, f"couldn't find '{step.query}'", warning.rstrip("; "))
@@ -479,6 +510,9 @@ class DexEngine:
 
     async def _system(self, step: Step) -> StepResult:
         sysa = self.system
+        if step.action in ("time", "date"):
+            fmt = "%H:%M" if step.action == "time" else "%A, %B %d, %Y"
+            return StepResult(True, time.strftime(fmt))
         if step.action in (
             "lock", "mute_toggle", "volume_get", "brightness_get", "battery",
             "memory", "cpu", "uptime", "system_status",
@@ -495,7 +529,7 @@ class DexEngine:
             res = await asyncio.to_thread(sysa.media, key)
         else:
             return StepResult(False, f"unknown system action {step.action}")
-        return StepResult(res.ok, res.detail or step.label())
+        return StepResult(res.ok, res.detail or step.label(), previous_level=res.previous_level)
 
     async def _file_open(self, step: Step) -> StepResult:
         res = await asyncio.to_thread(self.files.open, step.path)
@@ -624,13 +658,13 @@ class DexEngine:
         if page_first:
             if not self.config.input.enabled:
                 return StepResult(False, "in-app input is disabled in dex.toml")
-            hit = await self._wait_for_node(step.query)
+            hit = await self._wait_for_node(step.query, direct_click=True)
             if hit is not None:
                 clicked = await self.browser.click(self.session.last_tab_id, hit.node.id)
                 if clicked:
                     return StepResult(True, f"clicked '{hit.node.name}'")
                 return StepResult(False, f"couldn't click '{hit.node.name}' (it changed)")
-            if ax_ranker.is_reference(step.query):
+            if ax_ranker.is_reference(step.query) or ax_ranker.is_contextual(step.query):
                 return StepResult(False, f"no unique page element matching '{step.query}'")
         win, err = await self._ready_surface(step)
         if win is None:
@@ -641,7 +675,9 @@ class DexEngine:
         async def snap() -> list[AxNode]:
             return await asyncio.to_thread(self.ui.snapshot, win)
 
-        ui_hit = await self._settled(snap, step.query, self.config.input.click_wait_s)
+        ui_hit = await self._settled(
+            snap, step.query, self.config.input.click_wait_s, direct_click=True
+        )
         if ui_hit is None:
             return StepResult(False, f"no element matching '{step.query}' in {win.title}")
         ok = await asyncio.to_thread(self.ui.click, win, ui_hit.node.id)

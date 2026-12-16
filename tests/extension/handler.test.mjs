@@ -258,6 +258,8 @@ test("handler: snapshot and click", async () => {
   const snap = await h.handle("page.snapshot", {});
   assert.equal(snap.nodes[0].name, "MATH 117");
   assert.deepEqual(b.state.scripts[0], { file: "content.js", allFrames: false });
+  await h.handle("page.snapshot", { context: true });
+  assert.equal(b.state.scripts.at(-1).code, "window.__dex.snapshot(true)");
   assert.deepEqual(await h.handle("page.click", { nodeId: "n1" }), { ok: true });
   await rejectsWith(h.handle("page.click", { nodeId: "bad" }), "stale_node");
   await rejectsWith(h.handle("page.click", {}), "bad_params");
@@ -346,4 +348,61 @@ test("content.js: snapshots use labels, never editable values, and reject change
   link.attrs.href = "/other";
   assert.equal(dex.click(snap.nodes[1].id).ok, false);
   assert.equal(link.clicked, false);
+});
+
+test("content.js: repeated controls expose context and reject changed rows", () => {
+  const a = new El("button", {}, "Edit");
+  const b = new El("button", {}, "Edit");
+  const rowA = new El("li", {}, "Budget Edit", [a]);
+  const rowB = new El("li", {}, "Forecast Edit", [b]);
+  rowA.nodeType = rowB.nodeType = 1;
+  rowA.hasAttribute = rowB.hasAttribute = () => false;
+  rowA.childNodes = [{ nodeType: 3, data: "Budget Edit" }];
+  rowB.childNodes = [{ nodeType: 3, data: "Forecast Edit" }];
+  a.closest = () => rowA;
+  b.closest = () => rowB;
+  const dex = content.createDex(makeWin([rowA, rowB]));
+  assert.equal(dex.snapshot().nodes[0].context, undefined);
+  const nodes = dex.snapshot(true).nodes;
+  assert.equal(nodes[0].context, "Budget Edit");
+  assert.equal(nodes[1].context, "Forecast Edit");
+  rowA.childNodes[0].data = "Changed Edit";
+  assert.deepEqual(dex.click(nodes[0].id), { ok: false, error: "stale_node" });
+  assert.equal(a.clicked, false);
+});
+
+test("context runs on request, skips private text and rejects a new matching control", () => {
+  const a = new El("button", {}, "Edit");
+  const row = new El("li", {}, "Budget", [a]);
+  const win = makeWin([row]);
+  const dex = content.createDex(win);
+  let lookups = 0;
+  a.closest = () => { lookups++; return row; };
+  const text = data => ({ nodeType: 3, data });
+  function element(tag, content, attrs = {}) {
+    const node = new El(tag, attrs);
+    node.nodeType = 1;
+    node.hasAttribute = key => key in attrs;
+    node.childNodes = [text(content)];
+    return node;
+  }
+  row.nodeType = 1;
+  row.hasAttribute = () => false;
+  const hidden = element("span", "hidden");
+  const editable = element("div", "draft");
+  editable.isContentEditable = true;
+  row.childNodes = [text("Budget"), hidden, editable, element("textarea", "draft"),
+    element("span", "private", { "aria-hidden": "true" })];
+  win.getComputedStyle = el => ({ display: el === hidden ? "none" : "block" });
+  dex.snapshot();
+  assert.equal(lookups, 0);
+  const snap = dex.snapshot(true);
+  assert.equal(snap.nodes[0].context, "Budget");
+  assert.equal(dex.click(snap.nodes[0].id).ok, true);
+  a.clicked = false;
+  const b = new El("button", {}, "Edit");
+  b.closest = () => row;
+  row.children.push(b);
+  assert.equal(dex.click(snap.nodes[0].id).ok, false);
+  assert.equal(a.clicked, false);
 });

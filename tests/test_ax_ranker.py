@@ -119,3 +119,36 @@ def test_structural_references_do_not_fuzz_or_override_exact_names() -> None:
 def test_duplicate_literal_structural_names_are_ambiguous() -> None:
     nodes = [node("a", "First button"), node("b", "First button")]
     assert ax_ranker.best("First button", nodes) is None
+
+
+def test_contextual_repeated_controls_require_unique_match() -> None:
+    nodes = [
+        AxNode("1", "Edit", "button", context="Budget Edit"),
+        AxNode("2", "Edit", "button", context="Forecast Edit"),
+    ]
+    hit = ax_ranker.best("Edit next to Budget", nodes)
+    assert hit and hit.node.id == "1"
+    assert ax_ranker.best("Edit next to Missing", nodes) is None
+    nodes.append(AxNode("3", "Edit", "button", context="Budget Edit"))
+    assert ax_ranker.best("Edit next to Budget", nodes) is None
+
+
+def test_context_preserves_phrase_order_and_supports_roles() -> None:
+    nodes = [
+        AxNode("a", "Edit", "link", context="Annual Budget"),
+        AxNode("b", "Edit", "button", context="Annual Budget"),
+        AxNode("c", "Edit", "button", context="Budget Annual"),
+    ]
+    assert ax_ranker.best("Edit next to Annual Budget", nodes) is None
+    hit = ax_ranker.best("the edit button beside Annual Budget", nodes)
+    assert hit and hit.node.id == "b"
+    assert ax_ranker.best("Edit next to missing", nodes) is None
+
+
+def test_repeated_controls_embed_only_distinct_labels_and_keep_positions() -> None:
+    emb = StubEmbedder(synonyms={"change": "edit"})
+    nodes = [node(str(i), "Edit" if i % 2 == 0 else "Save") for i in range(500)]
+    ranked = ax_ranker.rank("change", nodes, emb)
+    assert emb.texts == ["change", "edit", "save"]
+    assert len(ranked) == 500
+    assert [r.node.id for r in ranked if r.accepted] == [str(i) for i in range(0, 500, 2)]

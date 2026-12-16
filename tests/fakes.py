@@ -134,7 +134,9 @@ class FakeBrowser:
         self._tick()
         return TabInfo(self._tab or 1, self.current_url)
 
-    async def snapshot(self, tab_id: int | None) -> list[AxNode]:
+    async def snapshot(
+        self, tab_id: int | None, *, context: bool = False
+    ) -> list[AxNode]:
         self.calls.append(("snapshot", tab_id))
         self._tick()
         self.snapshots_taken += 1

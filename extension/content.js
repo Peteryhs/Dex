@@ -136,7 +136,36 @@
       }
     }
 
-    function snapshot() {
+    // Limit both work and output; do not read editable or hidden content.
+    function contextOf(el, cache) {
+      const container = el.closest && el.closest("tr, li, article, [role=row], [role=listitem], [role=article]");
+      if (!container) return "";
+      if (cache && cache.has(container)) return cache.get(container);
+      const stack = [container], parts = [];
+      let visited = 0, length = 0;
+      while (stack.length && visited++ < 200 && length < MAX_NAME) {
+        const node = stack.pop();
+        if (node.nodeType === 3) {
+          const part = clean(node.data);
+          if (part) { parts.push(part); length += part.length + 1; }
+          continue;
+        }
+        if (node.nodeType !== 1) continue;
+        const tag = String(node.tagName || "").toLowerCase();
+        if (["input", "textarea", "select", "script", "style"].includes(tag) ||
+            node.isContentEditable || node.getAttribute("aria-hidden") === "true" ||
+            node.hasAttribute("hidden")) continue;
+        const style = win.getComputedStyle && win.getComputedStyle(node);
+        if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) continue;
+        const children = node.childNodes || [];
+        for (let i = Math.min(children.length, 200) - 1; i >= 0; i--) stack.push(children[i]);
+      }
+      const result = clean(parts.join(" "));
+      if (cache) cache.set(container, result);
+      return result;
+    }
+
+    function snapshot(withContext = false) {
       const found = [];
       collect(win.document, found);
       const vh = win.innerHeight || 0;
@@ -154,14 +183,18 @@
         if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
         return a.index - b.index;
       });
+      const contextCache = withContext ? new Map() : null;
       nodes.clear();
       const out = rows.slice(0, MAX_NODES).map(function (row, i) {
         const id = "n" + (i + 1);
-        nodes.set(id, { el: row.el, name: row.name, role: roleOf(row.el), href: row.el.getAttribute("href") });
+        const context = withContext && row.inViewport ? contextOf(row.el, contextCache) : "";
+        nodes.set(id, { el: row.el, name: row.name, role: roleOf(row.el), href: row.el.getAttribute("href"),
+          context: context, inViewport: row.inViewport });
         return {
           id: id,
           role: roleOf(row.el),
           name: row.name,
+          ...(context ? { context } : {}),
           tag: String(row.el.tagName || "").toLowerCase(),
           href: row.el.getAttribute("href") || "",
           inViewport: row.inViewport,
@@ -174,8 +207,31 @@
       const saved = nodes.get(String(id));
       const el = saved && saved.el;
       if (!el || el.isConnected === false || !visible(el) || nameOf(el) !== saved.name ||
-          roleOf(el) !== saved.role || el.getAttribute("href") !== saved.href) {
+          roleOf(el) !== saved.role || el.getAttribute("href") !== saved.href ||
+          (saved.context && contextOf(el) !== saved.context)) {
         return { ok: false, error: "stale_node" };
+      }
+      if (saved.context) {
+        // Reject when repeated controls appeared, disappeared, or changed since ranking.
+        const current = [];
+        collect(win.document, current);
+        const previous = new Map();
+        for (const item of nodes.values()) {
+          if (item.name === saved.name && item.inViewport) previous.set(item.el, item.context);
+        }
+        const seen = new Map();
+        const changed = current.some(candidate => {
+          if (nameOf(candidate) !== saved.name) return false;
+          const rect = visible(candidate);
+          if (!rect || rect.bottom <= 0 || rect.right <= 0 ||
+              rect.top >= win.innerHeight || rect.left >= win.innerWidth) return false;
+          const old = previous.get(candidate);
+          previous.delete(candidate);
+          return old !== contextOf(candidate, seen);
+        });
+        if (changed || previous.size) {
+          return { ok: false, error: "stale_node" };
+        }
       }
       if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
       el.click();

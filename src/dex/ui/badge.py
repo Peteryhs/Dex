@@ -89,6 +89,10 @@ class Badge:
             self._apply("awake", "Hey Dex  ·  listening", INFO)
         elif not awake and self.mode == "awake":
             self.stop_transient()
+        elif self.mode == "flash":
+            # Keep the mic state visible during the result, even if standby starts early.
+            self.dot.configure(text="●  Listening  ·" if awake else "●")
+            self._place()
 
     def set_listening(self, locked: bool) -> None:
         self._apply("listening", LISTENING_LOCKED if locked else LISTENING_HOLD, FAIL)
@@ -100,7 +104,8 @@ class Badge:
         """Show a line for `ms` (one-shot timer), then go back to recording or disappear."""
         limit = 240 if level == OK else FLASH_MAX_CHARS
         color = level if level in (OK, WARN, FAIL, INFO) else INFO
-        self._apply("flash", truncate(text, limit), color)
+        dot = "●  Listening  ·" if self._awake else "●"
+        self._apply("flash", truncate(text, limit), color, dot=dot)
         self._job = self.window.after(ms, self._flash_done)
 
     def _flash_done(self) -> None:

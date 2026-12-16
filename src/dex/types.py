@@ -105,6 +105,7 @@ class AxNode(_Dictable):
     role: str = ""
     in_viewport: bool = True
     index: int = 0
+    context: str = ""
 
 
 @dataclass
@@ -126,6 +127,7 @@ class ProcResult(_Dictable):
     ok: bool
     detail: str = ""
     killed: int = 0
+    previous_level: int | None = None
 
 
 @dataclass
@@ -250,6 +252,8 @@ class StepResult(_Dictable):
     detail: str = ""
     warning: str = ""
     choice: Choice | None = None
+    previous_level: int | None = None
+    ambiguous_click: bool = False
 
 
 @dataclass

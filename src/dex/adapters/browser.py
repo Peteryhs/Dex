@@ -383,8 +383,12 @@ class ZenBrowser:
             return await self._rpc_open(url, container_id)
         return self._cli_open(url, f"extension never connected{ctx_note}")
 
-    async def snapshot(self, tab_id: int | None) -> list[AxNode]:
+    async def snapshot(
+        self, tab_id: int | None, *, context: bool = False
+    ) -> list[AxNode]:
         params: dict[str, Any] = {} if tab_id is None else {"tabId": tab_id}
+        if context:
+            params["context"] = True
         try:
             res = await self.bridge.call("page.snapshot", params, timeout=10.0)
         except BridgeError:
@@ -398,6 +402,7 @@ class ZenBrowser:
                     role=str(n.get("role", "")),
                     in_viewport=bool(n.get("inViewport", True)),
                     index=i,
+                    context=str(n.get("context", "")),
                 )
             )
         return nodes

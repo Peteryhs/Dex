@@ -19,9 +19,19 @@ uv run dex voice test
 For the optional speaker filter, use `uv run dex voice setup --speaker` in place of the
 setup command above, then run `uv run dex voice enroll`. Read each of the four prompts
 after pressing Enter. Use your normal voice and the microphone you'll use day to day.
-The last successful enrollment replaces the previous one.
+Enrollment tests two keyword search settings on the three “Hey Dex” prompts and
+checks for accidental activation on the remaining sentence. It saves the setting
+that detects the most wake prompts without triggering on that sentence. A failed
+enrollment leaves your previous profile in place. If the result is only one out of
+three, try a quieter room and repeat enrollment.
 
-The test listens once and prints text without running any action. Use the default
+**Upgrading from the first Hey Dex build?** Existing profiles still work with their
+original search setting. Pause Hey Dex, run `uv run dex voice enroll` again to calibrate
+the wake detector, then restart. Calibration applies when speaker-only mode is enabled.
+
+The test prints text without running any action. With the listener paused, test again
+after setting `speaker_only = true` to check your profile. If a phrase fails, the test
+reports which step failed, including the similarity score for a speaker mismatch. Use the default
 microphone and allow desktop microphone access in Windows. The audio input must support
 16 kHz, mono, 16-bit PCM. Linux also needs PortAudio. The Windows x64 Python 3.12
 environment is the primary target. Availability of audio wheels varies on other platforms.
@@ -52,8 +62,9 @@ local extension to pick up the page targeting changes.
   `follow_up_s` seconds (1–120). Set `continuous = false` for one action per wake.
   Use explicit commands such as “open Spotify”. Bare names are ignored.
 - **“Stop listening”**, **“go to sleep”**, **“cancel”** or the palette hotkey during
-  a conversation returns to wake detection. A failed action or confirmation also
-  ends the conversation. Actions already running can finish.
+  a conversation returns to wake detection. A confirmation or failed action normally
+  ends the conversation. If a single click matches several visible controls, Dex
+  waits for a fresh, explicit click command during the follow-up window. Actions already running can finish.
 - **Pause Hey Dex** in the tray releases the microphone until you resume or restart.
   Set `wake_enabled = false` and restart for a persistent opt-out. A visible palette,
   workflow recording or manual Hex dictation suppresses hands-free commands.
@@ -72,13 +83,28 @@ local extension to pick up the page targeting changes.
 | “Click the second Save button” | Chooses the second visible button with that label in accessibility order. |
 | “Click the last link” | Targets the last visible named link in the current snapshot. |
 | “Lower the brightness by ten” → “again” → “turn it up by five” | Keeps the adjustment tied to brightness. |
+| “Click the Edit button next to Budget” | Matches the button and visible text in the same browser row, list item or article. |
+| “Set the volume to twenty and brightness to half” | Sets volume to 20% and brightness to 50%. |
+| “Make the screen a little dimmer” | Lowers brightness by five percentage points. |
+| “Set volume to thirty” → “actually make it twenty” → “what's it at now?” → “put it back” | Reads 20%, then restores 30% if Windows supplied the previous level. |
+| “Same for brightness” → “a little higher” | Copies the last volume setting or adjustment to brightness, then raises brightness by five points. |
+| “What time is it?” or “What day is it?” | Displays local time or date on the badge. |
 | “Find on page”, “print”, “save as” | Sends the corresponding shortcut to the foreground window. |
 
 The palette and manual dictation share the deterministic command grammar. Conversational
-level adjustments such as “another five” are specific to a hands-free session. Dex only
-repeats a previous relative adjustment, never an arbitrary action. Page and desktop controls
+level adjustments such as “another five” are specific to a hands-free session. “Again” only repeats
+a relative volume or brightness adjustment. “Undo that” and “put it back” restore
+one previous hardware reading after a single successful level change. A read-back of
+the same setting preserves undo. Changing tasks, ending the session or using undo
+clears it. A spoken undo without a saved level will never send Ctrl+Z to another app. Page and desktop controls
 are read on demand through the extension and Windows UI Automation. There is no screenshot
 polling. Some apps expose incomplete accessibility labels.
+
+For a page with repeated Edit buttons, say “click Edit”. If Dex reports multiple
+matches, say “click the second Edit button” or “click Edit next to Budget”. The latter
+requires the updated extension. It checks nearby visible text on demand and rejects
+ambiguous or changed rows. Context is limited to 200 characters and 200 visited nodes
+per container. Desktop controls support positions and labels. Row context is browser-only.
 
 ## Storage, accuracy and power
 
@@ -88,7 +114,7 @@ and Zipformer Small transducer use about 124 MiB of downloads and 32 MiB install
 The optional CAMPPlus speaker model adds about 28 MiB. The listener runs locally without
 a generative language model or a speech service. Individual actions can still go online.
 
-- Dex buffers audio in memory. Enrollment saves a numerical voice profile in
+- Dex buffers audio in memory. Enrollment saves a numerical voice profile and keyword search setting in
   `<data>/voice/speaker.json` (normally `%LOCALAPPDATA%\dex\voice\speaker.json`).
   Treat that file as personal data. Executed transcripts and results use Dex's existing
   local command history. Wake-only and rejected audio are not added to that history.
@@ -113,7 +139,8 @@ uv run pytest -q
 node --test tests/extension/
 ```
 
-The benchmark compares the original full-row lookup with the cached labels and ID lookup
+The [scenario report](SCENARIOS.md) covers voice, idle work and screen targeting.
+The URL benchmark compares the original full-row lookup with the cached labels and ID lookup
 on 5,000 synthetic history rows. It checks the ranked IDs for all 30 queries and reports
 warm latency, first-call Python allocation peak and retained allocations. These figures
 measure one lookup path. For device-level power comparisons, record idle CPU, wakeups and

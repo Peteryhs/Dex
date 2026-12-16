@@ -24,12 +24,56 @@ log = logging.getLogger("dex.handsfree")
 FRAME_MS = 30
 FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
 BLOCK = 4  # 120 ms per audio callback
-_END = {"stop listening", "go to sleep", "cancel", "that's all", "that is all", "never mind"}
-_LEVEL = re.compile(r"(make that|set it to|actually|another|up|down) (\d{1,3})\s*%?")
+_END = {
+    "stop listening",
+    "go to sleep",
+    "cancel",
+    "that's all",
+    "that is all",
+    "never mind",
+    "nevermind",
+    "i'm done",
+    "i am done",
+    "that's it",
+    "that is it",
+    "thanks dex",
+    "thank you dex",
+}
+_RESTORE = {"undo", "undo that", "undo it", "put it back", "put that back", "restore it"}
+_LEVEL = re.compile(
+    r"(?:actually[ ,]+|no[ ,]+)?(make (?:that|it)|set (?:it|that) to|actually|another|up|down)"
+    r" (\d{1,3}\s*%?|half|maximum|minimum)"
+)
+_STEP = re.compile(r"(?:(a little|a bit|\d{1,3}\s*%?) )?(higher|lower|more|less)")
+_QUERY = re.compile(r"(?:what(?:'s| is) it(?: (?:at|set to))?(?: now)?|check (?:it|that))")
+_SAME = re.compile(r"(?:do )?(?:the )?same (?:for|with) (?:the )?(volume|brightness)")
+
+
+# Common spellings from the bundled English transducer. Only correct whole names
+# in launch requests. Dictation, searches, file names and click labels stay literal.
+_APP_NAMES = {
+    "spottify": "spotify",
+    "spot if i": "spotify",
+    "note pad": "notepad",
+    "noteped": "notepad",
+    "note pedd": "notepad",
+    "note pair": "notepad",
+    "you tube": "youtube",
+}
+
+
+def _spoken_apps(text: str) -> str:
+    launch = re.fullmatch(r"(open|launch|start) (.+)", text)
+    if not launch:
+        return text
+    names = re.split(r" and |, ", launch[2])
+    if not all(name in _APP_NAMES or name in _APP_NAMES.values() for name in names):
+        return text
+    return launch[1] + " " + " and ".join(_APP_NAMES.get(n, n) for n in names)
 
 
 def follow_up(text: str, last: Step | None) -> str:
-    """Only repeat reversible level adjustments, never arbitrary prior commands."""
+    """Bind short corrections to just the last volume or brightness command."""
     if not last or last.kind != StepKind.SYSTEM:
         return text
     level, _, operation = last.action.partition("_")
@@ -37,16 +81,37 @@ def follow_up(text: str, last: Step | None) -> str:
         return text
     if text.startswith(("turn it up", "turn it down")):
         return text.replace("turn it", level, 1)
-    if text in ("again", "a little more", "a bit more") and operation == "step":
-        amount = abs(last.value) if text == "again" else 5
-        return f"{level} {'up' if last.value > 0 else 'down'} {amount}"
-    if match := _LEVEL.fullmatch(re.sub(r" per\s*cent$", "%", number_fold(text))):
+    if _QUERY.fullmatch(text):
+        return f"check {level}"
+    if m := re.fullmatch(r"(?:and|what about|how about) (?:the )?(brightness|volume)", text):
+        return f"check {m[1]}"
+    if m := _SAME.fullmatch(text):
+        if operation == "set":
+            return f"set {m[1]} to {last.value}"
+        level = m[1]
+        if operation == "get":
+            return f"check {level}"
+        text = "again"
+    if text == "again" and operation == "step":
+        return f"{level} {'up' if last.value > 0 else 'down'} {abs(last.value)}"
+    numeric = re.sub(r" per\s*cent$", "%", number_fold(text))
+    if m := _STEP.fullmatch(numeric):
+        amount, direction = m.groups()
+        up = direction in ("higher", "more")
+        if direction in ("more", "less") and operation == "step" and last.value < 0:
+            up = not up
+        if not amount or amount.startswith("a "):
+            amount = "5"
+        return f"{level} {'up' if up else 'down'} {amount}"
+    if match := _LEVEL.fullmatch(numeric):
         mode, n = match.groups()
         if mode == "another":
             if operation != "step":
                 return text
             mode = "up" if last.value > 0 else "down"
         if mode in ("up", "down"):
+            if not n[0].isdigit():
+                return text
             return f"{level} {mode} {n}"
         return f"set {level} to {n}"
     return text
@@ -63,6 +128,7 @@ class Conversation:
         self.config, self.run, self.state, self.clock = config, run, state, clock
         self.deadline = 0.0
         self.last: Step | None = None
+        self.restore: str | None = None
 
     @property
     def awake(self) -> bool:
@@ -71,6 +137,7 @@ class Conversation:
     def sleep(self) -> None:
         if self.awake:
             self.last = None
+            self.restore = None
             self.deadline = 0
             self.state("armed")
 
@@ -80,29 +147,53 @@ class Conversation:
 
     def accept(self, transcript: str) -> None:
         """Called only for verified speech, including an empty standalone wake."""
-        text = normalize(transcript).casefold()
+        text = normalize(transcript).casefold().replace("’", "'")
         if text in _END:
             self.sleep()
             return
-        if not self.awake:
-            self.deadline = self.clock() + self.config.follow_up_s
-            self.state("listening")
         if not text:
+            if not self.awake:
+                self.deadline = self.clock() + self.config.follow_up_s
+                self.state("listening")
             return
         text = re.sub(r"^opened (?=\w)", "open ", text)
         text = re.sub(
             r"^turned (?=(?:the |my )?(?:volume|brightness|screen|up|down))", "turn ", text
         )
-        text = re.sub(r"^what is my battery a level$", "what is my battery level", text)
-        command = follow_up(text, self.last)
+        text = _spoken_apps(text)
+        text = re.sub(r"^what is my battery a ?level$", "what is my battery level", text)
+        text = re.sub(r"^(what(?:'s| is) the date) to day$", r"\1 today", text)
+        restoring = text in _RESTORE
+        if restoring and not self.restore:
+            # Never let an ambiguous voice undo fall through to Ctrl+Z in an unrelated app.
+            if self.awake:
+                self.state("nothing_to_restore")
+            return
+        command = self.restore if restoring and self.restore else follow_up(text, self.last)
         # Ambient conversation must not become an implicit app launch or web search.
         clauses = split(command, lambda t: parse_whole_clause(t) is not None)
         if not clauses or not all(
             starts_with_verb(c) or parse_whole_clause(c) or workflow_words(c) for c in clauses
         ):
-            self.state("unrecognized")
+            if self.awake:
+                self.state("unrecognized")
             return
+        # An incidental “hey decks of cards” must not enable subsequent ambient commands.
+        if not self.awake:
+            self.deadline = self.clock() + self.config.follow_up_s
+            self.state("listening")
         result = self.run(command)
+        if (
+            result is not None
+            and self.config.continuous
+            and len(result.plan.steps) == 1
+            and len(result.results) == 1
+            and result.results[0].ambiguous_click
+        ):
+            # Require a new explicit click. Never replay a prefix or hold stale element IDs.
+            self.restore = self.last = None
+            self.deadline = self.clock() + self.config.follow_up_s
+            return
         if (
             result is None
             or not result.ok
@@ -113,7 +204,30 @@ class Conversation:
         ):
             self.sleep()
             return
-        self.last = result.plan.steps[-1]
+        step = result.plan.steps[-1]
+        level, _, operation = step.action.partition("_")
+        # A read-back of the same level keeps the previous change available for undo.
+        reading = (
+            self.last is not None
+            and len(result.plan.steps) == 1
+            and step.kind == StepKind.SYSTEM
+            and operation == "get"
+            and self.last.action.startswith(level + "_")
+        )
+        if not reading:
+            self.last = step
+            self.restore = None
+            if (
+                not restoring
+                and len(result.plan.steps) == 1
+                and len(result.results) == 1
+                and step.kind == StepKind.SYSTEM
+                and level in ("volume", "brightness")
+                and operation in ("step", "set")
+            ):
+                before = result.results[0].previous_level
+                if before is not None and 0 <= before <= 100:
+                    self.restore = f"set {level} to {before}"
         self.deadline = self.clock() + self.config.follow_up_s
 
 
@@ -221,7 +335,7 @@ class HandsFree:
         self.interrupt()
 
     def _state(self, status: str) -> None:
-        if status != "unrecognized":
+        if status not in ("unrecognized", "nothing_to_restore"):
             self.status = status
         self.notify(status)
 

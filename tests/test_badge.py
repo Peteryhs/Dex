@@ -133,3 +133,12 @@ def test_wake_cue_returns_after_flash_and_hides_on_timeout(badge: Badge) -> None
     assert badge.mode == "awake"
     badge.set_awake(False)
     assert not badge.visible
+
+
+def test_short_session_clears_listening_cue_during_result(badge: Badge) -> None:
+    badge.set_awake(True)
+    badge.flash("volume 25%", "ok", 5000)
+    assert "Listening" in badge.dot.cget("text")
+    badge.set_awake(False)
+    assert "Listening" not in badge.dot.cget("text")
+    assert badge.text() == "volume 25%"

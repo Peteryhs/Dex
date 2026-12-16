@@ -31,8 +31,54 @@ def _paths(root: Path, prefix: str) -> dict[str, str]:
     return {k: str(v) for k, v in paths.items()}
 
 
+def _spotter(root: Path, paths: int) -> Any:
+    import sherpa_onnx as sherpa
+
+    return sherpa.KeywordSpotter(
+        **_paths(root, "kws"),
+        keywords_file=str(KEYWORDS),
+        num_threads=1,
+        max_active_paths=paths,
+        keywords_score=3.5,
+        keywords_threshold=0.035,
+    )
+
+
+def _detect(spotter: Any, pcm: bytes) -> bool:
+    # The segmenter already captured trailing silence. For long utterances only
+    # inspect the first two seconds. There is no reason to decode a padded tail.
+    stream = spotter.create_stream()
+    stream.accept_waveform(RATE, _audio(pcm[: 4 * RATE]))
+    stream.input_finished()
+    while spotter.is_ready(stream):
+        spotter.decode_stream(stream)
+        if spotter.get_result(stream):
+            return True
+    return False
+
+
+def calibrate_wake(root: Path, samples: list[tuple[bytes, bool]]) -> tuple[int, int]:
+    """Prefer the smallest search that detects the most wake prompts without false hits."""
+    best, hits = 2, 0
+    for paths in (2, 4):
+        spotter = _spotter(root, paths)
+        matches = 0
+        for pcm, wake in samples:
+            if _detect(spotter, pcm):
+                if not wake:
+                    break
+                matches += 1
+        else:
+            if matches > hits:
+                best, hits = paths, matches
+        del spotter
+    if not hits:
+        raise ValueError("Couldn't distinguish Hey Dex from other speech. Try a quieter room.")
+    return best, hits
+
+
 class Speaker:
-    """CAMPPlus voice embeddings. A convenience filter, not replay protection."""
+    """CAMPPlus voice embeddings for local speaker filtering."""
 
     def __init__(self, root: Path) -> None:
         import sherpa_onnx as sherpa
@@ -58,7 +104,7 @@ class Speaker:
             raise ValueError("Invalid voice sample")
         return vector / norm
 
-    def enroll(self, samples: list[bytes]) -> None:
+    def enroll(self, samples: list[bytes], *, wake_paths: int = 2) -> None:
         import numpy as np
 
         if len(samples) < 3:
@@ -70,7 +116,11 @@ class Speaker:
         center /= np.linalg.norm(center)
         # Restrictive permissions on POSIX, inherited per-user ACL on Windows.
         with tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", delete=False) as out:
-            json.dump({"version": 1, "center": center.tolist()}, out, allow_nan=False)
+            json.dump(
+                {"version": 1, "center": center.tolist(), "wake_paths": wake_paths},
+                out,
+                allow_nan=False,
+            )
         os.replace(out.name, self.path)
 
     def load(self) -> Any:
@@ -78,6 +128,11 @@ class Speaker:
 
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+            # Profiles created before calibration used the four-path search.
+            paths = data.get("wake_paths", 4) if isinstance(data, dict) else None
+            if type(paths) is not int or paths not in (2, 4):
+                raise ValueError("Invalid keyword search setting")
+            self.wake_paths = paths
             center = np.array(data["center"], dtype=float)
             if (
                 data["version"] == 1
@@ -92,36 +147,22 @@ class Speaker:
 
 class OfflineVoice:
     def __init__(self, root: Path, speaker_only: bool, threshold: float) -> None:
-        paths = _paths(root, "kws")
         self.asr_paths = _paths(root, "asr")
-        import sherpa_onnx as sherpa
-
         self.speaker = Speaker(root) if speaker_only else None
         self.center = self.speaker.load() if self.speaker else None
         self.threshold = threshold
-        self.kws = sherpa.KeywordSpotter(
-            **paths,
-            keywords_file=str(KEYWORDS),
-            num_threads=1,
-            keywords_score=3.5,
-            keywords_threshold=0.035,
-        )
+        self.kws = _spotter(root, self.speaker.wake_paths if self.speaker else 2)
         self.asr: Any = None
+        self.diagnostic = ""
 
     def _wake(self, pcm: bytes) -> bool:
-        # Only inspect the beginning of an utterance. Flush the streaming encoder.
-        stream = self.kws.create_stream()
-        stream.accept_waveform(RATE, _audio(pcm[: 4 * RATE] + bytes(RATE)))
-        stream.input_finished()
-        while self.kws.is_ready(stream):
-            self.kws.decode_stream(stream)
-            if self.kws.get_result(stream):
-                return True
-        return False
+        return _detect(self.kws, pcm)
 
     def recognize(self, pcm: bytes, awake: bool) -> str | None:
         """None = ignore, empty = wake only, otherwise a verified command."""
+        self.diagnostic = ""
         if not awake and not self._wake(pcm):
+            self.diagnostic = "No wake detected. Start the sentence with Hey Dex."
             return None
         if self.speaker:
             # Fail closed if the profile was removed during a session.
@@ -130,8 +171,14 @@ class OfflineVoice:
             try:
                 vector = self.speaker.embedding(pcm)
             except ValueError:
+                self.diagnostic = "Too little clear speech to check the speaker."
                 return None
-            if float(vector @ self.center) < self.threshold:
+            score = float(vector @ self.center)
+            if not score >= self.threshold:
+                self.diagnostic = (
+                    f"Speaker match {score:.2f} below {self.threshold:.2f}. "
+                    "Try a longer command or repeat enrollment with this microphone."
+                )
                 return None
         if self.asr is None:
             import sherpa_onnx as sherpa
@@ -143,7 +190,10 @@ class OfflineVoice:
         text = " ".join(stream.result.text.casefold().split())
         if match := _PREFIX.match(text):
             return text[match.end() :]
-        return text if awake and text else None
+        if not awake:
+            self.diagnostic = "Keyword detected, but the transcript did not start with Hey Dex."
+            return None
+        return text or None
 
     def release(self) -> None:
         self.asr = None

@@ -147,6 +147,7 @@ class Daemon:
         self._stop: asyncio.Event | None = None
         self._run_lock: asyncio.Lock | None = None
         self._sync_lock = threading.Lock()
+        self._next_sync_probe = 0.0
         self.started_at = time.time()
         self.voice = VoiceSession(
             self.hex,
@@ -336,20 +337,32 @@ class Daemon:
 
     # ---- sync
     def kick_sync(self, force: bool = False) -> None:
-        if not force and not zen_discovery.is_stale(self.db, self.config):
-            return
         if not self._sync_lock.acquire(blocking=False):
+            return
+        now = time.monotonic()
+        if not force and now < self._next_sync_probe:
+            self._sync_lock.release()
             return
 
         def work() -> None:
             try:
-                zen_discovery.sync(self.db, self.config)
+                cooldown = max(0.0, self.config.history.min_sync_interval_s)
+                # Bound probes even on machines with no browser profile. An explicit
+                # sync always bypasses this short debounce.
+                self._next_sync_probe = now + min(10.0, cooldown)
+                if force or zen_discovery.is_stale(self.db, self.config):
+                    if zen_discovery.sync(self.db, self.config):
+                        self._next_sync_probe = now + cooldown
             except Exception:
                 log.exception("history sync failed")
             finally:
                 self._sync_lock.release()
 
-        threading.Thread(target=work, name="dex-sync", daemon=True).start()
+        try:
+            threading.Thread(target=work, name="dex-sync", daemon=True).start()
+        except Exception:
+            self._sync_lock.release()
+            raise
 
     # ---- lifecycle
     def request_stop(self) -> None:
@@ -651,7 +664,9 @@ class Daemon:
             return
 
         def update() -> None:
-            if state == "unrecognized":
+            if state == "nothing_to_restore":
+                badge.flash("No recent volume or brightness change to undo", "warn", 2000)
+            elif state == "unrecognized":
                 badge.flash("Try a command like “open browser”", "warn", 1600)
             else:
                 badge.set_awake(state == "listening")

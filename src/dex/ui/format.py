@@ -88,7 +88,7 @@ def describe(step: Step) -> str:
             return "lock the screen"
         if step.action == "storage":
             return "check storage" + (f" on {step.name}:" if step.name else "")
-        if step.action in ("battery", "memory", "cpu", "uptime", "system_status"):
+        if step.action in ("battery", "memory", "cpu", "uptime", "system_status", "time", "date"):
             label = "CPU" if step.action == "cpu" else step.action.replace("_", " ")
             return f"check {label}"
         if step.action in ("mute", "unmute"):

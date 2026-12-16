@@ -152,7 +152,8 @@
       const tabId = await resolveTabId(params);
       await waitComplete(tabId);
       await injectContent(tabId);
-      const snap = await runInTab(tabId, "window.__dex.snapshot()");
+      const code = params && params.context === true ? "window.__dex.snapshot(true)" : "window.__dex.snapshot()";
+      const snap = await runInTab(tabId, code);
       if (!snap) throw new HandlerError("script_failed", "empty snapshot");
       return snap;
     }

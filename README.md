@@ -28,6 +28,7 @@ local speaker enrollment and follow-up commands. Try “Hey Dex, lower the brigh
 by ten”, then “another five”. Say “stop listening” to return to standby.
 
 Try **put Spotify and Notepad side by side**, **open Spotify and Calculator**, or
-**click the second Save button**. Dex uses accessible control labels on demand.
+**click the Edit button next to Budget**. Dex reads accessible control labels on demand.
+See the [tested scenarios and measurements](docs/SCENARIOS.md).
 
 Tests: `uv run pytest -q` and `node --test tests/extension/`.

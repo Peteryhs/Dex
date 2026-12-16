@@ -24,6 +24,7 @@ _REFERENCE = re.compile(
     r"(?:(.+?) )?(button|link|checkbox|tab|menu item|text box)$",
     re.I,
 )
+_CONTEXT = re.compile(r"^(.+?)\s+(?:next to|beside|in|for)\s+(.+)$", re.I)
 _ORDINAL = {"first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4, "last": -1}
 _ROLES = {"menu item": "menuitem", "text box": "textbox"}
 _ROLE_PRIORITY = {"link": 0, "button": 0}
@@ -44,12 +45,40 @@ def is_reference(query: str) -> bool:
     return _REFERENCE.fullmatch(query.strip()) is not None
 
 
+def is_contextual(query: str) -> bool:
+    return _CONTEXT.fullmatch(query.strip()) is not None
+
+
 def fold(text: str) -> str:
     return number_fold(text).casefold()
 
 
 def tokens(text: str) -> list[str]:
     return _TOKEN.findall(fold(text))
+
+
+def ambiguous_click(query: str, nodes: list[AxNode]) -> bool:
+    """A plain click needs a unique visible target. Ordinals supply their own choice."""
+    if is_contextual(query):
+        return False
+    label, role = query, ""
+    if match := _REFERENCE.fullmatch(query.strip()):
+        ordinal, name, role = match.groups()
+        if ordinal:
+            return False
+        role = _ROLES.get(role.casefold(), role.casefold())
+        label = name or ""
+    wanted = tokens(label)
+    found = False
+    for node in nodes:
+        if not node.in_viewport or (role and node.role.casefold() != role):
+            continue
+        if wanted and tokens(node.name) != wanted:
+            continue
+        if found:
+            return True
+        found = True
+    return False
 
 
 def _competition_ranks(values: list[float]) -> list[int]:
@@ -60,18 +89,47 @@ def _competition_ranks(values: list[float]) -> list[int]:
     return [ranks[v] for v in values]
 
 
+def _selection(nodes: list[AxNode], chosen: AxNode | None) -> list[Ranked]:
+    rows = [Ranked(n, 0.0, 0.0, 0.0, True) for n in nodes if n is not chosen]
+    if chosen is not None:
+        rows.insert(0, Ranked(chosen, 1.0, 100.0, 1.0, True, accepted=True))
+    return rows
+
+
 def rank(query: str, nodes: list[AxNode], embedder: Embedder | None = None) -> list[Ranked]:
     if not nodes:
         return []
-    # An exact accessible name takes precedence over interpreting its words as
-    # structural instructions (a control can literally be named "First button").
+    # Prefer a literal label over interpreting its words as instructions.
+    contextual = _CONTEXT.fullmatch(query.strip())
     reference = _REFERENCE.fullmatch(query.strip())
     exact_count = 0
-    if reference:
+    if reference or contextual:
         normalized_query = fold(query).strip()
         exact_count = sum(fold(n.name).strip() == normalized_query for n in nodes)
         if exact_count > 1:
             return [Ranked(n, 0.0, 0.0, 0.0, True) for n in nodes]
+    if contextual and not exact_count:
+        label, context = contextual.groups()
+        label = label.casefold().removeprefix("the ")
+        role = ""
+        if ref := _REFERENCE.fullmatch(label):
+            ordinal, name, role = ref.groups()
+            if ordinal:
+                return []
+            role = _ROLES.get(role, role)
+            label = name or ""
+        label_tokens = tokens(label)
+        phrase = " ".join(tokens(context.casefold().removeprefix("the ")))
+        candidates = [
+            n
+            for n in nodes
+            if n.in_viewport
+            and (not role or n.role.casefold() == role)
+            and (not label_tokens or tokens(n.name) == label_tokens)
+            and phrase
+            and f" {phrase} " in " " + " ".join(tokens(n.context)) + " "
+        ]
+        return _selection(nodes, candidates[0] if len(candidates) == 1 else None)
     if reference and not exact_count:
         ordinal, label, role = reference.groups()
         role = _ROLES.get(role.casefold(), role.casefold())
@@ -87,23 +145,13 @@ def rank(query: str, nodes: list[AxNode], embedder: Embedder | None = None) -> l
                 chosen = candidates[index]
         elif len(candidates) == 1:
             chosen = candidates[0]
-        return [
-            Ranked(
-                n,
-                1.0 if n is chosen else 0.0,
-                100.0 if n is chosen else 0.0,
-                1.0 if n is chosen else 0.0,
-                True,
-                accepted=n is chosen,
-            )
-            for n in ([chosen] if chosen else []) + [n for n in nodes if n is not chosen]
-        ]
+        return _selection(nodes, chosen)
     qtokens = tokens(query)
     q = " ".join(qtokens)
     qnums = [t for t in qtokens if t.isdigit()]
     rows: list[Ranked] = []
-    for node in nodes:
-        name = " ".join(tokens(node.name))
+    names = [" ".join(tokens(n.name)) for n in nodes]
+    for node, name in zip(nodes, names, strict=True):
         ntokens = set(name.split())
         digit_ok = all(n in ntokens for n in qnums)
         lexical = float(fuzz.WRatio(q, name)) if name else 0.0
@@ -116,12 +164,17 @@ def rank(query: str, nodes: list[AxNode], embedder: Embedder | None = None) -> l
     cov_ranks = _competition_ranks([r.coverage for r in rows])
     cos_ranks: list[int] | None = None
 
-    if embedder is not None and _ambiguous(rows):
-        vecs = embedder.embed([q] + [" ".join(tokens(r.node.name)) for r in rows])
-        for k, r in enumerate(rows, start=1):
-            r.cosine = float(
-                sum(float(a) * float(b) for a, b in zip(vecs[0], vecs[k], strict=True))
-            )
+    if embedder is not None and _ambiguous(rows, names):
+        # A table can repeat the same five actions in hundreds of rows.
+        # Embed each label once, preserving every original control and its rank.
+        unique = list(dict.fromkeys(names))
+        vecs = embedder.embed([q, *unique])
+        similarity = {
+            name: sum(float(a) * float(b) for a, b in zip(vecs[0], vecs[k], strict=True))
+            for k, name in enumerate(unique, start=1)
+        }
+        for row, name in zip(rows, names, strict=True):
+            row.cosine = similarity[name]
         cos_ranks = _competition_ranks([r.cosine or 0.0 for r in rows])
 
     for i, r in enumerate(rows):
@@ -144,8 +197,8 @@ def rank(query: str, nodes: list[AxNode], embedder: Embedder | None = None) -> l
     return [rows[i] for i in order]
 
 
-def _ambiguous(rows: list[Ranked]) -> bool:
-    lex = sorted({(r.lexical, " ".join(tokens(r.node.name))) for r in rows}, reverse=True)
+def _ambiguous(rows: list[Ranked], names: list[str]) -> bool:
+    lex = sorted({(r.lexical, name) for r, name in zip(rows, names, strict=True)}, reverse=True)
     if not lex:
         return False
     top = lex[0][0]
