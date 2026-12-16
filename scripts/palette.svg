@@ -1,67 +1,95 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 336 48" width="336" height="48">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 48" width="480" height="48">
   <!-- Render to src/dex/assets/palette-{32,48}.png at heights 32 and 48. -->
   <defs>
     <linearGradient id="azure" x2=".85" y2="1">
-      <stop stop-color="#37dcff"/><stop offset=".52" stop-color="#2678ff"/><stop offset="1" stop-color="#3535ce"/>
+      <stop stop-color="#7be3ff"/><stop offset=".52" stop-color="#64a8ff"/><stop offset="1" stop-color="#2957cc"/>
     </linearGradient>
-    <linearGradient id="indigo" x1=".1" y1="1" x2=".8" y2="0">
-      <stop stop-color="#3346da"/><stop offset=".55" stop-color="#7654f6"/><stop offset="1" stop-color="#c499ff"/>
+    <linearGradient id="cobalt" x1=".1" y1="1" x2=".85" y2="0">
+      <stop stop-color="#2448b8"/><stop offset=".55" stop-color="#4e82f5"/><stop offset="1" stop-color="#9cc6ff"/>
     </linearGradient>
-    <linearGradient id="aqua" x2=".85" y2="1">
-      <stop stop-color="#92ffff"/><stop offset="1" stop-color="#148dff"/>
+    <linearGradient id="ice" x2=".85" y2="1">
+      <stop stop-color="#bdf2ff"/><stop offset="1" stop-color="#4396ff"/>
     </linearGradient>
     <linearGradient id="mint" x2=".75" y2="1">
-      <stop stop-color="#51f7c1"/><stop offset=".6" stop-color="#13c98f"/><stop offset="1" stop-color="#008764"/>
+      <stop stop-color="#7af5cf"/><stop offset=".6" stop-color="#34cfa0"/><stop offset="1" stop-color="#0d8a68"/>
     </linearGradient>
     <linearGradient id="sun" x2=".5" y2="1">
-      <stop stop-color="#ffdf41"/><stop offset="1" stop-color="#ff750f"/>
+      <stop stop-color="#ffe680"/><stop offset="1" stop-color="#f59e3d"/>
     </linearGradient>
-    <linearGradient id="pink" x2=".7" y2="1">
-      <stop stop-color="#ff8bad"/><stop offset="1" stop-color="#e12b68"/>
+    <linearGradient id="coral" x2=".7" y2="1">
+      <stop stop-color="#ff99a8"/><stop offset="1" stop-color="#d94f70"/>
+    </linearGradient>
+    <linearGradient id="slate" x2=".8" y2="1">
+      <stop stop-color="#a8beea"/><stop offset="1" stop-color="#5a77ad"/>
     </linearGradient>
   </defs>
-  <!-- Folded D -->
-  <path fill="url(#indigo)" d="M6 8Q6 4 10 4H23A20 20 0 1 1 23 44H10Q6 44 6 40L17 34H23A10 10 0 1 0 23 14H17Z"/>
+  <!-- 0: Dex Folded D -->
+  <path fill="url(#cobalt)" d="M6 8Q6 4 10 4H23A20 20 0 1 1 23 44H10Q6 44 6 40L17 34H23A10 10 0 1 0 23 14H17Z"/>
   <path fill="url(#azure)" d="M6 8Q6 4 10 4H23Q34 4 40 14Q34 9 24 13L6 25Z"/>
-  <path fill="url(#aqua)" d="M6 9L17 16V31L6 39Z"/>
+  <path fill="url(#ice)" d="M6 9L17 16V31L6 39Z"/>
   <path fill="url(#azure)" d="M6 24L30 43Q27 44 23 44H10Q6 44 6 40Z"/>
-  <!-- Activity -->
+  <!-- 1: System / Activity -->
   <g transform="translate(48)">
-    <path fill="url(#indigo)" d="M20 31H28L30 40H18Z"/>
-    <rect x="12" y="39" width="24" height="4" rx="2" fill="#7565ed"/>
-    <rect x="2" y="5" width="44" height="31" rx="6" fill="url(#indigo)"/>
-    <path fill="#fff" opacity=".17" d="M2 11Q2 5 8 5H40Q46 5 46 11V13L2 29Z"/>
-    <path fill="none" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M8 22H15L19 13L25 29L30 17L33 22H40"/>
+    <path fill="url(#cobalt)" d="M20 31H28L30 40H18Z"/>
+    <rect x="12" y="39" width="24" height="4" rx="2" fill="#4e82f5"/>
+    <rect x="2" y="5" width="44" height="31" rx="6" fill="url(#cobalt)"/>
+    <path fill="#edf2fc" opacity=".16" d="M2 11Q2 5 8 5H40Q46 5 46 11V13L2 29Z"/>
+    <path fill="none" stroke="#edf2fc" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M8 22H15L19 13L25 29L30 17L33 22H40"/>
   </g>
-  <!-- Storage -->
+  <!-- 2: Storage -->
   <g transform="translate(96)">
     <path fill="url(#azure)" d="M5 12H43V35C43 47 5 47 5 35Z"/>
-    <path fill="#fff" opacity=".65" d="M5 20C5 31 43 31 43 20V23C43 34 5 34 5 23Z"/>
-    <ellipse cx="24" cy="12" rx="19" ry="8" fill="url(#aqua)"/>
-    <ellipse cx="24" cy="11" rx="12" ry="4" fill="#c6f3ff" opacity=".55"/>
-    <circle cx="35" cy="35" r="2.2" fill="white"/>
+    <path fill="#edf2fc" opacity=".55" d="M5 20C5 31 43 31 43 20V23C43 34 5 34 5 23Z"/>
+    <ellipse cx="24" cy="12" rx="19" ry="8" fill="url(#ice)"/>
+    <ellipse cx="24" cy="11" rx="12" ry="4" fill="#dbf7ff" opacity=".55"/>
+    <circle cx="35" cy="35" r="2.2" fill="#edf2fc"/>
   </g>
-  <!-- Volume -->
+  <!-- 3: Volume -->
   <g transform="translate(144)">
-    <rect x="3" y="16" width="15" height="16" rx="4" fill="#9952e4"/>
-    <path fill="url(#pink)" d="M10 16L22 6Q26 3 26 9V39Q26 45 22 42L10 32Z"/>
-    <path fill="none" stroke="url(#pink)" stroke-width="4" stroke-linecap="round" d="M32 16Q39 24 32 32M38 10Q51 24 38 38"/>
+    <rect x="3" y="16" width="15" height="16" rx="4" fill="#6d78e6"/>
+    <path fill="url(#coral)" d="M10 16L22 6Q26 3 26 9V39Q26 45 22 42L10 32Z"/>
+    <path fill="none" stroke="url(#coral)" stroke-width="4" stroke-linecap="round" d="M32 16Q39 24 32 32M38 10Q51 24 38 38"/>
   </g>
-  <!-- Brightness -->
+  <!-- 4: Brightness -->
   <g transform="translate(192)">
     <path stroke="url(#sun)" stroke-width="4.5" stroke-linecap="round" d="M24 3V7M24 41V45M3 24H7M41 24H45M9 9L12 12M36 36L39 39M9 39L12 36M36 12L39 9"/>
     <circle cx="24" cy="24" r="13" fill="url(#sun)"/>
-    <path fill="#fff" opacity=".22" d="M13 26Q12 12 27 13Q37 15 34 21Z"/>
+    <path fill="#fff" opacity=".2" d="M13 26Q12 12 27 13Q37 15 34 21Z"/>
   </g>
-  <!-- Power -->
+  <!-- 5: Battery -->
   <g transform="translate(240)">
-    <rect x="38" y="18" width="8" height="12" rx="3" fill="#09b489"/>
+    <rect x="38" y="18" width="8" height="12" rx="3" fill="#2cc295"/>
     <rect x="2" y="10" width="39" height="28" rx="6" fill="url(#mint)"/>
-    <path fill="white" opacity=".18" d="M2 16Q2 10 8 10H35Q41 10 41 16V17L2 32Z"/>
-    <path fill="#fff" d="M24 12L13 26H21L19 36L30 22H22Z"/>
+    <path fill="#edf2fc" opacity=".18" d="M2 16Q2 10 8 10H35Q41 10 41 16V17L2 32Z"/>
+    <path fill="#edf2fc" d="M24 12L13 26H21L19 36L30 22H22Z"/>
   </g>
-  <!-- Voice -->
+  <!-- 6: Voice -->
   <g transform="translate(288)" stroke="url(#azure)" stroke-width="4.5" stroke-linecap="round">
     <path d="M5 21V27M14 14V34M24 6V42M34 12V36M43 21V27"/>
+  </g>
+  <!-- 7: App -->
+  <g transform="translate(336)">
+    <rect x="5" y="7" width="38" height="34" rx="7" fill="url(#cobalt)"/>
+    <rect x="5" y="7" width="38" height="11" rx="7" fill="url(#ice)" opacity=".85"/>
+    <rect x="5" y="13" width="38" height="5" fill="url(#ice)" opacity=".85"/>
+    <circle cx="12" cy="12.5" r="2" fill="#0d1321" opacity=".65"/>
+    <circle cx="19" cy="12.5" r="2" fill="#0d1321" opacity=".65"/>
+    <rect x="13" y="24" width="22" height="4" rx="2" fill="#edf2fc" opacity=".85"/>
+    <rect x="13" y="31" width="14" height="4" rx="2" fill="#edf2fc" opacity=".6"/>
+  </g>
+  <!-- 8: Site -->
+  <g transform="translate(384)">
+    <circle cx="24" cy="24" r="18" fill="none" stroke="url(#azure)" stroke-width="3.5"/>
+    <ellipse cx="24" cy="24" rx="8.5" ry="18" fill="none" stroke="url(#ice)" stroke-width="3"/>
+    <line x1="6" y1="24" x2="42" y2="24" stroke="url(#ice)" stroke-width="3"/>
+    <path d="M10 15.5Q24 19 38 15.5M10 32.5Q24 29 38 32.5" fill="none" stroke="url(#azure)" stroke-width="2.5"/>
+  </g>
+  <!-- 9: File -->
+  <g transform="translate(432)">
+    <path fill="url(#slate)" d="M10 6Q10 4 12 4H29L38 13V42Q38 44 36 44H12Q10 44 10 42Z"/>
+    <path fill="#dbe7ff" d="M29 4V12Q29 13 30 13H38Z"/>
+    <rect x="15" y="21" width="18" height="3.2" rx="1.6" fill="#0d1321" opacity=".55"/>
+    <rect x="15" y="28" width="18" height="3.2" rx="1.6" fill="#0d1321" opacity=".55"/>
+    <rect x="15" y="35" width="12" height="3.2" rx="1.6" fill="#0d1321" opacity=".55"/>
   </g>
 </svg>

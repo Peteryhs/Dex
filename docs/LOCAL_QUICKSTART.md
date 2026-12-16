@@ -151,7 +151,9 @@ after a command when the history file changed.
   ("kill task manager"), then by installed app name. "close x" asks its windows to close
   and never force-ends it; "kill x" ends it; "force kill x" is immediate. Elevated programs
   (Task Manager) can't be ended unless Dex itself runs elevated; the palette says so.
-- Feedback: after a command the palette shows `Good` / `Bad` (Ctrl+G / Ctrl+B). Bad asks
+- The palette hides itself as soon as a command succeeds; it stays open if something fails or
+  needs an answer.
+- Feedback: summon the palette after a command to rate it `Good` / `Bad` (Ctrl+G / Ctrl+B). Bad asks
   what you expected; Enter saves a note, Esc skips. Summon the palette again within 10
   minutes to rate a run you have since looked at. Review with `uv run dex feedback list --bad`
   and hand `uv run dex feedback export --bad -o bad.md` to a developer: it has the plan,
@@ -159,22 +161,12 @@ after a command when the history file changed.
 
 ## The palette
 
-Dex follows the Windows app theme, including high contrast, each time you open it.
-On Linux it checks the GTK theme override and Tk background. You can type immediately.
-
-With an empty input, click a tab or press **Ctrl+Tab** to switch tabs. Click an item or
-press **Alt+1** through **Alt+5** to pick it. **Page Up** and **Page Down** change pages.
-
-- **Quick actions** checks system status, storage, volume, brightness or battery immediately.
-  The checks leave your settings alone. Copy the answer with **Ctrl+Shift+C** or **Copy result**.
-- **Recent** puts a previous command back in the input. Edit it or press **Enter** to run.
-- **Workflows** lets you start a recording or load a saved routine. Dex selects the first
-  variable for editing and waits for **Enter** before running the routine.
+Dex opens as a floating search bar on the monitor under your cursor and closes automatically
+when you click outside, switch windows, or a command succeeds. Failures, confirmations, and
+system readings stay visible longer; copy any shown result with **Ctrl+Shift+C** or **Copy result**.
 
 Use **Ctrl+L** to clear the input. Type to see the plan before you press **Enter**.
 
-- The footer says which window Dex will act on (the one you summoned it from) and warns when
-  something is degraded ("browser extension offline").
 - Under the entry is the plan, for example `open learn.uwaterloo.ca [School] › click "math 117"`.
   A trailing `?` means "my best lexical guess; the full run may do better".
 - When a name is ambiguous (an app and a website, several files) the options appear as rows.

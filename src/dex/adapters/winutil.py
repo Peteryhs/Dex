@@ -113,6 +113,27 @@ def focus_window(hwnd: int) -> bool:
     return ok or int(user32.GetForegroundWindow() or 0) == hwnd
 
 
+def force_focus(hwnd: int) -> bool:
+    """Take the keyboard when Windows refuses a plain request, by briefly sharing the input
+    queue of the window that has it."""
+    from ctypes import wintypes
+
+    user32 = _user32()
+    kernel32 = ctypes.WinDLL("kernel32")
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    front = user32.GetForegroundWindow()
+    theirs = user32.GetWindowThreadProcessId(front, None) if front else 0
+    mine = kernel32.GetCurrentThreadId()
+    attached = bool(theirs and theirs != mine and user32.AttachThreadInput(mine, theirs, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(mine, theirs, False)
+    return int(user32.GetForegroundWindow() or 0) == hwnd
+
+
 def find_window(match: str, process: str = "") -> WindowInfo | None:
     """First visible window whose process stem equals `process`, else title contains `match`."""
     windows = list_windows()

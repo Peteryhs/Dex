@@ -8,15 +8,15 @@ from __future__ import annotations
 import queue
 import socket
 import sys
+import time
 import tkinter as tk
 from collections.abc import Callable
 from typing import Any
 
 from dex.storage.db import WorkflowRecord
 from dex.types import Preview, RunResult
-from dex.ui.appearance import colors_for, font_family
-from dex.ui.format import INFO
-from dex.ui.home import PAGE_SIZE, Home, icons
+from dex.ui import dismiss, theme
+from dex.ui.format import INFO, OK, WARN
 from dex.ui.palette_model import (
     MAX_STEP_ROWS,
     FeedbackRequest,
@@ -30,8 +30,19 @@ from dex.ui.palette_model import (
 from dex.voice import is_paste_like
 from dex.workflows.compile import WorkflowDraft
 
+BG, FG, COLORS = theme.BG, theme.FG, theme.COLORS
+WIDTH = 720  # design pixels at 100% scaling
+PLACEHOLDER = "What should Dex do?"
+WATCH_MS = 60
 DEBOUNCE_MS = 60
+BLUR_CHECK_MS = 100  # lets focus settle (only used where there is no Windows watcher)
+ENTER_MS = 180
+MORPH_MS = 150
+EXIT_MS = 95
+HOVER_MS = 90
+ANIM_TICK_MS = 16
 CHARS_PER_LINE = 78
+DWMWA_BORDER_COLOR = 34
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 
@@ -74,7 +85,12 @@ class Palette:
         self.on_resume: Callable[[str, int], None] = on_resume or _ignore
         self.on_paste: Callable[[str], None] = on_paste or _ignore
         self.model = PaletteModel()
+        self.colors = COLORS
+        self.workflows = workflows or list
+        self.voice_shortcut = voice_shortcut
         self._owns_root = root is None
+        if root is None:
+            theme.enable_dpi_awareness()
         self.root = root or tk.Tk()
         self.root.withdraw()
         if self.root.tk.call("tk", "windowingsystem") == "x11":
@@ -85,6 +101,9 @@ class Palette:
         else:
             self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
+        self.root.configure(bg=BG)
+        if sys.platform == "win32":  # set before first shown: changing it later hides the window
+            self.root.attributes("-toolwindow", True)  # not in Alt+Tab
         self._wake: tuple[socket.socket, socket.socket] | None = None
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         if hasattr(self.root.tk, "createfilehandler"):
@@ -97,133 +116,103 @@ class Palette:
         self._hide_job: str | None = None
         self._focus_job: str | None = None
         self._debounce_job: str | None = None
+        self._blur_job: str | None = None
+        self._watch_job: str | None = None
+        self._enter_job: str | None = None
+        self._morph_job: str | None = None
+        self._exit_job: str | None = None
         self._programmatic = False
         self._hidden_for_input = False
-        self._rounded = False
+        self._styled = False
         self.shown = False
-        self.workflows = workflows or list
-        self.voice_shortcut = voice_shortcut
-        self.var = tk.StringVar(master=self.root)
-        _KEEPALIVE.append(self.var)
-        self.var.trace_add("write", self._on_var)
-        self.root.bind("<Escape>", self._on_escape)
-        self.root.bind("<Motion>", lambda e: self._activity())
-        self.root.bind("<Enter>", lambda e: self._activity())
-        self.scale = max(
-            1.0, min(self.root.winfo_fpixels("1i") / 96, self.root.winfo_screenwidth() / 760)
-        )
-        self.width = min(round(720 * self.scale), self.root.winfo_screenwidth() - 24)
-        family = font_family(self.root)
-        self.fonts = {
-            k: (family, -round(size * self.scale))
-            for k, size in (("ctx", 12), ("entry", 21), ("label", 13), ("body", 14))
+        self._current_x = 0
+        self._current_y = 0
+        self._current_h = 0
+        self.scale = theme.scale(self.root)
+        self.width = self._px(WIDTH)
+        family = theme.family(self.root)
+        self.fonts: dict[str, Any] = {
+            "brand": (family, 9, "bold"),
+            "ctx": (family, 9),
+            "key": (family, 8),
+            "entry": (family, 18),
+            "body": (family, 11),
         }
-        self.images = icons(self.root, self.scale)
-        self.wave = self.images[-1].subsample(2)
-        self.frame: tk.Frame
-        self.colors: dict[str, str] = {}
-        self._sync_theme()
-        self.render()
+        self.icons = theme.load_icons(self.root, self.scale)
 
-    def _sync_theme(self) -> None:
-        c = colors_for(self.root)
-        if c == self.colors:
-            return
-        if self.colors:
-            self.frame.destroy()
-        self.colors = c
-        bg, panel = c["bg"], c["panel"]
-        pad = round(18 * self.scale)
-        self.frame = tk.Frame(
-            self.root,
-            bg=bg,
-            highlightthickness=1,
-            highlightcolor=c["border"],
-            highlightbackground=c["border"],
-        )
+        self.frame = tk.Frame(self.root, bg=BG, highlightthickness=1)
+        self.frame.configure(highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
         self.frame.pack(fill="both", expand=True)
-        header = tk.Frame(self.frame, bg=panel, padx=pad, pady=round(15 * self.scale))
-        header.pack(fill="x")
-        tk.Label(header, image=self.images[0], bg=panel, bd=0).pack(side="left", padx=(0, 12))
-        self.close = self._button(header, "Esc", self._on_escape)
-        self.close.pack(side="right")
+
+        self.ctx_left = tk.Label(
+            self.frame, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w"
+        )
+        self.search = search = tk.Frame(self.frame, bg=theme.SURFACE)
+        search.pack(fill="x")
+        if "dex" in self.icons:
+            tk.Label(
+                search, image=self.icons["dex"], bg=theme.SURFACE, bd=0
+            ).pack(side="left", padx=(self._px(16), self._px(10)))
+        else:
+            tk.Label(
+                search, text="\u276f", font=self.fonts["entry"], bg=theme.SURFACE, fg=theme.ACCENT
+            ).pack(side="left", padx=(self._px(18), self._px(12)))
+        self.ctx_right = tk.Label(
+            search, text="", font=self.fonts["ctx"], bg=theme.SURFACE, fg=COLORS[WARN]
+        )
+        self.ctx_right.pack(side="right", padx=(self._px(8), self._px(16)))
         self.voice_hint = tk.Label(
-            header,
-            image=self.wave,
+            search,
+            image=self.icons.get("voice_sm", ""),
             compound="left",
             font=self.fonts["ctx"],
-            fg=c["muted"],
-            bg=panel,
+            bg=theme.SURFACE,
+            fg=theme.MUTED,
         )
-        self.action = self._button(header, "", self._on_enter)
-        self.action.configure(bg=c["selected"], fg=c["selected_fg"], padx=13)
-        self.action.unbind("<Leave>")
-        self.clear = self._button(header, "Clear", self._clear)
+        self.var = tk.StringVar(master=self.root)
+        _KEEPALIVE.append(self.var)
         self.entry = tk.Entry(
-            header,
-            textvariable=self.var,
-            font=self.fonts["entry"],
-            bg=panel,
-            fg=c["fg"],
-            insertbackground=c["accent"],
-            selectbackground=c["selected"],
-            selectforeground=c["selected_fg"],
-            relief="flat",
-            borderwidth=0,
-            highlightthickness=0,
-            width=1,
-        )
-        self.entry.pack(side="left", fill="x", expand=True, ipady=3)
+            search, textvariable=self.var, font=self.fonts["entry"], bg=theme.SURFACE, fg=FG,
+            insertbackground=theme.ACCENT, insertwidth=self._px(2), relief="flat",
+            borderwidth=0, highlightthickness=0, selectbackground=theme.SELECTED,
+        )  # fmt: skip
+        self.entry.pack(side="left", fill="x", expand=True, ipady=self._px(15))
         self.placeholder = tk.Label(
-            self.entry,
-            font=self.fonts["entry"],
-            fg=c["muted"],
-            bg=panel,
-            bd=0,
-            cursor="xterm",
-            padx=0,
-        )
+            self.entry, text=PLACEHOLDER, font=self.fonts["entry"], bg=theme.SURFACE,
+            fg=theme.MUTED, borderwidth=0, padx=0, pady=0, cursor="xterm",
+        )  # fmt: skip
         self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
-        tk.Frame(self.frame, bg=c["border"], height=1).pack(fill="x")
-        self.main = tk.Frame(self.frame, bg=bg, padx=pad, pady=10)
-        self.main.pack(fill="x")
-        self.home = Home(
-            self.main,
-            c,
-            self.fonts,
-            self.images,
-            self.scale,
-            self._pick,
-            self._resize,
-            self.workflows,
-        )
+
+        self.tail = tk.Frame(self.frame, bg=BG, height=self._px(10))
         self.preview_box = self._text_box()
-        self.alt_frame = tk.Frame(self.main, bg=bg)
-        self.alt_rows = [self._alt_row(i) for i in range(MAX_STEP_ROWS)]
+        self.alt_frame = tk.Frame(self.frame, bg=BG)
+        self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_STEP_ROWS)]
         self.status_box = self._text_box()
-        self.status_box.configure(tabs=(round(112 * self.scale),), spacing1=3, spacing3=3)
-        self.edit_bar = tk.Frame(self.main, bg=bg)
-        self.position = tk.Label(self.edit_bar, font=self.fonts["ctx"], fg=c["muted"], bg=bg)
+        self.status_box.configure(tabs=(self._px(112),), spacing1=self._px(3), spacing3=self._px(3))
+
+        self.edit_bar = tk.Frame(self.frame, bg=BG)
+        self.position = tk.Label(self.edit_bar, font=self.fonts["ctx"], fg=theme.MUTED, bg=BG)
         self.position.pack(side="left")
+        self.action = self._flat_button(self.edit_bar, "Save", self._on_enter)
+        self.action.configure(bg=theme.SELECTED, fg=FG)
+        self.action.pack(side="right", padx=(self._px(6), 0))
         for title, command in (
             ("Undo", self._undo_step),
             ("Remove", self._on_delete),
             ("Move down", lambda: self._move_step(1)),
             ("Move up", lambda: self._move_step(-1)),
         ):
-            self._button(self.edit_bar, title, command).pack(side="right", padx=(4, 0))
-        self.fb_row = tk.Frame(self.main, bg=bg)
-        self.fb_saved = tk.Label(self.fb_row, font=self.fonts["body"], bg=bg, fg=c["ok"])
-        self.btn_bad = self._button(self.fb_row, "Bad", lambda: self.rate("bad"))
-        self.btn_good = self._button(self.fb_row, "Good", lambda: self.rate("good"))
-        self.copy_btn = self._button(self.fb_row, "Copy result", self._copy)
-        tk.Frame(self.frame, bg=c["border"], height=1).pack(fill="x")
-        footer = tk.Frame(self.frame, bg=bg, padx=pad, pady=7)
-        footer.pack(fill="x")
-        self.ctx_left = tk.Label(footer, font=self.fonts["ctx"], bg=bg, anchor="w")
-        self.ctx_right = tk.Label(footer, font=self.fonts["ctx"], bg=bg)
-        self.ctx_right.pack(side="right", padx=(8, 0))
-        self.ctx_left.pack(side="left", fill="x", expand=True)
+            self._flat_button(self.edit_bar, title, command).pack(
+                side="right", padx=(self._px(4), 0)
+            )
+
+        self.fb_row = tk.Frame(self.frame, bg=BG)
+        self.copy_btn = self._flat_button(self.fb_row, "Copy result", self._copy)
+        self.btn_good = self._flat_button(self.fb_row, "Good", lambda: self.rate("good"))
+        self.btn_bad = self._flat_button(self.fb_row, "Bad", lambda: self.rate("bad"))
+        self.fb_saved = tk.Label(self.fb_row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[OK])
+
+        self.var.trace_add("write", self._on_var)
         self.entry.bind("<Return>", self._on_enter)
         self.entry.bind("<Escape>", self._on_escape)
         self.entry.bind("<Up>", lambda e: self._history(-1))
@@ -231,11 +220,6 @@ class Palette:
         self.entry.bind("<Tab>", lambda e: self._move_alt(1))
         self.entry.bind("<Shift-Tab>", lambda e: self._move_alt(-1))
         self.entry.bind("<ISO_Left_Tab>", lambda e: self._move_alt(-1))
-        self.entry.bind("<Control-Tab>", lambda e: self._navigate(1))
-        self.entry.bind("<Control-Shift-Tab>", lambda e: self._navigate(-1))
-        self.entry.bind("<Control-ISO_Left_Tab>", lambda e: self._navigate(-1))
-        self.entry.bind("<Prior>", lambda e: self._navigate(-1, page=True))
-        self.entry.bind("<Next>", lambda e: self._navigate(1, page=True))
         self.entry.bind("<Control-Up>", lambda e: self._move_step(-1))
         self.entry.bind("<Control-Down>", lambda e: self._move_step(1))
         self.entry.bind("<Control-z>", lambda e: self._undo_step())
@@ -247,66 +231,106 @@ class Palette:
         self.entry.bind("<Control-g>", lambda e: self._key_rate("good"))
         self.entry.bind("<Control-b>", lambda e: self._key_rate("bad"))
         self.entry.bind("<Key>", lambda e: self._activity(), add="+")
-
-    def _button(self, parent: tk.Frame, text: str, command: Callable[[], object]) -> tk.Label:
-        c = self.colors
-        button = tk.Label(
-            parent,
-            text=text,
-            font=self.fonts["label"],
-            bg=parent.cget("bg"),
-            fg=c["accent"],
-            padx=8,
-            pady=5,
-            cursor="hand2",
-            bd=0,
-        )
-        button.bind("<Button-1>", lambda e: command())
-        button.bind("<Enter>", lambda e: button.configure(bg=c["selected"], fg=c["selected_fg"]))
-        button.bind("<Leave>", lambda e: button.configure(bg=parent.cget("bg"), fg=c["accent"]))
-        return button
+        self.root.bind("<<DexWake>>", self._drain_wake)
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<FocusOut>", self._on_focus_out)
+        self.render()
 
     def _alt_binder(self, index: int) -> Callable[[object], str]:
         def handler(_event: object) -> str:
-            return self._pick(index)
+            self._pick(index)
+            return "break"
 
         return handler
 
     # ---- widget factories
+    def _px(self, value: int) -> int:
+        return round(value * self.scale)
+
     def _text_box(self) -> tk.Text:
         box = tk.Text(
-            self.main,
-            font=self.fonts["body"],
-            bg=self.colors["bg"],
-            fg=self.colors["fg"],
-            height=1,
-            width=1,
-            wrap="word",
-            relief="flat",
-            borderwidth=0,
-            highlightthickness=0,
-            state="disabled",
-            cursor="arrow",
+            self.frame, font=self.fonts["body"], bg=BG, fg=FG, height=1, width=1, wrap="word",
+            relief="flat", borderwidth=0, highlightthickness=0, state="disabled", cursor="arrow",
             takefocus=0,
-        )
-        for level, color in self.colors.items():
+        )  # fmt: skip
+        for level, color in COLORS.items():
             box.tag_configure(level, foreground=color)
         return box
 
     def _alt_row(self, index: int) -> dict[str, Any]:
-        row = tk.Frame(self.alt_frame)
+        row = tk.Frame(self.alt_frame, bg=BG)
         font = self.fonts["body"]
-        tag = tk.Label(row, text="", font=font, width=5, anchor="w")
-        dot = tk.Label(row, text="", font=font, width=1)
-        label = tk.Label(row, text="", font=font, anchor="w")
-        detail = tk.Label(row, text="", font=font, anchor="w")
-        tag.pack(side="left")
+        bar = tk.Frame(row, bg=BG, width=self._px(3))
+        icon = tk.Label(row, bg=BG, bd=0)
+        tag = tk.Label(
+            row, text="", font=self.fonts["key"], bg=BG, fg=COLORS[INFO], width=7, anchor="w"
+        )
+        dot = tk.Label(row, text="", font=font, bg=BG, fg=theme.ACCENT, width=1)
+        label = tk.Label(row, text="", font=font, bg=BG, fg=FG, anchor="w")
+        detail = tk.Label(row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w")
+        bar.pack(side="left", fill="y")
+        icon.pack(side="left", padx=(self._px(8), 0))
+        tag.pack(side="left", padx=(self._px(6), 0), pady=self._px(6))
         dot.pack(side="left")
-        label.pack(side="left")
-        detail.pack(side="left", padx=(8, 0))
-        for widget in (row, tag, dot, label, detail):
+        label.pack(side="left", padx=(self._px(4), 0))
+        detail.pack(side="left", padx=(self._px(10), 0))
+        for widget in (row, bar, icon, tag, dot, label, detail):
             widget.bind("<Button-1>", self._alt_binder(index))
-        return {"row": row, "tag": tag, "dot": dot, "label": label, "detail": detail}
+        return {
+            "row": row, "bar": bar, "icon": icon, "tag": tag,
+            "dot": dot, "label": label, "detail": detail,
+        }
+
+    def _flat_button(
+        self,
+        parent: tk.Frame,
+        text: str,
+        command: Callable[[], object],
+        base_bg: str = theme.SURFACE,
+        hover_bg: str = theme.SELECTED,
+    ) -> tk.Label:
+        label = tk.Label(
+            parent, text=text, font=self.fonts["ctx"], bg=base_bg, fg=COLORS[INFO],
+            cursor="hand2", padx=self._px(10), pady=self._px(3),
+        )  # fmt: skip
+        hover_job: list[str | None] = [None]
+        hovered = [False]
+
+        def animate_hover(target_in: bool) -> None:
+            if hovered[0] == target_in:
+                return
+            hovered[0] = target_in
+            if hover_job[0] is not None:
+                try:
+                    label.after_cancel(hover_job[0])
+                except tk.TclError:
+                    pass
+                hover_job[0] = None
+            start_bg = str(label.cget("bg"))
+            end_bg = hover_bg if target_in else base_bg
+            label.configure(fg=FG if target_in else COLORS[INFO])
+            if not self._owns_root:
+                label.configure(bg=end_bg)
+                return
+            t0 = time.monotonic()
+
+            def step() -> None:
+                hover_job[0] = None
+                frac = min(1.0, (time.monotonic() - t0) / (HOVER_MS / 1000.0))
+                eased = theme.emphasized_decelerate(frac)
+                try:
+                    label.configure(bg=theme.lerp_color(start_bg, end_bg, eased))
+                    if frac < 1.0:
+                        hover_job[0] = label.after(ANIM_TICK_MS, step)
+                except tk.TclError:
+                    pass
+
+            step()
+
+        label.bind("<Button-1>", lambda e: command())
+        label.bind("<Enter>", lambda e: animate_hover(True))
+        label.bind("<Leave>", lambda e: animate_hover(False))
+        return label
 
     # ---- cross-thread
     def post(self, fn: Callable[[], None]) -> None:
@@ -316,141 +340,122 @@ class Palette:
             try:
                 wake[1].send(b"x")
             except OSError:
-                pass  # wake-up already pending or sockets closed during shutdown
+                pass
             return
-        # Tk on Windows can schedule timers even on a withdrawn root.
+        self._queue.put(fn)
         try:
-            self.root.after(0, fn)
-        except (tk.TclError, RuntimeError):
-            pass  # the UI has already shut down
+            self.root.event_generate("<<DexWake>>", when="tail")
+        except tk.TclError:
+            pass
 
     def _drain(self, reader: socket.socket, _mask: int) -> None:
         reader.recv(4096)
+        self._drain_wake()
+
+    def _drain_wake(self, _event: object = None) -> None:
         while True:
             try:
                 fn = self._queue.get_nowait()
             except queue.Empty:
                 return
-            self.root.after(0, fn)
+            fn()
 
     # ---- rendering
     def render(self) -> PaletteView:
         view = self.model.view()
-        c = self.colors
         idle = view.mode == "idle"
-        home = idle and not self.model.text.strip() and not view.status
-        self.ctx_left.configure(
-            text="Desktop" if view.context == "no window" else view.context,
-            fg=c[view.context_level],
-        )
-        shortcut = "Esc to close" if home else ("Ctrl+L to clear" if idle else "")
+        empty = not self.model.text.strip()
+        self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, FG))
+        self.ctx_right.configure(text=view.notice, fg=COLORS.get(view.notice_level, FG))
+        self.ctx_left.pack_forget()
         if view.mode in ("review", "choose"):
-            shortcut = view.hint
-        self.ctx_right.configure(
-            text=view.notice or shortcut,
-            fg=c[view.notice_level] if view.notice and view.mode == "listening" else c["muted"],
-        )
+            self.ctx_left.pack(
+                fill="x", padx=self._px(20), pady=(self._px(8), 0), before=self.search
+            )
         if view.entry_text is not None:
             self._set_entry(view.entry_text)
-        for widget in (self.action, self.clear, self.voice_hint):
-            widget.pack_forget()
-        if not self.var.get():
-            prompt = {
-                "note": "Add a note",
-                "review": "Name this workflow",
-                "listening": "Listening…",
-                "choose": "Choose an option",
-            }
-            self.placeholder.configure(text=prompt.get(view.mode, "Ask Dex or type a command"))
-            self.placeholder.place(x=2, rely=0.5, anchor="w")
-        else:
-            self.placeholder.place_forget()
-        if home:
+        self.voice_hint.pack_forget()
+        if idle and empty and not view.notice and not view.status:
             voice_key = self.voice_shortcut()
             if voice_key:
                 self.voice_hint.configure(text=f"  {voice_key}")
-                self.voice_hint.pack(side="right", before=self.entry, padx=8)
-            if self.home.history != self.model.history:
-                self.home.history = self.model.history.copy()
-                self.home.open(self.home.tab, resize=False)
-        elif view.mode not in ("running", "listening"):
-            labels = {
-                "confirm": "Confirm",
-                "note": "Save note",
-                "choose": "Continue",
-                "review": "Save",
-            }
-            if self.model.review and self.model.review.confirm_replace:
-                labels["review"] = "Replace"
-            if (self.model.text.strip() or not idle) and not self.model.needs_workflow_name():
-                self.action.configure(text=labels.get(view.mode, "Run"))
-                self.action.pack(side="right", before=self.entry, padx=4)
-            if idle or view.mode == "confirm":
-                self.clear.pack(side="right", before=self.entry)
-
-        for w in (
-            self.home,
-            self.preview_box,
-            self.alt_frame,
-            self.status_box,
-            self.edit_bar,
-            self.fb_row,
-            self.btn_good,
-            self.btn_bad,
-            self.fb_saved,
-            self.copy_btn,
-        ):
+                self.voice_hint.pack(side="right", before=self.ctx_right, padx=(self._px(4), 0))
+        segments = view.preview if (not view.status or view.mode == "review") else []
+        self._fill(self.preview_box, segments, dim=view.preview_dim)
+        self._fill(self.status_box, view.status)
+        self.preview_box.pack_forget()
+        self.alt_frame.pack_forget()
+        self.edit_bar.pack_forget()
+        self.status_box.pack_forget()
+        self.fb_row.pack_forget()
+        for w in (self.copy_btn, self.btn_good, self.btn_bad, self.fb_saved):
             w.pack_forget()
-        if home:
-            self.home.pack(fill="x", pady=(0, 4))
-        if view.preview and (not view.status or view.mode == "review"):
-            preview = view.preview
-            if view.preview_dim:
-                summary = "  ".join(t for t, _ in preview).replace("\n", "  ·  ")
-                preview = [("Last run    " + summary, INFO)]
-            self._fill(self.preview_box, preview, dim=view.preview_dim)
-            self.preview_box.pack(fill="x", pady=(6 if home else 0, 2))
+        if segments:
+            self.preview_box.pack(fill="x", padx=self._px(20), pady=(self._px(12), 0))
         if view.alts:
-            self.alt_frame.pack(fill="x", pady=(4, 0))
+            self.alt_frame.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
         for i, parts in enumerate(self.alt_rows):
             row = parts["row"]
             if i >= len(view.alts):
                 row.pack_forget()
                 continue
             alt = view.alts[i]
-            bg = c["selected" if alt.selected else "bg"]
-            fg = c["selected_fg" if alt.selected else "fg"]
-            detail_fg = fg if alt.selected else c["muted"]
-            row.configure(bg=bg, cursor="hand2")
-            row.pack(fill="x", ipady=2)
-            parts["tag"].configure(text=alt.kind, bg=bg, fg=detail_fg)
-            parts["dot"].configure(text="•" if alt.chosen else "", bg=bg, fg=fg)
-            parts["label"].configure(
-                text=alt.label, bg=bg, fg=fg if alt.selected else c.get(alt.level, fg)
-            )
+            bg = theme.SELECTED if alt.selected else BG
+            row.configure(bg=bg)
+            row.pack(fill="x")
+            parts["bar"].configure(bg=theme.ACCENT if alt.selected else BG)
+            kind_icon = self.icons.get(f"{alt.kind}_sm")
+            if kind_icon is not None:
+                parts["icon"].configure(image=kind_icon, bg=bg)
+            else:
+                parts["icon"].configure(image="", bg=bg)
+            parts["tag"].configure(text=alt.kind, bg=bg)
+            parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
+            parts["label"].configure(text=alt.label, bg=bg, fg=COLORS.get(alt.level, FG))
             detail = alt.detail + ("   remembered" if alt.remembered else "")
-            parts["detail"].configure(text=detail, bg=bg, fg=detail_fg)
+            parts["detail"].configure(text=detail, bg=bg)
         review = self.model.review
         if view.mode == "review" and review:
             n = len(review.draft.steps)
             self.position.configure(text=f"Step {review.selected + 1} of {n}" if n else "No steps")
-            self.edit_bar.pack(fill="x", pady=(8, 0))
+            self.action.configure(text="Replace" if review.confirm_replace else "Save")
+            self.edit_bar.pack(fill="x", padx=self._px(20), pady=(self._px(10), 0))
         if view.status:
-            self._fill(self.status_box, view.status)
-            self.status_box.pack(fill="x", pady=3)
+            self.status_box.pack(fill="x", padx=self._px(20), pady=(self._px(12), 0))
         if view.feedback != "hidden" or (idle and view.status):
-            self.fb_row.pack(fill="x", pady=(4, 0))
+            self.fb_row.pack(fill="x", padx=self._px(20), pady=(self._px(8), 0))
             if idle and view.status:
                 self.copy_btn.configure(text="Copy result")
                 self.copy_btn.pack(side="left")
             if view.feedback == "buttons":
-                self.btn_bad.pack(side="right", padx=(8, 0))
+                self.btn_bad.pack(side="right", padx=(self._px(8), 0))
                 self.btn_good.pack(side="right")
             elif view.feedback != "hidden":
                 self.fb_saved.configure(text=f"Saved: {view.feedback.split(':', 1)[1]}")
                 self.fb_saved.pack(side="right")
+        self.tail.pack_forget()
+        if (
+            segments or view.alts or view.status
+            or view.feedback != "hidden" or view.mode == "review"
+        ):
+            self.tail.pack(side="bottom", fill="x")
+        self._sync_placeholder(view.mode)
         self._resize()
         return view
+
+    def _sync_placeholder(self, mode: str | None = None) -> None:
+        if self.var.get():
+            self.placeholder.place_forget()
+        else:
+            prompts = {
+                "note": "Add a note",
+                "review": "Name this workflow",
+                "listening": "Listening\u2026",
+                "choose": "Choose an option",
+            }
+            text = prompts.get(mode or self.model.mode, PLACEHOLDER)
+            self.placeholder.configure(text=text)
+            self.placeholder.place(x=self._px(4), rely=0.5, anchor="w")
 
     def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> None:
         box.configure(state="normal")
@@ -474,7 +479,34 @@ class Palette:
 
     def _resize(self) -> None:
         self.root.update_idletasks()
-        self.root.geometry(f"{self.width}x{self.root.winfo_reqheight()}")
+        target_h = self.root.winfo_reqheight()
+        self._cancel_morph()
+        if (
+            self.shown
+            and self._owns_root
+            and self._current_h > 0
+            and self._current_h != target_h
+            and self._enter_job is None
+            and self._exit_job is None
+        ):
+            start_h = self._current_h
+            t0 = time.monotonic()
+
+            def step() -> None:
+                self._morph_job = None
+                if not self.shown:
+                    return
+                frac = min(1.0, (time.monotonic() - t0) / (MORPH_MS / 1000.0))
+                h = round(start_h + (target_h - start_h) * theme.emphasized_decelerate(frac))
+                self._current_h = h
+                self.root.geometry(f"{self.width}x{h}")
+                if frac < 1.0:
+                    self._morph_job = self.root.after(ANIM_TICK_MS, step)
+
+            step()
+            return
+        self._current_h = target_h
+        self.root.geometry(f"{self.width}x{target_h}")
 
     def _set_entry(self, text: str) -> None:
         self._programmatic = True
@@ -496,7 +528,7 @@ class Palette:
                         str(parts["tag"].cget("text")),
                         str(parts["label"].cget("text")),
                         str(parts["detail"].cget("text")),
-                        str(parts["row"].cget("bg")) == self.colors["selected"],
+                        str(parts["row"].cget("bg")) == theme.SELECTED,
                     )
                 )
         return out
@@ -523,7 +555,8 @@ class Palette:
         history: list[str] | None = None,
     ) -> None:
         self._cancel_hide()
-        self._sync_theme()
+        self._cancel_exit()
+        self._hidden_for_input = False
         if self.shown and self.model.text and not self.model.status_segments:
             # Re-summoning a visible but unfocused draft should not clear it.
             if origin_label is not None:
@@ -531,8 +564,6 @@ class Palette:
             self.render()
             self._present()
             return
-        if self.home.tab != 0:
-            self.home.open(0, resize=False)
         self.model.on_show(
             self.model.origin_label if origin_label is None else origin_label,
             self.model.notice if notice is None else notice,
@@ -543,18 +574,30 @@ class Palette:
 
     def _present(self) -> None:
         self._cancel_focus()
+        self._cancel_enter()
+        self._cancel_morph()
+        self._cancel_exit()
         self.root.update_idletasks()
         height = self.root.winfo_reqheight()
-        x = (self.root.winfo_screenwidth() - self.width) // 2
-        y = self.root.winfo_screenheight() // 3 - height // 2
-        self.root.geometry(f"{self.width}x{height}+{x}+{max(y, 0)}")
+        left, top, area_w, area_h = theme.work_area(self.root)
+        self.width = min(self._px(WIDTH), area_w - self._px(24))
+        x = left + (area_w - self.width) // 2
+        target_y = top + max(area_h // 3 - height // 2, 0)
+        start_y = max(top, target_y - self._px(14))
+        self._current_x, self._current_y, self._current_h = x, target_y, height
         self.shown = True
+
+        if self._owns_root:
+            self.root.attributes("-alpha", 0.0)
+            self.root.geometry(f"{self.width}x{height}+{x}+{start_y}")
+        else:
+            self.root.attributes("-alpha", 1.0)
+            self.root.geometry(f"{self.width}x{height}+{x}+{target_y}")
+
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
-        self._round_corners()
-        # Tk may not have mapped an override-redirect window yet. Try now and
-        # once more after mapping, but only while the original foreground is unchanged.
+        self._style_window()
         foreground = 0
         if sys.platform == "win32":
             try:
@@ -566,11 +609,30 @@ class Palette:
         self._grab_focus()
         if sys.platform == "win32":
             self._focus_job = self.root.after(75, self._retry_focus, foreground)
+        self._start_watching()
 
-    def _round_corners(self) -> None:
-        if self._rounded or sys.platform != "win32":
+        if self._owns_root:
+            t0 = time.monotonic()
+
+            def step() -> None:
+                self._enter_job = None
+                if not self.shown:
+                    return
+                frac = min(1.0, (time.monotonic() - t0) / (ENTER_MS / 1000.0))
+                eased = theme.emphasized_decelerate(frac)
+                y = round(start_y + (target_y - start_y) * eased)
+                self.root.attributes("-alpha", eased)
+                self.root.geometry(f"{self.width}x{self._current_h}+{x}+{y}")
+                if frac < 1.0:
+                    self._enter_job = self.root.after(ANIM_TICK_MS, step)
+
+            step()
+
+    def _style_window(self) -> None:
+        """Windows 11 rounded corners and matching border; older Windows ignores both."""
+        if self._styled or sys.platform != "win32":
             return
-        self._rounded = True
+        self._styled = True
         try:
             import ctypes
 
@@ -581,6 +643,12 @@ class Palette:
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
             )
+            rgb = theme.BORDER.lstrip("#")
+            border = ctypes.c_int(int(rgb[4:] + rgb[2:4] + rgb[:2], 16))  # COLORREF is BGR
+            if not ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, DWMWA_BORDER_COLOR, ctypes.byref(border), ctypes.sizeof(border)
+            ):
+                self.frame.configure(highlightthickness=0)  # DWM draws it, following the curve
         except Exception:
             pass
 
@@ -589,7 +657,9 @@ class Palette:
             try:
                 from dex.adapters import winutil
 
-                winutil.focus_window(winutil.tk_toplevel_hwnd(self.root.winfo_id()))
+                hwnd = winutil.tk_toplevel_hwnd(self.root.winfo_id())
+                if not winutil.focus_window(hwnd):
+                    winutil.force_focus(hwnd)
             except Exception:
                 pass
         self.root.focus_force()
@@ -612,30 +682,137 @@ class Palette:
             pass
 
     def _cancel_focus(self) -> None:
-        if self._focus_job is not None:
-            self.root.after_cancel(self._focus_job)
+        job = getattr(self, "_focus_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
             self._focus_job = None
 
-    def hide(self) -> None:
+    def _cancel_enter(self) -> None:
+        job = getattr(self, "_enter_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
+            self._enter_job = None
+
+    def _cancel_morph(self) -> None:
+        job = getattr(self, "_morph_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
+            self._morph_job = None
+
+    def _cancel_exit(self) -> None:
+        job = getattr(self, "_exit_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
+            self._exit_job = None
+
+    def hide(self, immediate: bool = False) -> None:
         self._cancel_focus()
         self._cancel_hide()
         self._cancel_debounce()
+        self._cancel_blur()
+        self._stop_watching()
+        self._cancel_enter()
+        self._cancel_morph()
+        self._cancel_exit()
         self.shown = False
-        self.root.withdraw()
+        if immediate or not getattr(self, "_owns_root", False):
+            self.root.withdraw()
+            return
+        t0 = time.monotonic()
+        start_y = getattr(self, "_current_y", 0)
+        x = getattr(self, "_current_x", 0)
+        h = getattr(self, "_current_h", self.root.winfo_reqheight())
+        drift = self._px(6)
+
+        def step() -> None:
+            self._exit_job = None
+            if self.shown:
+                return
+            frac = min(1.0, (time.monotonic() - t0) / (EXIT_MS / 1000.0))
+            eased = theme.emphasized_accelerate(frac)
+            self.root.attributes("-alpha", max(0.0, 1.0 - eased))
+            self.root.geometry(f"{self.width}x{h}+{x}+{round(start_y + drift * eased)}")
+            if frac < 1.0:
+                self._exit_job = self.root.after(ANIM_TICK_MS, step)
+            else:
+                self.root.withdraw()
+                self.root.attributes("-alpha", 1.0)
+
+        step()
+
+    def _on_focus_out(self, _event: object = None) -> None:
+        self._cancel_blur()
+        if self.shown and self._watch_job is None:
+            self._blur_job = self.root.after(BLUR_CHECK_MS, self._hide_if_unfocused)
+
+    def _hide_if_unfocused(self) -> None:
+        """Close when the user moves to another window, like a launcher. State is kept, so a
+        running command, choice or workflow review is still there on the next summon."""
+        self._blur_job = None
+        if self.shown and not self._has_focus():
+            self._dismiss()
+
+    def _start_watching(self) -> None:
+        self._stop_watching()
+        try:
+            from dex.adapters import winutil
+
+            if sys.platform != "win32":
+                return
+            watch = dismiss.watcher(winutil.tk_toplevel_hwnd(self.root.winfo_id()))
+        except Exception:
+            return
+        if watch is not None:
+            self._watch_job = self.root.after(WATCH_MS, lambda: self._watch(watch))
+
+    def _watch(self, watch: dismiss.Watcher) -> None:
+        self._watch_job = None
+        if not self.shown:
+            return
+        if watch.should_close():
+            self._dismiss()
+        else:
+            self._watch_job = self.root.after(WATCH_MS, lambda: self._watch(watch))
+
+    def _stop_watching(self) -> None:
+        job = getattr(self, "_watch_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
+            self._watch_job = None
+
+    def _dismiss(self) -> None:
+        if self.model.mode == "running":
+            self.hide_for_input()  # stays away on success, comes back if it needs attention
+        else:
+            self.hide()
+
+    def _has_focus(self) -> bool:
+        try:
+            return self.root.focus_displayof() is not None
+        except (KeyError, tk.TclError):
+            return True
+
+    def _cancel_blur(self) -> None:
+        job = getattr(self, "_blur_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
+            self._blur_job = None
 
     def hide_for_input(self) -> None:
         """Get out of the way so the target window can receive typed input."""
         self._hidden_for_input = True
-        self.hide()
+        self.hide(immediate=True)
 
     def _cancel_hide(self) -> None:
-        if self._hide_job is not None:
-            self.root.after_cancel(self._hide_job)
+        job = getattr(self, "_hide_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
             self._hide_job = None
 
     def _cancel_debounce(self) -> None:
-        if self._debounce_job is not None:
-            self.root.after_cancel(self._debounce_job)
+        job = getattr(self, "_debounce_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
             self._debounce_job = None
 
     def _arm_hide(self) -> None:
@@ -652,6 +829,7 @@ class Palette:
     def _on_var(self, *_args: object) -> None:
         if self._programmatic:
             return
+        self._sync_placeholder()
         previous = self.model.text
         seq = self.model.on_text(self.var.get())
         self._cancel_hide()
@@ -703,14 +881,6 @@ class Palette:
         self.render()
         return "break"
 
-    def _navigate(self, delta: int, page: bool = False) -> str:
-        if self.home.winfo_manager():
-            if page:
-                self.home.change_page(delta)
-            else:
-                self.home.open(self.home.tab + delta)
-        return "break"
-
     def _clear(self) -> str:
         if self.model.mode in ("idle", "confirm"):
             self._cancel_hide()
@@ -736,22 +906,9 @@ class Palette:
             self.render()
         return "break"
 
-    def _pick(self, index: int) -> str:
-        if self.home.winfo_manager():
-            pos = self.home.page * PAGE_SIZE + index
-            if 0 <= index < PAGE_SIZE and pos < len(self.home.items):
-                item = self.home.items[pos]
-                self.set_text(item.command)
-                self.entry.focus_set()
-                if self.home.tab == 0:
-                    self.submit()
-                elif item.selection:
-                    self.entry.selection_range(*item.selection)
-                    self.entry.icursor(item.selection[1])
-            return "break"
+    def _pick(self, index: int) -> None:
         self.model.pick_alt(index)
         self.render()
-        return "break"
 
     def _on_enter(self, _event: object = None) -> str:
         req = self.model.submit()
@@ -810,7 +967,7 @@ class Palette:
     def show_review(self, draft: WorkflowDraft, existing_templates: set[str]) -> None:
         """Open the palette in review mode for a just-recorded workflow."""
         self._cancel_hide()
-        self._sync_theme()
+        self._cancel_exit()
         self.model.start_review(draft, existing_templates)
         self.render()
         self._present()
@@ -872,12 +1029,17 @@ class Palette:
         self._cancel_focus()
         self._cancel_hide()
         self._cancel_debounce()
+        self._cancel_blur()
+        self._stop_watching()
+        self._cancel_enter()
+        self._cancel_morph()
+        self._cancel_exit()
         try:
             if self._owns_root:
                 self.root.destroy()
             else:
                 self.frame.destroy()
-                for seq in ("<Escape>", "<Motion>", "<Enter>"):
+                for seq in ("<<DexWake>>", "<Escape>", "<FocusOut>"):
                     self.root.unbind(seq)
         except tk.TclError:
             pass

@@ -7,8 +7,9 @@ import sys
 import tkinter as tk
 from typing import Any
 
-from dex.ui.appearance import colors_for, font_family
+from dex.ui import theme
 from dex.ui.format import FAIL, INFO, OK, WARN
+from dex.ui.theme import COLORS, FG, SURFACE
 
 NO_ACTIVATE = 0x08000000
 TOOL_WINDOW = 0x00000080
@@ -38,30 +39,32 @@ class Badge:
         self.visible = False
         self._recording: tuple[str, int] | None = None
         self._job: str | None = None
+        self.colors = COLORS
         self.window = tk.Toplevel(root)
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
-        self.colors = colors_for(root)
-        family = font_family(root)
-        self.window.configure(highlightthickness=1)
-        self.dot = tk.Label(self.window, text="\u25cf", font=(family, 11))
+        self.window.configure(bg=SURFACE, highlightthickness=1, highlightbackground=theme.BORDER)
+        self.scale = theme.scale(root)
+        family = theme.family(root)
+        px = self._px
+        self.dot = tk.Label(
+            self.window, text="\u25cf", bg=SURFACE, fg=COLORS[FAIL], font=(family, 11)
+        )
         self.label = tk.Label(
             self.window,
             text="",
+            bg=SURFACE,
+            fg=FG,
             font=(family, 10),
-            wraplength=min(650, self.window.winfo_screenwidth() - 60),
+            wraplength=min(px(650), self.window.winfo_screenwidth() - px(60)),
             justify="left",
         )
-        self._theme()
-        self.dot.pack(side="left", padx=(10, 4), pady=6)
-        self.label.pack(side="left", padx=(0, 12), pady=6)
+        self.dot.pack(side="left", padx=(px(14), px(6)), pady=px(8))
+        self.label.pack(side="left", padx=(0, px(16)), pady=px(8))
 
-    def _theme(self) -> None:
-        c = self.colors = colors_for(self.root)
-        self.window.configure(bg=c["panel"], highlightbackground=c["border"])
-        self.dot.configure(bg=c["panel"], fg=c[FAIL])
-        self.label.configure(bg=c["panel"], fg=c["fg"])
+    def _px(self, value: int) -> int:
+        return round(value * self.scale)
 
     # ---- inspection (tests)
     def text(self) -> str:
@@ -73,9 +76,8 @@ class Badge:
     # ---- states
     def _apply(self, mode: str, text: str, level: str, dot: str = "\u25cf") -> None:
         self._cancel_job()
-        self._theme()
         self.mode = mode
-        self.dot.configure(text=dot, fg=self.colors.get(level, self.colors["fg"]))
+        self.dot.configure(text=dot, fg=COLORS.get(level, FG))
         self.label.configure(text=text)
         self._present()
 
@@ -106,17 +108,16 @@ class Badge:
         if self.mode in ("flash", "listening", "transcribing"):
             return  # a transient state is showing; recording text returns afterwards
         self.mode = "recording"
-        self.dot.configure(text="\u25cf", fg=self.colors[FAIL])
+        self.dot.configure(text="\u25cf", fg=COLORS[FAIL])
         self.label.configure(text=recording_text(name, steps, self.hotkey))
         if self.visible:
             self._place()
 
     def show(self) -> None:
         """Show the recording badge."""
-        self._theme()
         if self._recording is not None and self.mode in ("idle", "recording"):
             self.mode = "recording"
-            self.dot.configure(text="\u25cf", fg=self.colors[FAIL])
+            self.dot.configure(text="\u25cf", fg=COLORS[FAIL])
             self.label.configure(text=recording_text(*self._recording, self.hotkey))
         self._present()
 
@@ -148,8 +149,9 @@ class Badge:
     def _place(self) -> None:
         self.window.update_idletasks()
         width = self.window.winfo_reqwidth()
-        x = (self.window.winfo_screenwidth() - width) // 2
-        self.window.geometry(f"+{x}+12")
+        left, top, area_w, _area_h = theme.work_area(self.window)
+        x = left + (area_w - width) // 2
+        self.window.geometry(f"+{x}+{top + self._px(12)}")
 
     def _present(self) -> None:
         self.visible = True

@@ -107,15 +107,19 @@ async def test_status_is_readable_without_taking_voice_focus(config: Config, db:
 
 
 @pytest.mark.parametrize(
-    "index,action",
-    list(enumerate(["system_status", "storage", "volume_get", "brightness_get", "battery"])),
+    ("command", "action"),
+    [
+        ("system status", "system_status"),
+        ("check storage", "storage"),
+        ("check volume", "volume_get"),
+        ("check brightness", "brightness_get"),
+        ("check battery", "battery"),
+    ],
 )
-async def test_home_checks_are_read_only(
-    config: Config, db: Database, index: int, action: str
+async def test_quick_checks_are_read_only(
+    config: Config, db: Database, command: str, action: str
 ) -> None:
-    from dex.ui.home import CHECKS
-
     engine, system, *_ = make_engine(config, db)
-    result = await engine.run(CHECKS[index].command)
+    result = await engine.run(command)
     assert result.ok and len(system.calls) == 1
     assert system.calls[0][0] == action
