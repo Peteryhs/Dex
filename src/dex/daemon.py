@@ -700,7 +700,11 @@ class Daemon:
             if pal is not None and self.badge is not None:
                 pal.post(lambda: self.badge.flash("Command failed", "fail", 2000))
             return None
-        if result is not None and pal is not None and not self.wake.stop_event.is_set():
+        if result is None:
+            log.info("wake run %r skipped (busy or interrupted)", text)
+            return None
+        log.info("wake run %r ok=%s %.0fms", text, result.ok, result.ms)
+        if pal is not None and not self.wake.stop_event.is_set():
             if result.needs_confirm or result.needs_choice or result.ok:
                 pal.post(lambda: self._voice_finished(text, result))
             elif self.badge is not None:

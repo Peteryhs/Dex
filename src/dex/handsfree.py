@@ -147,6 +147,7 @@ class Conversation:
 
     def accept(self, transcript: str) -> None:
         """Called only for verified speech, including an empty standalone wake."""
+        log.info("heard %r", transcript)
         text = normalize(transcript).casefold().replace("’", "'")
         if text in _END:
             self.sleep()
@@ -177,6 +178,7 @@ class Conversation:
         if not clauses or not all(
             starts_with_verb(c) or parse_whole_clause(c) or workflow_words(c) for c in clauses
         ):
+            log.info("ignored %r: no command verb", text)
             if self.awake:
                 self.state("unrecognized")
             return

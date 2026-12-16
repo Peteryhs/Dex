@@ -5,6 +5,7 @@ Imported only by the daemon's UI path (tkinter is not a startup cost).
 
 from __future__ import annotations
 
+import logging
 import queue
 import socket
 import sys
@@ -43,6 +44,8 @@ MORPH_MS = 150
 EXIT_MS = 95
 HOVER_MS = 90
 ANIM_TICK_MS = 16
+
+log = logging.getLogger("dex.ui.palette")
 CHARS_PER_LINE = 74
 DWMWA_BORDER_COLOR = 34
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -197,6 +200,7 @@ class Palette:
         if sys.platform == "win32":  # set before first shown: changing it later hides the window
             self.root.attributes("-toolwindow", True)  # not in Alt+Tab
         self._wake: tuple[socket.socket, socket.socket] | None = None
+        self._win_wake: Any = None
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         if hasattr(self.root.tk, "createfilehandler"):
             # Unix Tcl builds may not marshal cross-thread Tk calls. Wake
@@ -205,6 +209,16 @@ class Palette:
             writer.setblocking(False)
             self._wake = reader, writer
             self.root.tk.createfilehandler(reader, tk.READABLE, self._drain)
+        elif sys.platform == "win32":
+            # Windows Tk has no createfilehandler, and a Tk call from another thread (or
+            # from inside a WndProc) can crash Tcl. A message-only window on this thread
+            # lets other threads wake the message pump without touching Tk.
+            try:
+                from dex.ui.winwake import WinWake
+
+                self._win_wake = WinWake(self._drain_wake)
+            except OSError as exc:
+                log.warning("cross-thread wake window unavailable (%s)", exc)
         self._hide_job: str | None = None
         self._focus_job: str | None = None
         self._debounce_job: str | None = None
@@ -614,15 +628,17 @@ class Palette:
 
     # ---- cross-thread
     def post(self, fn: Callable[[], None]) -> None:
+        self._queue.put(fn)
+        if self._win_wake is not None:
+            self._win_wake.post()
+            return
         wake = self._wake
         if wake is not None:
-            self._queue.put(fn)
             try:
                 wake[1].send(b"x")
             except OSError:
                 pass
             return
-        self._queue.put(fn)
         try:
             self.root.event_generate("<<DexWake>>", when="tail")
         except tk.TclError:
@@ -1493,6 +1509,12 @@ class Palette:
         self.root.quit()
 
     def destroy(self) -> None:
+        if self._win_wake is not None:
+            self._win_wake.close()
+            self._win_wake = None
+        self._queue.put(lambda: None)  # release any queued closures holding Tk objects
+        while not self._queue.empty():
+            self._queue.get_nowait()
         if self._wake is not None and hasattr(self.root.tk, "deletefilehandler"):
             reader, writer = self._wake
             self.root.tk.deletefilehandler(reader)
