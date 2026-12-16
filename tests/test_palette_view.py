@@ -64,7 +64,8 @@ def test_idle_palette_is_compact_with_hint_and_context(palette: Any) -> None:
     palette.show("Zen \u00b7 Page", "browser extension offline", [])
     assert palette.ctx_left.cget("text") == "Zen \u00b7 Page"
     assert palette.ctx_right.cget("text") == "browser extension offline"
-    assert "lock" in palette.rendered_preview()
+    assert palette.rendered_preview() == ""  # a bare bar until there is something to show
+    assert not palette.tail.winfo_manager()
     assert palette.rendered_alts() == [] and palette.rendered_status() == ""
     assert not palette.fb_row.winfo_manager()
     assert palette.shown
@@ -282,3 +283,16 @@ def test_leaving_during_a_run_still_brings_a_failure_back(
     palette.show_result(RunResult(Plan("x", "x"), [StepResult(False, "nope")], False, log_id=0))
     assert palette.shown
     palette.hide()
+
+
+def test_dismiss_rule_closes_on_leaving_even_if_focus_was_never_given() -> None:
+    from dex.ui.dismiss import DismissRule
+
+    rule = DismissRule(ours=1, foreground=2)  # Windows kept the keyboard on window 2
+    assert not rule.should_close(2, clicked_outside=False)
+    assert rule.should_close(2, clicked_outside=True)  # clicking back into that window
+    assert rule.should_close(3, clicked_outside=False)  # switching to another one
+    focused = DismissRule(ours=1, foreground=2)
+    assert not focused.should_close(1, clicked_outside=False)
+    assert not focused.should_close(0, clicked_outside=False)
+    assert focused.should_close(2, clicked_outside=False)

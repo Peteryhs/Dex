@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from dex.types import Preview, RunResult
-from dex.ui import theme
+from dex.ui import dismiss, theme
 from dex.ui.format import INFO, OK, WARN
 from dex.ui.palette_model import (
     FeedbackRequest,
@@ -30,9 +30,9 @@ BG, FG, COLORS = theme.BG, theme.FG, theme.COLORS
 WIDTH = 720  # design pixels at 100% scaling
 FADE_STEPS = (0.55, 0.8, 0.92, 1.0)
 PLACEHOLDER = "What should Dex do?"
-KEY_HINTS = (("Enter", "run"), ("Tab", "choose"), ("\u2191\u2193", "history"), ("Esc", "close"))
+WATCH_MS = 60
 DEBOUNCE_MS = 60
-BLUR_CHECK_MS = 100  # lets focus settle before deciding the palette was left
+BLUR_CHECK_MS = 100  # lets focus settle (only used where there is no Windows watcher)
 CHARS_PER_LINE = 78
 MAX_ALT_ROWS = 13  # 12 step rows plus a "+N more" row
 DWMWA_BORDER_COLOR = 34
@@ -84,11 +84,14 @@ class Palette:
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=BG)
+        if sys.platform == "win32":  # set before first shown: changing it later hides the window
+            self.root.attributes("-toolwindow", True)  # not in Alt+Tab
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._hide_job: str | None = None
         self._debounce_job: str | None = None
         self._fade_job: str | None = None
         self._blur_job: str | None = None
+        self._watch_job: str | None = None
         self._programmatic = False
         self._hidden_for_input = False
         self._styled = False
@@ -108,21 +111,18 @@ class Palette:
         self.frame.configure(highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
         self.frame.pack(fill="both", expand=True)
 
-        ctx = tk.Frame(self.frame, bg=BG)
-        ctx.pack(fill="x", padx=self._px(20), pady=(self._px(14), 0))
-        tk.Label(ctx, text="DEX", font=self.fonts["brand"], bg=BG, fg=theme.ACCENT).pack(
-            side="left", padx=(0, self._px(10))
+        self.ctx_left = tk.Label(
+            self.frame, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w"
         )
-        self.ctx_left = tk.Label(ctx, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO])
-        self.ctx_left.pack(side="left")
-        self.ctx_right = tk.Label(ctx, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[WARN])
-        self.ctx_right.pack(side="right")
-
-        search = tk.Frame(self.frame, bg=theme.SURFACE)
-        search.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
+        self.search = search = tk.Frame(self.frame, bg=theme.SURFACE)
+        search.pack(fill="x")
         tk.Label(
             search, text="\u276f", font=self.fonts["entry"], bg=theme.SURFACE, fg=theme.ACCENT
-        ).pack(side="left", padx=(self._px(14), self._px(10)))
+        ).pack(side="left", padx=(self._px(18), self._px(12)))
+        self.ctx_right = tk.Label(
+            search, text="", font=self.fonts["ctx"], bg=theme.SURFACE, fg=COLORS[WARN]
+        )
+        self.ctx_right.pack(side="right", padx=(self._px(8), self._px(16)))
         self.var = tk.StringVar()
         _KEEPALIVE.append(self.var)
         self.entry = tk.Entry(
@@ -130,14 +130,14 @@ class Palette:
             insertbackground=theme.ACCENT, insertwidth=self._px(2), relief="flat",
             borderwidth=0, highlightthickness=0, selectbackground=theme.SELECTED,
         )  # fmt: skip
-        self.entry.pack(side="left", fill="x", expand=True, ipady=self._px(11), padx=(0, 8))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=self._px(15))
         self.placeholder = tk.Label(
             self.entry, text=PLACEHOLDER, font=self.fonts["entry"], bg=theme.SURFACE,
             fg=theme.MUTED, borderwidth=0, padx=0, pady=0, cursor="xterm",
         )  # fmt: skip
         self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
 
-        self._build_footer()
+        self.tail = tk.Frame(self.frame, bg=BG, height=self._px(10))
         self.preview_box = self._text_box()
         self.alt_frame = tk.Frame(self.frame, bg=BG)
         self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_ALT_ROWS)]
@@ -177,18 +177,6 @@ class Palette:
     # ---- widget factories
     def _px(self, value: int) -> int:
         return round(value * self.scale)
-
-    def _build_footer(self) -> None:
-        footer = tk.Frame(self.frame, bg=theme.SURFACE)
-        footer.pack(side="bottom", fill="x", pady=(self._px(12), 0))
-        for key, action in KEY_HINTS:
-            tk.Label(
-                footer, text=key, font=self.fonts["key"], bg=theme.BORDER, fg=FG,
-                padx=self._px(5),
-            ).pack(side="left", padx=(self._px(14), self._px(5)), pady=self._px(7))  # fmt: skip
-            tk.Label(
-                footer, text=action, font=self.fonts["key"], bg=theme.SURFACE, fg=theme.MUTED
-            ).pack(side="left")
 
     def _text_box(self) -> tk.Text:
         box = tk.Text(
@@ -250,9 +238,14 @@ class Palette:
         view = self.model.view()
         self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, FG))
         self.ctx_right.configure(text=view.notice, fg=COLORS.get(view.notice_level, FG))
+        self.ctx_left.pack_forget()
+        if view.mode in ("review", "choose"):
+            self.ctx_left.pack(
+                fill="x", padx=self._px(20), pady=(self._px(8), 0), before=self.search
+            )
         if view.entry_text is not None:
             self._set_entry(view.entry_text)
-        segments = view.preview or ([(view.hint, INFO)] if view.hint else [])
+        segments = view.preview
         self._fill(self.preview_box, segments, dim=view.preview_dim)
         self._fill(self.status_box, view.status)
         self.preview_box.pack_forget()
@@ -290,6 +283,9 @@ class Palette:
             else:
                 self.fb_saved.configure(text=f"Saved: {view.feedback.split(':', 1)[1]}")
                 self.fb_saved.pack(side="right")
+        self.tail.pack_forget()
+        if segments or view.alts or view.status or view.feedback != "hidden":
+            self.tail.pack(side="bottom", fill="x")
         self._sync_placeholder()
         self._resize()
         return view
@@ -383,6 +379,7 @@ class Palette:
         self.root.attributes("-topmost", True)
         self._style_window()
         self._grab_focus()
+        self._start_watching()
         self._fade(1)
 
     def _fade(self, step: int) -> None:
@@ -425,7 +422,9 @@ class Palette:
             try:
                 from dex.adapters import winutil
 
-                winutil.focus_window(winutil.tk_toplevel_hwnd(self.root.winfo_id()))
+                hwnd = winutil.tk_toplevel_hwnd(self.root.winfo_id())
+                if not winutil.focus_window(hwnd):
+                    winutil.force_focus(hwnd)
             except Exception:
                 pass
         self.root.focus_force()
@@ -435,21 +434,51 @@ class Palette:
         self._cancel_hide()
         self._cancel_debounce()
         self._cancel_blur()
+        self._stop_watching()
         self.shown = False
         self._cancel_fade()
         self.root.withdraw()
 
     def _on_focus_out(self, _event: object = None) -> None:
         self._cancel_blur()
-        if self.shown:
+        if self.shown and self._watch_job is None:
             self._blur_job = self.root.after(BLUR_CHECK_MS, self._hide_if_unfocused)
 
     def _hide_if_unfocused(self) -> None:
         """Close when the user moves to another window, like a launcher. State is kept, so a
         running command, choice or workflow review is still there on the next summon."""
         self._blur_job = None
-        if not self.shown or self._has_focus():
+        if self.shown and not self._has_focus():
+            self._dismiss()
+
+    def _start_watching(self) -> None:
+        self._stop_watching()
+        try:
+            from dex.adapters import winutil
+
+            if sys.platform != "win32":
+                return
+            watch = dismiss.watcher(winutil.tk_toplevel_hwnd(self.root.winfo_id()))
+        except Exception:
             return
+        if watch is not None:
+            self._watch_job = self.root.after(WATCH_MS, lambda: self._watch(watch))
+
+    def _watch(self, watch: dismiss.Watcher) -> None:
+        self._watch_job = None
+        if not self.shown:
+            return
+        if watch.should_close():
+            self._dismiss()
+        else:
+            self._watch_job = self.root.after(WATCH_MS, lambda: self._watch(watch))
+
+    def _stop_watching(self) -> None:
+        if self._watch_job is not None:
+            self.root.after_cancel(self._watch_job)
+            self._watch_job = None
+
+    def _dismiss(self) -> None:
         if self.model.mode == "running":
             self.hide_for_input()  # stays away on success, comes back if it needs attention
         else:
@@ -657,6 +686,7 @@ class Palette:
         self._cancel_hide()
         self._cancel_debounce()
         self._cancel_blur()
+        self._stop_watching()
         self._cancel_fade()
         try:
             if self._owns_root:
