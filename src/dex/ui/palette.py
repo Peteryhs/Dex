@@ -16,7 +16,7 @@ from typing import Any
 from dex.storage.db import WorkflowRecord
 from dex.types import Preview, RunResult
 from dex.ui import dismiss, theme
-from dex.ui.format import INFO, OK, WARN
+from dex.ui.format import FAIL, INFO, OK, WARN
 from dex.ui.palette_model import (
     MAX_STEP_ROWS,
     FeedbackRequest,
@@ -41,7 +41,7 @@ MORPH_MS = 150
 EXIT_MS = 95
 HOVER_MS = 90
 ANIM_TICK_MS = 16
-CHARS_PER_LINE = 78
+CHARS_PER_LINE = 74
 DWMWA_BORDER_COLOR = 34
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
@@ -131,12 +131,16 @@ class Palette:
         self.scale = theme.scale(self.root)
         self.width = self._px(WIDTH)
         family = theme.family(self.root)
+        mono = theme.mono_family(self.root)
         self.fonts: dict[str, Any] = {
             "brand": (family, 9, "bold"),
             "ctx": (family, 9),
-            "key": (family, 8),
-            "entry": (family, 18),
+            "key": (mono, 8),
+            "mono": (mono, 10),
+            "label": (family, 10),
+            "entry": (theme.display_family(self.root), 17),
             "body": (family, 11),
+            "body_semi": theme.font_semibold(self.root, 11),
         }
         self.icons = theme.load_icons(self.root, self.scale)
 
@@ -152,7 +156,7 @@ class Palette:
         if "dex" in self.icons:
             tk.Label(
                 search, image=self.icons["dex"], bg=theme.SURFACE, bd=0
-            ).pack(side="left", padx=(self._px(16), self._px(10)))
+            ).pack(side="left", padx=(self._px(16), self._px(12)))
         else:
             tk.Label(
                 search, text="\u276f", font=self.fonts["entry"], bg=theme.SURFACE, fg=theme.ACCENT
@@ -160,35 +164,68 @@ class Palette:
         self.ctx_right = tk.Label(
             search, text="", font=self.fonts["ctx"], bg=theme.SURFACE, fg=COLORS[WARN]
         )
-        self.ctx_right.pack(side="right", padx=(self._px(8), self._px(16)))
-        self.voice_hint = tk.Label(
+        self.voice_hint_wrap = tk.Frame(
             search,
+            bg=theme.BG,
+            highlightthickness=1,
+            highlightbackground=theme.BORDER_SUBTLE,
+        )
+        self.voice_hint = tk.Label(
+            self.voice_hint_wrap,
             image=self.icons.get("voice_sm", ""),
             compound="left",
-            font=self.fonts["ctx"],
-            bg=theme.SURFACE,
+            font=self.fonts["key"],
+            bg=theme.BG,
             fg=theme.MUTED,
+            padx=self._px(8),
+            pady=self._px(3),
         )
+        self.voice_hint.pack()
         self.var = tk.StringVar(master=self.root)
         _KEEPALIVE.append(self.var)
         self.entry = tk.Entry(
             search, textvariable=self.var, font=self.fonts["entry"], bg=theme.SURFACE, fg=FG,
             insertbackground=theme.ACCENT, insertwidth=self._px(2), relief="flat",
-            borderwidth=0, highlightthickness=0, selectbackground=theme.SELECTED,
+            borderwidth=0, highlightthickness=0, selectbackground=theme.SELECTED, width=1,
         )  # fmt: skip
-        self.entry.pack(side="left", fill="x", expand=True, ipady=self._px(15))
+        self.entry.pack(
+            side="left", fill="x", expand=True, ipady=self._px(14), padx=(0, self._px(8))
+        )
         self.placeholder = tk.Label(
             self.entry, text=PLACEHOLDER, font=self.fonts["entry"], bg=theme.SURFACE,
             fg=theme.MUTED, borderwidth=0, padx=0, pady=0, cursor="xterm",
         )  # fmt: skip
         self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
 
-        self.tail = tk.Frame(self.frame, bg=BG, height=self._px(10))
-        self.preview_box = self._text_box()
+        self.divider = tk.Frame(self.frame, bg=theme.BORDER_SUBTLE, height=1)
+        self.tail = tk.Frame(self.frame, bg=BG, height=self._px(12))
+
+        self.preview_wrap = tk.Frame(self.frame, bg=BG)
+        self.preview_icon = tk.Label(self.preview_wrap, bg=BG, bd=0)
+        self.preview_icon.pack(side="left", anchor="n", padx=(0, self._px(10)), pady=self._px(2))
+        self.preview_box = self._text_box(self.preview_wrap, BG)
+        self.preview_box.pack(side="left", fill="x", expand=True)
+
         self.alt_frame = tk.Frame(self.frame, bg=BG)
         self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_STEP_ROWS)]
-        self.status_box = self._text_box()
-        self.status_box.configure(tabs=(self._px(112),), spacing1=self._px(3), spacing3=self._px(3))
+
+        self.status_card = tk.Frame(
+            self.frame,
+            bg=theme.CARD,
+            highlightthickness=1,
+            highlightbackground=theme.BORDER_SUBTLE,
+        )
+        self.status_bar = tk.Frame(self.status_card, bg=theme.ACCENT, width=self._px(3))
+        self.status_bar.pack(side="left", fill="y")
+        self.status_icon = tk.Label(self.status_card, bg=theme.CARD, bd=0)
+        self.status_icon.pack(
+            side="left", anchor="n", padx=(self._px(12), self._px(10)), pady=self._px(11)
+        )
+        self.status_box = self._text_box(self.status_card, theme.CARD)
+        self.status_box.configure(tabs=(self._px(104),), spacing1=self._px(3), spacing3=self._px(3))
+        self.status_box.pack(
+            side="left", fill="x", expand=True, padx=(0, self._px(14)), pady=self._px(10)
+        )
 
         self.edit_bar = tk.Frame(self.frame, bg=BG)
         self.position = tk.Label(self.edit_bar, font=self.fonts["ctx"], fg=theme.MUTED, bg=BG)
@@ -207,10 +244,18 @@ class Palette:
             )
 
         self.fb_row = tk.Frame(self.frame, bg=BG)
-        self.copy_btn = self._flat_button(self.fb_row, "Copy result", self._copy)
-        self.btn_good = self._flat_button(self.fb_row, "Good", lambda: self.rate("good"))
-        self.btn_bad = self._flat_button(self.fb_row, "Bad", lambda: self.rate("bad"))
-        self.fb_saved = tk.Label(self.fb_row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[OK])
+        self.copy_btn = self._flat_button(
+            self.fb_row, " Copy result", self._copy, icon_key="copy_sm"
+        )
+        self.btn_good = self._flat_button(
+            self.fb_row, " Good", lambda: self.rate("good"), icon_key="thumb_up_sm"
+        )
+        self.btn_bad = self._flat_button(
+            self.fb_row, " Bad", lambda: self.rate("bad"), icon_key="thumb_down_sm"
+        )
+        self.fb_saved = tk.Label(
+            self.fb_row, text="", font=self.fonts["body_semi"], bg=BG, fg=COLORS[OK]
+        )
 
         self.var.trace_add("write", self._on_var)
         self.entry.bind("<Return>", self._on_enter)
@@ -247,14 +292,21 @@ class Palette:
     def _px(self, value: int) -> int:
         return round(value * self.scale)
 
-    def _text_box(self) -> tk.Text:
+    def _text_box(self, parent: tk.Frame, bg: str) -> tk.Text:
         box = tk.Text(
-            self.frame, font=self.fonts["body"], bg=BG, fg=FG, height=1, width=1, wrap="word",
+            parent, font=self.fonts["body"], bg=bg, fg=FG, height=1, width=1, wrap="word",
             relief="flat", borderwidth=0, highlightthickness=0, state="disabled", cursor="arrow",
             takefocus=0,
         )  # fmt: skip
         for level, color in COLORS.items():
             box.tag_configure(level, foreground=color)
+        box.tag_configure("semi_ok", foreground=COLORS[OK], font=self.fonts["body_semi"])
+        box.tag_configure("semi_fail", foreground=COLORS[FAIL], font=self.fonts["body_semi"])
+        box.tag_configure("semi_warn", foreground=COLORS[WARN], font=self.fonts["body_semi"])
+        box.tag_configure("semi_text", foreground=FG, font=self.fonts["body_semi"])
+        box.tag_configure("semi_accent", foreground=theme.ACCENT, font=self.fonts["body_semi"])
+        box.tag_configure("metric_val", foreground=FG, font=self.fonts["mono"])
+        box.tag_configure("metric_muted", foreground=theme.MUTED, font=self.fonts["mono"])
         return box
 
     def _alt_row(self, index: int) -> dict[str, Any]:
@@ -269,8 +321,8 @@ class Palette:
         label = tk.Label(row, text="", font=font, bg=BG, fg=FG, anchor="w")
         detail = tk.Label(row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w")
         bar.pack(side="left", fill="y")
-        icon.pack(side="left", padx=(self._px(8), 0))
-        tag.pack(side="left", padx=(self._px(6), 0), pady=self._px(6))
+        icon.pack(side="left", padx=(self._px(10), 0))
+        tag.pack(side="left", padx=(self._px(6), 0), pady=self._px(7))
         dot.pack(side="left")
         label.pack(side="left", padx=(self._px(4), 0))
         detail.pack(side="left", padx=(self._px(10), 0))
@@ -288,11 +340,23 @@ class Palette:
         command: Callable[[], object],
         base_bg: str = theme.SURFACE,
         hover_bg: str = theme.SELECTED,
+        icon_key: str | None = None,
     ) -> tk.Label:
+        icon = self.icons.get(icon_key, "") if icon_key else ""
         label = tk.Label(
-            parent, text=text, font=self.fonts["ctx"], bg=base_bg, fg=COLORS[INFO],
-            cursor="hand2", padx=self._px(10), pady=self._px(3),
-        )  # fmt: skip
+            parent,
+            text=text,
+            image=icon,
+            compound="left",
+            font=self.fonts["label"],
+            bg=base_bg,
+            fg=COLORS[INFO],
+            cursor="hand2",
+            padx=self._px(10),
+            pady=self._px(4),
+            highlightthickness=1,
+            highlightbackground=theme.BORDER_SUBTLE,
+        )
         hover_job: list[str | None] = [None]
         hovered = [False]
 
@@ -308,7 +372,10 @@ class Palette:
                 hover_job[0] = None
             start_bg = str(label.cget("bg"))
             end_bg = hover_bg if target_in else base_bg
-            label.configure(fg=FG if target_in else COLORS[INFO])
+            label.configure(
+                fg=FG if target_in else COLORS[INFO],
+                highlightbackground=theme.BORDER if target_in else theme.BORDER_SUBTLE,
+            )
             if not self._owns_root:
                 label.configure(bg=end_bg)
                 return
@@ -374,24 +441,69 @@ class Palette:
             )
         if view.entry_text is not None:
             self._set_entry(view.entry_text)
-        self.voice_hint.pack_forget()
-        if idle and empty and not view.notice and not view.status:
+
+        self.ctx_right.pack_forget()
+        self.voice_hint_wrap.pack_forget()
+        if view.notice:
+            self.ctx_right.pack(
+                side="right", padx=(self._px(8), self._px(18)), before=self.entry
+            )
+        elif idle and empty and not view.status:
             voice_key = self.voice_shortcut()
             if voice_key:
-                self.voice_hint.configure(text=f"  {voice_key}")
-                self.voice_hint.pack(side="right", before=self.ctx_right, padx=(self._px(4), 0))
+                self.voice_hint.configure(text=f" {voice_key}")
+                self.voice_hint_wrap.pack(
+                    side="right",
+                    padx=(self._px(8), self._px(16)),
+                    pady=self._px(10),
+                    before=self.entry,
+                )
+
         segments = view.preview if (not view.status or view.mode == "review") else []
         self._fill(self.preview_box, segments, dim=view.preview_dim)
-        self._fill(self.status_box, view.status)
-        self.preview_box.pack_forget()
-        self.alt_frame.pack_forget()
-        self.edit_bar.pack_forget()
-        self.status_box.pack_forget()
-        self.fb_row.pack_forget()
-        for w in (self.copy_btn, self.btn_good, self.btn_bad, self.fb_saved):
+        self._fill_status(view.status)
+
+        for w in (
+            self.divider,
+            self.preview_wrap,
+            self.alt_frame,
+            self.edit_bar,
+            self.status_card,
+            self.fb_row,
+            self.tail,
+        ):
             w.pack_forget()
+        for btn in (self.copy_btn, self.btn_good, self.btn_bad, self.fb_saved):
+            btn.pack_forget()
+
+        has_body = bool(
+            segments or view.alts or view.status
+            or view.feedback != "hidden" or view.mode == "review"
+        )
+        if has_body:
+            self.divider.pack(fill="x")
+
         if segments:
-            self.preview_box.pack(fill="x", padx=self._px(20), pady=(self._px(12), 0))
+            if view.preview_dim:
+                first = segments[0][0]
+                key = "fail_sm" if first.startswith("\u2717 ") else (
+                    "warn_sm" if first.startswith("! ") else "ok_sm"
+                )
+                p_bg = theme.CARD
+                self.preview_wrap.configure(
+                    bg=p_bg,
+                    highlightthickness=1,
+                    highlightbackground=theme.BORDER_SUBTLE,
+                    padx=self._px(14),
+                    pady=self._px(10),
+                )
+            else:
+                key, p_bg = "info_sm", BG
+                self.preview_wrap.configure(bg=p_bg, highlightthickness=0, padx=0, pady=0)
+            self.preview_icon.configure(image=self.icons.get(key, ""), bg=p_bg)
+            self.preview_box.configure(bg=p_bg)
+            self.preview_wrap.pack(fill="x", padx=self._px(16), pady=(self._px(12), 0))
+
         if view.alts:
             self.alt_frame.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
         for i, parts in enumerate(self.alt_rows):
@@ -405,27 +517,32 @@ class Palette:
             row.pack(fill="x")
             parts["bar"].configure(bg=theme.ACCENT if alt.selected else BG)
             kind_icon = self.icons.get(f"{alt.kind}_sm")
-            if kind_icon is not None:
-                parts["icon"].configure(image=kind_icon, bg=bg)
-            else:
-                parts["icon"].configure(image="", bg=bg)
+            parts["icon"].configure(image=kind_icon if kind_icon is not None else "", bg=bg)
             parts["tag"].configure(text=alt.kind, bg=bg)
             parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
-            parts["label"].configure(text=alt.label, bg=bg, fg=COLORS.get(alt.level, FG))
+            parts["label"].configure(
+                text=alt.label,
+                bg=bg,
+                fg=COLORS.get(alt.level, FG),
+                font=self.fonts["body_semi" if alt.selected else "body"],
+            )
             detail = alt.detail + ("   remembered" if alt.remembered else "")
             parts["detail"].configure(text=detail, bg=bg)
+
         review = self.model.review
         if view.mode == "review" and review:
             n = len(review.draft.steps)
             self.position.configure(text=f"Step {review.selected + 1} of {n}" if n else "No steps")
             self.action.configure(text="Replace" if review.confirm_replace else "Save")
-            self.edit_bar.pack(fill="x", padx=self._px(20), pady=(self._px(10), 0))
+            self.edit_bar.pack(fill="x", padx=self._px(18), pady=(self._px(10), 0))
+
         if view.status:
-            self.status_box.pack(fill="x", padx=self._px(20), pady=(self._px(12), 0))
+            self.status_card.pack(fill="x", padx=self._px(16), pady=(self._px(12), 0))
+
         if view.feedback != "hidden" or (idle and view.status):
-            self.fb_row.pack(fill="x", padx=self._px(20), pady=(self._px(8), 0))
+            self.fb_row.pack(fill="x", padx=self._px(16), pady=(self._px(10), 0))
             if idle and view.status:
-                self.copy_btn.configure(text="Copy result")
+                self.copy_btn.configure(text=" Copy result")
                 self.copy_btn.pack(side="left")
             if view.feedback == "buttons":
                 self.btn_bad.pack(side="right", padx=(self._px(8), 0))
@@ -433,11 +550,8 @@ class Palette:
             elif view.feedback != "hidden":
                 self.fb_saved.configure(text=f"Saved: {view.feedback.split(':', 1)[1]}")
                 self.fb_saved.pack(side="right")
-        self.tail.pack_forget()
-        if (
-            segments or view.alts or view.status
-            or view.feedback != "hidden" or view.mode == "review"
-        ):
+
+        if has_body:
             self.tail.pack(side="bottom", fill="x")
         self._sync_placeholder(view.mode)
         self._resize()
@@ -461,20 +575,64 @@ class Palette:
         box.configure(state="normal")
         box.delete("1.0", "end")
         for i, (text, level) in enumerate(segments):
-            if i and box is self.status_box:
-                box.insert("end", "\n")
-            if level == "metrics" and not dim:
-                for j, line in enumerate(text.splitlines()):
-                    if j:
-                        box.insert("end", "\n")
-                    name, _, value = line.partition(" ")
-                    box.insert("end", name[:1].upper() + name[1:] + "\t", "accent")
-                    box.insert("end", value, "info" if "unavailable" in value else "text")
+            if dim and i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! ")):
+                box.insert("end", text[2:], "semi_text")
             else:
                 box.insert("end", text, "info" if dim else level)
         lines = str(box.get("1.0", "end-1c")).split("\n")
         count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
-        box.configure(height=min(count, 7 if box is self.status_box else 3), state="disabled")
+        box.configure(height=min(count, 3), state="disabled")
+        box.yview_moveto(0)
+
+    def _fill_status(self, segments: list[tuple[str, str]]) -> None:
+        box = self.status_box
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        if not segments:
+            box.configure(height=1, state="disabled")
+            return
+
+        levels = [lvl for _, lvl in segments]
+        if "metrics" in levels:
+            accent, icon_key = theme.ACCENT, "system_sm"
+        elif FAIL in levels:
+            accent, icon_key = COLORS[FAIL], "fail_sm"
+        elif WARN in levels:
+            accent, icon_key = COLORS[WARN], "warn_sm"
+        elif OK in levels:
+            accent, icon_key = COLORS[OK], "ok_sm"
+        else:
+            accent, icon_key = theme.ACCENT, "info_sm"
+
+        self.status_bar.configure(bg=accent)
+        self.status_icon.configure(image=self.icons.get(icon_key, ""))
+
+        for i, (text, level) in enumerate(segments):
+            if i:
+                box.insert("end", "\n")
+            if level == "metrics":
+                for j, line in enumerate(text.splitlines()):
+                    if j:
+                        box.insert("end", "\n")
+                    name, _, value = line.partition(" ")
+                    label = "CPU" if name.lower() == "cpu" else name[:1].upper() + name[1:]
+                    box.insert("end", label + "\t", "semi_accent")
+                    val_tag = "metric_muted" if "unavailable" in value else "metric_val"
+                    box.insert("end", value, val_tag)
+            else:
+                display = text
+                if i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! ")):
+                    display = text[2:]
+                tag = {
+                    OK: "semi_text",
+                    FAIL: "semi_fail",
+                    WARN: "semi_warn",
+                }.get(level, level)
+                box.insert("end", display, tag)
+
+        lines = str(box.get("1.0", "end-1c")).split("\n")
+        count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
+        box.configure(height=min(count, 7), state="disabled")
         box.yview_moveto(0)
 
     def _resize(self) -> None:
@@ -536,16 +694,15 @@ class Palette:
     def rendered_preview(self) -> str:
         return (
             str(self.preview_box.get("1.0", "end")).strip()
-            if self.preview_box.winfo_manager()
+            if self.preview_wrap.winfo_manager()
             else ""
         )
 
     def rendered_status(self) -> str:
-        return (
-            str(self.status_box.get("1.0", "end")).strip()
-            if self.status_box.winfo_manager()
-            else ""
-        )
+        if not self.status_card.winfo_manager():
+            return ""
+        raw = "\n".join(text for text, _ in self.model.view().status).strip()
+        return raw or str(self.status_box.get("1.0", "end")).strip()
 
     # ---- visibility
     def show(
@@ -893,7 +1050,7 @@ class Palette:
             self._activity()
             self.root.clipboard_clear()
             self.root.clipboard_append(self.rendered_status())
-            self.copy_btn.configure(text="Copied")
+            self.copy_btn.configure(text=" Copied")
         return "break"
 
     def _move_step(self, delta: int) -> str:

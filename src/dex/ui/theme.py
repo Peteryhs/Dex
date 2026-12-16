@@ -15,9 +15,11 @@ from typing import Any
 from dex.ui.format import FAIL, INFO, OK, WARN
 
 BG = "#0d1321"
+CARD = "#11192b"
 SURFACE = "#151e32"
 SELECTED = "#1f3052"
 BORDER = "#283a5e"
+BORDER_SUBTLE = "#1e2c48"
 FG = "#edf2fc"
 MUTED = "#8da0c4"
 ACCENT = "#64a8ff"
@@ -29,8 +31,10 @@ COLORS = {
     "text": FG,
     "accent": ACCENT,
     "bg": BG,
+    "card": CARD,
     "panel": SURFACE,
     "border": BORDER,
+    "border_subtle": BORDER_SUBTLE,
     "fg": FG,
     "muted": MUTED,
     "selected": SELECTED,
@@ -39,20 +43,30 @@ COLORS = {
 
 # First installed family wins; Tk's own default is used if none are.
 TEXT_FAMILIES = ("Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Inter", "Cantarell")
+DISPLAY_FAMILIES = ("Segoe UI Variable Display", "Segoe UI Variable Text", *TEXT_FAMILIES)
+SEMIBOLD_FAMILIES = ("Segoe UI Variable Text Semibold", "Segoe UI Semibold")
+MONO_FAMILIES = ("Cascadia Mono", "Cascadia Code", "Consolas", "SF Mono", "DejaVu Sans Mono")
 
 ICON_NAMES = (
     "dex",
-    "system",
-    "storage",
-    "volume",
-    "brightness",
-    "battery",
+    "ok",
+    "fail",
+    "warn",
+    "info",
     "voice",
     "app",
     "site",
     "file",
+    "copy",
+    "thumb_up",
+    "thumb_down",
+    "system",
+    "storage",
+    "memory",
+    "battery",
+    "clock",
 )
-SMALL_ICON_NAMES = ("voice", "app", "site", "file")
+SMALL_ICON_NAMES = ICON_NAMES[1:]
 
 
 def _cubic_bezier(t: float, x1: float, y1: float, x2: float, y2: float) -> float:
@@ -105,8 +119,11 @@ def load_icons(root: tk.Misc, display_scale: float) -> dict[str, tk.PhotoImage]:
         return {}
     try:
         sheet = tk.PhotoImage(master=root, file=str(path))
+        sheet_w = sheet.width()
         icons: dict[str, tk.PhotoImage] = {}
         for i, name in enumerate(ICON_NAMES):
+            if (i + 1) * size > sheet_w:
+                break
             icon = tk.PhotoImage(master=root, width=size, height=size)
             icon.tk.call(str(icon), "copy", str(sheet), "-from", i * size, 0, (i + 1) * size, size)
             icons[name] = icon
@@ -132,12 +149,33 @@ def enable_dpi_awareness() -> None:
         pass
 
 
-def family(root: tk.Misc) -> str:
+def _first_installed(root: tk.Misc, candidates: tuple[str, ...], fallback: str) -> str:
     installed = set(tkfont.families(root))
-    for name in TEXT_FAMILIES:
+    for name in candidates:
         if name in installed:
             return name
-    return str(tkfont.nametofont("TkDefaultFont", root=root).actual("family"))
+    return fallback
+
+
+def family(root: tk.Misc) -> str:
+    default = str(tkfont.nametofont("TkDefaultFont", root=root).actual("family"))
+    return _first_installed(root, TEXT_FAMILIES, default)
+
+
+def display_family(root: tk.Misc) -> str:
+    return _first_installed(root, DISPLAY_FAMILIES, family(root))
+
+
+def font_semibold(root: tk.Misc, size: int) -> tuple[str, ...]:
+    installed = set(tkfont.families(root))
+    for name in SEMIBOLD_FAMILIES:
+        if name in installed:
+            return (name, size)  # type: ignore[return-value]
+    return (family(root), size, "bold")  # type: ignore[return-value]
+
+
+def mono_family(root: tk.Misc) -> str:
+    return _first_installed(root, MONO_FAMILIES, "TkFixedFont")
 
 
 def scale(root: tk.Misc) -> float:

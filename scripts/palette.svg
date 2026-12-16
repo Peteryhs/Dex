@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 48" width="480" height="48">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 816 48" width="816" height="48">
   <!-- Render to src/dex/assets/palette-{32,48}.png at heights 32 and 48. -->
   <defs>
     <linearGradient id="azure" x2=".85" y2="1">
@@ -10,86 +10,76 @@
     <linearGradient id="ice" x2=".85" y2="1">
       <stop stop-color="#bdf2ff"/><stop offset="1" stop-color="#4396ff"/>
     </linearGradient>
-    <linearGradient id="mint" x2=".75" y2="1">
-      <stop stop-color="#7af5cf"/><stop offset=".6" stop-color="#34cfa0"/><stop offset="1" stop-color="#0d8a68"/>
-    </linearGradient>
-    <linearGradient id="sun" x2=".5" y2="1">
-      <stop stop-color="#ffe680"/><stop offset="1" stop-color="#f59e3d"/>
-    </linearGradient>
-    <linearGradient id="coral" x2=".7" y2="1">
-      <stop stop-color="#ff99a8"/><stop offset="1" stop-color="#d94f70"/>
-    </linearGradient>
-    <linearGradient id="slate" x2=".8" y2="1">
-      <stop stop-color="#a8beea"/><stop offset="1" stop-color="#5a77ad"/>
-    </linearGradient>
   </defs>
-  <!-- 0: Dex Folded D -->
+  <!-- 0: dex -->
   <path fill="url(#cobalt)" d="M6 8Q6 4 10 4H23A20 20 0 1 1 23 44H10Q6 44 6 40L17 34H23A10 10 0 1 0 23 14H17Z"/>
   <path fill="url(#azure)" d="M6 8Q6 4 10 4H23Q34 4 40 14Q34 9 24 13L6 25Z"/>
   <path fill="url(#ice)" d="M6 9L17 16V31L6 39Z"/>
-  <path fill="url(#azure)" d="M6 24L30 43Q27 44 23 44H10Q6 44 6 40Z"/>
-  <!-- 1: System / Activity -->
-  <g transform="translate(48)">
-    <path fill="url(#cobalt)" d="M20 31H28L30 40H18Z"/>
-    <rect x="12" y="39" width="24" height="4" rx="2" fill="#4e82f5"/>
-    <rect x="2" y="5" width="44" height="31" rx="6" fill="url(#cobalt)"/>
-    <path fill="#edf2fc" opacity=".16" d="M2 11Q2 5 8 5H40Q46 5 46 11V13L2 29Z"/>
-    <path fill="none" stroke="#edf2fc" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M8 22H15L19 13L25 29L30 17L33 22H40"/>
+  <!-- 1: ok (check-circle-2) -->
+  <g transform="translate(48)" fill="none" stroke="#5ce0b8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="24" cy="24" r="17"/><path d="M16 24.5L21.5 30L33 18.5"/>
   </g>
-  <!-- 2: Storage -->
-  <g transform="translate(96)">
-    <path fill="url(#azure)" d="M5 12H43V35C43 47 5 47 5 35Z"/>
-    <path fill="#edf2fc" opacity=".55" d="M5 20C5 31 43 31 43 20V23C43 34 5 34 5 23Z"/>
-    <ellipse cx="24" cy="12" rx="19" ry="8" fill="url(#ice)"/>
-    <ellipse cx="24" cy="11" rx="12" ry="4" fill="#dbf7ff" opacity=".55"/>
-    <circle cx="35" cy="35" r="2.2" fill="#edf2fc"/>
+  <!-- 2: fail (x-circle) -->
+  <g transform="translate(96)" fill="none" stroke="#ff7b89" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="24" cy="24" r="17"/><path d="M17.5 17.5L30.5 30.5M30.5 17.5L17.5 30.5"/>
   </g>
-  <!-- 3: Volume -->
-  <g transform="translate(144)">
-    <rect x="3" y="16" width="15" height="16" rx="4" fill="#6d78e6"/>
-    <path fill="url(#coral)" d="M10 16L22 6Q26 3 26 9V39Q26 45 22 42L10 32Z"/>
-    <path fill="none" stroke="url(#coral)" stroke-width="4" stroke-linecap="round" d="M32 16Q39 24 32 32M38 10Q51 24 38 38"/>
+  <!-- 3: warn (alert-triangle) -->
+  <g transform="translate(144)" fill="none" stroke="#f6bd60" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21.4 8.5L7.4 33A3 3 0 0 0 10 37.5H38A3 3 0 0 0 40.6 33L26.6 8.5A3 3 0 0 0 21.4 8.5Z"/>
+    <path d="M24 18V26"/><circle cx="24" cy="31.5" r="0.8" fill="#f6bd60"/>
   </g>
-  <!-- 4: Brightness -->
-  <g transform="translate(192)">
-    <path stroke="url(#sun)" stroke-width="4.5" stroke-linecap="round" d="M24 3V7M24 41V45M3 24H7M41 24H45M9 9L12 12M36 36L39 39M9 39L12 36M36 12L39 9"/>
-    <circle cx="24" cy="24" r="13" fill="url(#sun)"/>
-    <path fill="#fff" opacity=".2" d="M13 26Q12 12 27 13Q37 15 34 21Z"/>
+  <!-- 4: info -->
+  <g transform="translate(192)" fill="none" stroke="#64a8ff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="24" cy="24" r="17"/><path d="M24 22V32"/><circle cx="24" cy="16.5" r="0.8" fill="#64a8ff"/>
   </g>
-  <!-- 5: Battery -->
-  <g transform="translate(240)">
-    <rect x="38" y="18" width="8" height="12" rx="3" fill="#2cc295"/>
-    <rect x="2" y="10" width="39" height="28" rx="6" fill="url(#mint)"/>
-    <path fill="#edf2fc" opacity=".18" d="M2 16Q2 10 8 10H35Q41 10 41 16V17L2 32Z"/>
-    <path fill="#edf2fc" d="M24 12L13 26H21L19 36L30 22H22Z"/>
+  <!-- 5: voice (audio-lines) -->
+  <g transform="translate(240)" fill="none" stroke="#64a8ff" stroke-width="3.2" stroke-linecap="round">
+    <path d="M8 20V28M16 14V34M24 8V40M32 14V34M40 20V28"/>
   </g>
-  <!-- 6: Voice -->
-  <g transform="translate(288)" stroke="url(#azure)" stroke-width="4.5" stroke-linecap="round">
-    <path d="M5 21V27M14 14V34M24 6V42M34 12V36M43 21V27"/>
+  <!-- 6: app (app-window) -->
+  <g transform="translate(288)" fill="none" stroke="#7eb6ff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="6" y="9" width="36" height="30" rx="5"/><path d="M6 18H42M14 9V18M22 9V18"/>
   </g>
-  <!-- 7: App -->
-  <g transform="translate(336)">
-    <rect x="5" y="7" width="38" height="34" rx="7" fill="url(#cobalt)"/>
-    <rect x="5" y="7" width="38" height="11" rx="7" fill="url(#ice)" opacity=".85"/>
-    <rect x="5" y="13" width="38" height="5" fill="url(#ice)" opacity=".85"/>
-    <circle cx="12" cy="12.5" r="2" fill="#0d1321" opacity=".65"/>
-    <circle cx="19" cy="12.5" r="2" fill="#0d1321" opacity=".65"/>
-    <rect x="13" y="24" width="22" height="4" rx="2" fill="#edf2fc" opacity=".85"/>
-    <rect x="13" y="31" width="14" height="4" rx="2" fill="#edf2fc" opacity=".6"/>
+  <!-- 7: site (globe) -->
+  <g transform="translate(336)" fill="none" stroke="#67d5f7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="24" cy="24" r="17"/><ellipse cx="24" cy="24" rx="7.5" ry="17"/><path d="M7 24H41"/>
   </g>
-  <!-- 8: Site -->
-  <g transform="translate(384)">
-    <circle cx="24" cy="24" r="18" fill="none" stroke="url(#azure)" stroke-width="3.5"/>
-    <ellipse cx="24" cy="24" rx="8.5" ry="18" fill="none" stroke="url(#ice)" stroke-width="3"/>
-    <line x1="6" y1="24" x2="42" y2="24" stroke="url(#ice)" stroke-width="3"/>
-    <path d="M10 15.5Q24 19 38 15.5M10 32.5Q24 29 38 32.5" fill="none" stroke="url(#azure)" stroke-width="2.5"/>
+  <!-- 8: file (file-text) -->
+  <g transform="translate(384)" fill="none" stroke="#9bb0d9" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M11 7H29L37 15V41H11Z"/><path d="M29 7V15H37"/><path d="M17 24H31M17 32H27"/>
   </g>
-  <!-- 9: File -->
-  <g transform="translate(432)">
-    <path fill="url(#slate)" d="M10 6Q10 4 12 4H29L38 13V42Q38 44 36 44H12Q10 44 10 42Z"/>
-    <path fill="#dbe7ff" d="M29 4V12Q29 13 30 13H38Z"/>
-    <rect x="15" y="21" width="18" height="3.2" rx="1.6" fill="#0d1321" opacity=".55"/>
-    <rect x="15" y="28" width="18" height="3.2" rx="1.6" fill="#0d1321" opacity=".55"/>
-    <rect x="15" y="35" width="12" height="3.2" rx="1.6" fill="#0d1321" opacity=".55"/>
+  <!-- 9: copy -->
+  <g transform="translate(432)" fill="none" stroke="#8da0c4" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="17" y="17" width="23" height="23" rx="4"/><path d="M13 31H11A3 3 0 0 1 8 28V11A3 3 0 0 1 11 8H28A3 3 0 0 1 31 11V13"/>
+  </g>
+  <!-- 10: thumb_up -->
+  <g transform="translate(480)" fill="none" stroke="#8da0c4" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14 21V39M8 23H14L20 11A3 3 0 0 1 25 13V19H35A4 4 0 0 1 39 24L37 35A4 4 0 0 1 33 39H14M8 23V39H14"/>
+  </g>
+  <!-- 11: thumb_down -->
+  <g transform="translate(528)" fill="none" stroke="#8da0c4" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14 27V9M8 25H14L20 37A3 3 0 0 0 25 35V29H35A4 4 0 0 0 39 24L37 13A4 4 0 0 0 33 9H14M8 25V9H14"/>
+  </g>
+  <!-- 12: system (activity) -->
+  <g transform="translate(576)" fill="none" stroke="#64a8ff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 24H13L18 10L29 38L34 24H42"/>
+  </g>
+  <!-- 13: storage (hard-drive) -->
+  <g transform="translate(624)" fill="none" stroke="#67d5f7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="6" y="26" width="36" height="14" rx="4"/><path d="M6 27L11 11H37L42 27"/>
+    <circle cx="14" cy="33" r="1" fill="#67d5f7"/><circle cx="21" cy="33" r="1" fill="#67d5f7"/>
+  </g>
+  <!-- 14: memory (cpu) -->
+  <g transform="translate(672)" fill="none" stroke="#8ea8ff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="11" y="11" width="26" height="26" rx="4"/><rect x="19" y="19" width="10" height="10" rx="1"/>
+    <path d="M19 6V11M29 6V11M19 37V42M29 37V42M6 19H11M6 29H11M37 19H42M37 29H42"/>
+  </g>
+  <!-- 15: battery -->
+  <g transform="translate(720)" fill="none" stroke="#5ce0b8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="6" y="13" width="32" height="22" rx="4"/><path d="M42 20V28"/><path d="M24 17L19 24H25L20 31"/>
+  </g>
+  <!-- 16: clock -->
+  <g transform="translate(768)" fill="none" stroke="#f6bd60" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="24" cy="24" r="17"/><path d="M24 14V24L31 28"/>
   </g>
 </svg>
