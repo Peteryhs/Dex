@@ -220,3 +220,14 @@ def test_start_with_a_config_file_really_starts(
     assert launcher.daemon_status(home) is not None
     text = log_path(home).read_text(encoding="utf-8")
     assert f"config {cfg}" in text
+
+
+def test_local_daemon_works_with_a_desktop_proxy(
+    home: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("ws_proxy", "http://127.0.0.1:1")
+    outcome, status = launcher.start_daemon(home, None, HEADLESS)
+    assert outcome == "started" and status is not None
+    assert launcher.daemon_status(home) is not None

@@ -198,6 +198,50 @@ class FakeSystem:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
 
+    def storage(self, drive: str | None = None) -> ProcResult:
+        self.calls.append(("storage", drive))
+        return ProcResult(True, "storage result")
+
+    def battery(self) -> ProcResult:
+        self.calls.append(("battery",))
+        return ProcResult(True, "battery result")
+
+    def memory(self) -> ProcResult:
+        self.calls.append(("memory",))
+        return ProcResult(True, "memory result")
+
+    def cpu(self) -> ProcResult:
+        self.calls.append(("cpu",))
+        return ProcResult(True, "cpu result")
+
+    def uptime(self) -> ProcResult:
+        self.calls.append(("uptime",))
+        return ProcResult(True, "uptime result")
+
+    def system_status(self) -> ProcResult:
+        self.calls.append(("system_status",))
+        return ProcResult(True, "system_status result")
+
+    def volume_get(self) -> ProcResult:
+        self.calls.append(("volume_get",))
+        return ProcResult(True, "volume_get result")
+
+    def mute_set(self, muted: bool) -> ProcResult:
+        self.calls.append(("mute_set", muted))
+        return ProcResult(True, "mute_set result")
+
+    def brightness_get(self) -> ProcResult:
+        self.calls.append(("brightness_get",))
+        return ProcResult(True, "brightness_get result")
+
+    def brightness_set(self, percent: int) -> ProcResult:
+        self.calls.append(("brightness_set", percent))
+        return ProcResult(True, "brightness_set result")
+
+    def brightness_step(self, delta: int) -> ProcResult:
+        self.calls.append(("brightness_step", delta))
+        return ProcResult(True, "brightness_step result")
+
     def lock(self) -> ProcResult:
         self.calls.append(("lock",))
         return ProcResult(True, "locked")

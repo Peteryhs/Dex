@@ -46,7 +46,10 @@ class Badge:
         self.dot = tk.Label(
             self.window, text="\u25cf", bg=BG, fg=COLORS[FAIL], font=("Segoe UI", 11)
         )
-        self.label = tk.Label(self.window, text="", bg=BG, fg=FG, font=("Segoe UI", 10))
+        self.label = tk.Label(
+            self.window, text="", bg=BG, fg=FG, font=("Segoe UI", 10),
+            wraplength=min(650, self.window.winfo_screenwidth() - 60), justify="left",
+        )
         self.dot.pack(side="left", padx=(10, 4), pady=6)
         self.label.pack(side="left", padx=(0, 12), pady=6)
 
@@ -73,7 +76,9 @@ class Badge:
 
     def flash(self, text: str, level: str = INFO, ms: int = 1800) -> None:
         """Show a line for `ms` (one-shot timer), then go back to recording or disappear."""
-        self._apply("flash", truncate(text), level if level in (OK, WARN, FAIL, INFO) else INFO)
+        limit = 240 if level == OK else FLASH_MAX_CHARS
+        color = level if level in (OK, WARN, FAIL, INFO) else INFO
+        self._apply("flash", truncate(text, limit), color)
         self._job = self.window.after(ms, self._flash_done)
 
     def _flash_done(self) -> None:

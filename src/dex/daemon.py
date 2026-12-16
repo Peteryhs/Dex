@@ -26,7 +26,7 @@ from dex.logsetup import asyncio_exception_handler, log_path
 from dex.nlp.embeddings import load_embedder
 from dex.storage import zen_discovery
 from dex.storage.db import Database
-from dex.types import Preview, RunResult, WindowRef
+from dex.types import Preview, RunResult, StepKind, WindowRef
 from dex.ui import tray_win
 from dex.ui.format import format_combo, format_result
 from dex.ui.hotkey import HotkeyListener, default_hotkeys, key_is_down, parse_hotkey
@@ -586,10 +586,10 @@ class Daemon:
 
     def _toggle_palette(self) -> None:
         assert self.palette is not None
-        if self.palette.root.state() == "withdrawn":
-            self._show_palette()
-        else:
+        if self.palette.shown and self.palette.root.focus_displayof() is not None:
             self.palette.hide()
+        else:
+            self._show_palette()
 
     def _palette_preview(self, text: str, seq: int) -> None:
         assert self.preview_sched is not None
@@ -682,7 +682,9 @@ class Daemon:
         if clean and badge is not None:
             pal.record_result(result)
             summary = "  ".join(t for t, _ in format_result(result)) or "done"
-            badge.flash(summary, "ok", 1800)
+            # Leave answers up long enough to read, without taking focus.
+            reading = any(step.kind is StepKind.SYSTEM for step in result.plan.steps)
+            badge.flash(summary, "ok", 5000 if reading else 1800)
             return
         self._voice_open_palette(text, result, "")
 
@@ -732,7 +734,10 @@ class Daemon:
         pal = self.palette
         if command in ("toggle_palette", "open_palette"):
             self.capture_origin()
-            self._toggle_palette()
+            if command == "toggle_palette" and pal is not None and pal.shown:
+                pal.hide()
+            else:
+                self._show_palette()
         elif command == "toggle_listening":
             if self.voice.state == IDLE:
                 self.capture_origin()

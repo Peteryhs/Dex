@@ -45,7 +45,7 @@ def _user32() -> ctypes.WinDLL:
     u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     u.IsWindowVisible.argtypes = [wintypes.HWND]
     u.IsIconic.argtypes = [wintypes.HWND]
-    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
     u.SetForegroundWindow.argtypes = [wintypes.HWND]
     u.BringWindowToTop.argtypes = [wintypes.HWND]
     u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -93,11 +93,19 @@ def process_stem(pid: int) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
+def foreground_hwnd() -> int:
+    return int(_user32().GetForegroundWindow() or 0)
+
+
 def focus_window(hwnd: int) -> bool:
     """Restore if minimized and bring to the foreground, using the ALT-key workaround."""
     user32 = _user32()
     if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    elif int(user32.GetForegroundWindow() or 0) == hwnd:
+        return True
+    if user32.SetForegroundWindow(hwnd):
+        return True
     user32.keybd_event(VK_MENU, 0, 0, 0)
     user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
     user32.BringWindowToTop(hwnd)

@@ -536,9 +536,8 @@ class Router:
 
     @staticmethod
     def _system_step(p: Parsed) -> Step:
-        if p.action.startswith("media:"):
-            return Step(StepKind.SYSTEM, action="media", name=p.action.split(":", 1)[1])
-        return Step(StepKind.SYSTEM, action=p.action, value=p.value)
+        action, _, name = p.action.partition(":")
+        return Step(StepKind.SYSTEM, action=action, name=name, value=p.value)
 
     def _proc_name(self, target: str) -> str:
         key = _norm(target)

@@ -75,6 +75,39 @@ class NullAgent:
 
 
 class NullSystem:
+    def storage(self, drive: str | None = None) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def battery(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def memory(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def cpu(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def uptime(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def system_status(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def volume_get(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def mute_set(self, muted: bool) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def brightness_get(self) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def brightness_set(self, percent: int) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
+    def brightness_step(self, delta: int) -> ProcResult:
+        return ProcResult(False, "no system adapter")
+
     def lock(self) -> ProcResult:
         return ProcResult(False, "no system adapter")
 

@@ -50,18 +50,18 @@ def _shell():  # type: ignore[no-untyped-def]
     return CreateObject("WScript.Shell", dynamic=True)
 
 
-def daemon_arguments(config_path: Path | None) -> str:
-    args = "-m dex.main daemon"
+def daemon_arguments(config_path: Path | None, *, show: bool = False) -> str:
+    args = "-m dex.main" if show else "-m dex.main daemon"
     if config_path is not None:
         args += f' --config "{config_path}"'
-    return args
+    return args + " start --show" if show else args
 
 
-def write_shortcut(path: Path, config_path: Path | None) -> None:
+def write_shortcut(path: Path, config_path: Path | None, *, show: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     shortcut = _shell().CreateShortcut(str(path))
     shortcut.TargetPath = str(pythonw())
-    shortcut.Arguments = daemon_arguments(config_path)
+    shortcut.Arguments = daemon_arguments(config_path, show=show)
     workdir = config_path.parent if config_path is not None else Path.home()
     shortcut.WorkingDirectory = str(workdir)
     shortcut.IconLocation = f"{icon_path()},0"
@@ -85,7 +85,7 @@ def create_shortcuts(
 ) -> list[Path]:
     menu, auto = shortcut_paths(directory)
     made = [menu]
-    write_shortcut(menu, config_path)
+    write_shortcut(menu, config_path, show=True)
     if startup:
         write_shortcut(auto, config_path)
         made.append(auto)

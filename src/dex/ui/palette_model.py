@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from dex.types import Alternative, Choice, Preview, RunResult, WindowRef
+from dex.types import Alternative, Choice, Preview, RunResult, StepKind, WindowRef
 from dex.ui.format import FAIL, INFO, OK, WARN, format_result, preview_segments
 from dex.workflows.compile import WorkflowDraft, describe_wf_step
 
@@ -15,7 +15,7 @@ Segment = tuple[str, str]
 Mode = Literal["idle", "running", "confirm", "note", "listening", "review", "choose"]
 
 HINT = " · ".join(
-    ("open", "go to", "click", "type", "press", "close", "kill", "find", "volume", "lock")
+    ("open", "click", "type", "press", "find", "volume", "brightness", "system status", "lock")
 )
 NOTE_PROMPT = "What did you expect? Enter to add a note, Esc to skip"
 RECENT_RUN_S = 600
@@ -442,6 +442,8 @@ class PaletteModel:
         self._saved = None
         self._armed = result.ok and self.mode == "idle"
         self._hide_ms = None
+        if self._armed and any(s.kind is StepKind.SYSTEM for s in result.plan.steps):
+            self._hide_ms = 5000  # allow time to read system status and chained readings
         self.last_run = _LastRun(result.log_id, list(self.status_segments), stamp)
 
     def on_error(self, message: str) -> None:

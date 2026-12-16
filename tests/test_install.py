@@ -33,7 +33,10 @@ def test_install_creates_both_shortcuts_and_reads_back(
         info = install_win.read_shortcut(path)
         assert Path(info.target).name.lower() == "pythonw.exe"
         assert Path(info.target) == install_win.pythonw()
-        assert info.arguments == f'-m dex.main daemon --config "{cfg.resolve()}"'
+        assert info.arguments == (
+            f'-m dex.main --config "{cfg.resolve()}" start --show'
+            if path == menu else f'-m dex.main daemon --config "{cfg.resolve()}"'
+        )
         assert Path(info.working_dir) == cfg.parent
         assert info.icon.lower() == f"{install_win.icon_path()},0".lower()
         assert info.description == "Dex command palette"
@@ -92,7 +95,7 @@ def test_install_without_a_config_runs_init_first(
     assert written.is_file()
     assert f"wrote {written}" in capsys.readouterr().out
     info = install_win.read_shortcut(install_win.shortcut_paths(out)[0])
-    assert info.arguments == f'-m dex.main daemon --config "{written.resolve()}"'
+    assert info.arguments == f'-m dex.main --config "{written.resolve()}" start --show'
 
 
 def test_install_starts_the_daemon_unless_told_not_to(

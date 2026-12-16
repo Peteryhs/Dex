@@ -232,3 +232,24 @@ def test_only_a_paste_like_change_into_an_empty_entry_reports_a_paste(palette: A
     palette.var.set("anything long")
     assert palette.calls["paste"] == ["open learn now"]  # only while idle
     palette.model.mode = "idle"
+
+
+def test_post_reaches_withdrawn_palette(palette: Any) -> None:
+    import threading
+
+    root = palette.root
+    assert root.state() == "withdrawn"
+    calls: list[int] = []
+
+    def wake() -> None:
+        calls.append(threading.get_ident())
+        palette.show()
+        root.quit()
+
+    worker = threading.Thread(target=lambda: palette.post(wake), daemon=True)
+    timeout = root.after(1500, root.quit)
+    root.after(0, worker.start)
+    root.mainloop()
+    root.after_cancel(timeout)
+    worker.join(2)
+    assert calls == [threading.get_ident()] and palette.shown

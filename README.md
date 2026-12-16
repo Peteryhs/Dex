@@ -19,4 +19,8 @@ After that Dex starts at login and lives in the tray: `Ctrl+Alt+Space` for the p
 uv run dex run "open gemini" --dry-run
 ```
 
+Open Dex from the Start Menu to type immediately. Try **system status**, **how much space
+is left on my C drive?**, **what's my volume?** or **lower brightness by ten percent**.
+See [desktop commands and upgrade steps](docs/LOCAL_QUICKSTART.md#desktop-commands).
+
 Tests: `uv run pytest -q` and `node --test tests/extension/`.

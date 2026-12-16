@@ -33,7 +33,8 @@ def call_daemon(
         raise DaemonUnavailable("no token file") from exc
     url = f"ws://127.0.0.1:{config.browser.port}"
     try:
-        with connect(url, open_timeout=connect_timeout, close_timeout=1) as ws:
+        # This authenticated connection is always local, even on desktops with a proxy.
+        with connect(url, proxy=None, open_timeout=connect_timeout, close_timeout=1) as ws:
             ws.send(json.dumps({"type": "hello", "role": "client", "token": token}))
             try:
                 ack = json.loads(ws.recv(timeout=connect_timeout))

@@ -6,6 +6,7 @@ Imported only by the daemon's UI path (tkinter is not a startup cost).
 from __future__ import annotations
 
 import queue
+import socket
 import sys
 import tkinter as tk
 from collections.abc import Callable
@@ -77,11 +78,26 @@ class Palette:
         self._owns_root = root is None
         self.root = root or tk.Tk()
         self.root.withdraw()
-        self.root.overrideredirect(True)
+        if self.root.tk.call("tk", "windowingsystem") == "x11":
+            # X11 window managers ignore override-redirect windows for activation.
+            self.root.title("Dex")
+            self.root.attributes("-type", "dialog")
+            self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        else:
+            self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=BG)
+        self._wake: tuple[socket.socket, socket.socket] | None = None
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        if hasattr(self.root.tk, "createfilehandler"):
+            # Unix Tcl builds may not marshal cross-thread Tk calls. Wake
+            # the event loop through a readable descriptor, without polling.
+            reader, writer = socket.socketpair()
+            writer.setblocking(False)
+            self._wake = reader, writer
+            self.root.tk.createfilehandler(reader, tk.READABLE, self._drain)
         self._hide_job: str | None = None
+        self._focus_job: str | None = None
         self._debounce_job: str | None = None
         self._programmatic = False
         self._hidden_for_input = False
@@ -139,7 +155,6 @@ class Palette:
         self.entry.bind("<Control-g>", lambda e: self._key_rate("good"))
         self.entry.bind("<Control-b>", lambda e: self._key_rate("bad"))
         self.entry.bind("<Key>", lambda e: self._activity(), add="+")
-        self.root.bind("<<DexWake>>", self._drain)
         self.root.bind("<Escape>", self._on_escape)
         self.root.bind("<Motion>", lambda e: self._activity())
         self.root.bind("<Enter>", lambda e: self._activity())
@@ -188,19 +203,28 @@ class Palette:
 
     # ---- cross-thread
     def post(self, fn: Callable[[], None]) -> None:
-        self._queue.put(fn)
+        wake = self._wake
+        if wake is not None:
+            self._queue.put(fn)
+            try:
+                wake[1].send(b"x")
+            except OSError:
+                pass  # wake-up already pending or sockets closed during shutdown
+            return
+        # Tk on Windows can schedule timers even on a withdrawn root.
         try:
-            self.root.event_generate("<<DexWake>>", when="tail")
-        except tk.TclError:
-            pass
+            self.root.after(0, fn)
+        except (tk.TclError, RuntimeError):
+            pass  # the UI has already shut down
 
-    def _drain(self, _event: object = None) -> None:
+    def _drain(self, reader: socket.socket, _mask: int) -> None:
+        reader.recv(4096)
         while True:
             try:
                 fn = self._queue.get_nowait()
             except queue.Empty:
                 return
-            fn()
+            self.root.after(0, fn)
 
     # ---- rendering
     def render(self) -> PaletteView:
@@ -252,7 +276,9 @@ class Palette:
     def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> None:
         box.configure(state="normal")
         box.delete("1.0", "end")
-        for text, level in segments:
+        for i, (text, level) in enumerate(segments):
+            if i and box is self.status_box:
+                box.insert("end", "  ")
             box.insert("end", text, "info" if dim else level)
         chars = sum(len(t) for t, _ in segments)
         lines = max(1, -(-chars // CHARS_PER_LINE)) if segments else 1
@@ -307,6 +333,13 @@ class Palette:
         history: list[str] | None = None,
     ) -> None:
         self._cancel_hide()
+        if self.shown and self.model.text and not self.model.status_segments:
+            # Re-summoning a visible but unfocused draft should not clear it.
+            if origin_label is not None:
+                self.model.origin_label = origin_label
+            self.render()
+            self._present()
+            return
         self.model.on_show(
             self.model.origin_label if origin_label is None else origin_label,
             self.model.notice if notice is None else notice,
@@ -316,6 +349,7 @@ class Palette:
         self._present()
 
     def _present(self) -> None:
+        self._cancel_focus()
         self.root.update_idletasks()
         height = self.root.winfo_reqheight()
         x = (self.root.winfo_screenwidth() - WIDTH) // 2
@@ -326,7 +360,19 @@ class Palette:
         self.root.lift()
         self.root.attributes("-topmost", True)
         self._round_corners()
+        # Tk may not have mapped an override-redirect window yet. Try now and
+        # once more after mapping, but only while the original foreground is unchanged.
+        foreground = 0
+        if sys.platform == "win32":
+            try:
+                from dex.adapters import winutil
+
+                foreground = winutil.foreground_hwnd()
+            except Exception:
+                pass
         self._grab_focus()
+        if sys.platform == "win32":
+            self._focus_job = self.root.after(75, self._retry_focus, foreground)
 
     def _round_corners(self) -> None:
         if self._rounded or sys.platform != "win32":
@@ -356,7 +402,29 @@ class Palette:
         self.root.focus_force()
         self.entry.focus_force()
 
+    def _retry_focus(self, original_hwnd: int) -> None:
+        self._focus_job = None
+        if not self.shown or self.model.mode == "listening":
+            return
+        try:
+            from dex.adapters import winutil
+
+            foreground = winutil.foreground_hwnd()
+            hwnd = winutil.tk_toplevel_hwnd(self.root.winfo_id())
+            if foreground not in (0, original_hwnd, hwnd):
+                return
+            if foreground != hwnd or self.root.focus_get() != self.entry:
+                self._grab_focus()
+        except Exception:
+            pass
+
+    def _cancel_focus(self) -> None:
+        if self._focus_job is not None:
+            self.root.after_cancel(self._focus_job)
+            self._focus_job = None
+
     def hide(self) -> None:
+        self._cancel_focus()
         self._cancel_hide()
         self._cancel_debounce()
         self.shown = False
@@ -549,6 +617,13 @@ class Palette:
         self.root.quit()
 
     def destroy(self) -> None:
+        if self._wake is not None and hasattr(self.root.tk, "deletefilehandler"):
+            reader, writer = self._wake
+            self.root.tk.deletefilehandler(reader)
+            reader.close()
+            writer.close()
+            self._wake = None
+        self._cancel_focus()
         self._cancel_hide()
         self._cancel_debounce()
         try:
@@ -556,7 +631,7 @@ class Palette:
                 self.root.destroy()
             else:
                 self.frame.destroy()
-                for seq in ("<<DexWake>>", "<Escape>", "<Motion>", "<Enter>"):
+                for seq in ("<Escape>", "<Motion>", "<Enter>"):
                     self.root.unbind(seq)
         except tk.TclError:
             pass
