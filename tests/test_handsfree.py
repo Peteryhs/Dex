@@ -189,6 +189,38 @@ def test_provisional_wake_that_is_not_a_command_returns_to_armed() -> None:
     assert conv.awake and not conv.provisional
 
 
+def test_listener_falls_back_when_the_default_input_will_not_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dex import handsfree as hf
+
+    monkeypatch.setattr(hf.time, "sleep", lambda _s: None)
+    tried: list[int | None] = []
+
+    class FakeSD:
+        default = SimpleNamespace(device=(0, 1))
+
+        def query_devices(self) -> list[dict[str, Any]]:
+            return [
+                {"name": "Headset (BT)", "max_input_channels": 1, "hostapi": 0},
+                {"name": "Speakers", "max_input_channels": 0, "hostapi": 0},
+                {"name": "Microphone Array", "max_input_channels": 2, "hostapi": 0},
+                {"name": "Raw Ks", "max_input_channels": 1, "hostapi": 1},
+            ]
+
+        def query_hostapis(self) -> list[dict[str, Any]]:
+            return [{"name": "MME"}, {"name": "Windows WDM-KS"}]
+
+        def RawInputStream(self, **kwargs: Any) -> str:
+            tried.append(kwargs["device"])
+            if kwargs["device"] in (None, 0):
+                raise RuntimeError("MME error 6")
+            return "stream"
+
+    assert hf._open_input(FakeSD(), lambda *_: None) == "stream"
+    assert tried == [None, None, None, 2]
+
+
 def test_missing_models_report_failure_without_breaking_daemon(tmp_path: Path) -> None:
     states: list[str] = []
     listener = HandsFree(tmp_path, VoiceConfig(), result, states.append, lambda: False)

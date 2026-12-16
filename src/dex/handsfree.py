@@ -284,6 +284,66 @@ class Segmenter:
         return None
 
 
+def _input_candidates(sd: Any) -> list[int | None]:
+    """Default input first, then other input devices, useful ones first."""
+    out: list[int | None] = [None]
+    try:
+        devices = list(sd.query_devices())
+        host_apis = list(sd.query_hostapis())
+    except Exception:
+        return out
+    inputs = [
+        i
+        for i, d in enumerate(devices)
+        if d.get("max_input_channels", 0) > 0
+        and "wdm-ks" not in str(host_apis[d.get("hostapi", 0)]["name"]).lower()
+    ]
+    default = getattr(getattr(sd, "default", None), "device", None)
+    hostapi = None
+    try:
+        if default is not None and default[0] is not None and int(default[0]) >= 0:
+            hostapi = devices[int(default[0])].get("hostapi")
+    except (IndexError, TypeError, ValueError):
+        pass
+
+    def rank(i: int) -> tuple[int, int, int]:
+        device = devices[i]
+        name = str(device.get("name", "")).lower()
+        built_in = any(word in name for word in ("microphone", "internal", "array"))
+        return (device.get("hostapi") != hostapi, not built_in, i)
+
+    out.extend(sorted(inputs, key=rank))
+    return out
+
+
+def _open_input(sd: Any, callback: Callable[..., None]) -> Any:
+    """Open the default input, retrying briefly, then fall back to another device.
+
+    A sleeping Bluetooth headset can be the Windows default input and refuse to open
+    until its link wakes up; a disconnected one never opens. Either way the listener
+    should still start on a working microphone.
+    """
+    errors: list[str] = []
+    candidates = _input_candidates(sd)
+    for device in candidates:
+        for attempt in range(3 if device is None else 1):
+            try:
+                return sd.RawInputStream(
+                    samplerate=RATE,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=BLOCK * FRAME_BYTES // 2,
+                    callback=callback,
+                    device=device,
+                )
+            except Exception as exc:
+                if attempt == 0:
+                    errors.append(f"{device}: {exc}")
+                if device is None and attempt < 2:
+                    time.sleep(0.4)
+    raise RuntimeError(errors[0] if errors else "no input device")
+
+
 def microphone(stop: threading.Event) -> Iterator[tuple[bytes, bool]]:
     import sounddevice as sd
 
@@ -299,13 +359,7 @@ def microphone(stop: threading.Event) -> Iterator[tuple[bytes, bool]]:
             pass  # a serial gap discards the incomplete utterance on the consumer
 
     expected = 1
-    with sd.RawInputStream(
-        samplerate=RATE,
-        channels=1,
-        dtype="int16",
-        blocksize=BLOCK * FRAME_BYTES // 2,
-        callback=capture,
-    ) as stream:
+    with _open_input(sd, capture) as stream:
         while not stop.is_set():
             try:
                 index, chunk = blocks.get(timeout=1)
