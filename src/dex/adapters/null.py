@@ -59,6 +59,9 @@ class NullBrowser:
     ) -> OpenResult:
         return OpenResult(False, detail="no browser adapter")
 
+    async def follow_link(self, tab_id: int, url: str, label: str) -> str:
+        raise ValueError("No browser adapter")
+
     async def snapshot(
         self, tab_id: int | None, *, context: bool = False
     ) -> list[AxNode]:

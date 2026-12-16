@@ -177,6 +177,10 @@ class UrlResolver:
                 )
         return out
 
+    def known_origins(self, label: str) -> list[UrlCandidate]:
+        """Exact indexed origins without a fuzzy search or a model load."""
+        return self._origins(label)
+
     def _origins(self, q: str) -> list[UrlCandidate]:
         qtokens = q.split()
         if not 1 <= len(qtokens) <= 2:

@@ -203,6 +203,47 @@
       return { url: win.location ? String(win.location.href) : "", title: win.document.title || "", nodes: out };
     }
 
+    function hiddenAncestor(el) {
+      for (let n = el; n && n.nodeType !== 9; n = n.parentElement) {
+        if (n.getAttribute &&
+            (n.getAttribute("hidden") !== null || n.getAttribute("aria-hidden") === "true")) return true;
+        const style = win.getComputedStyle && win.getComputedStyle(n);
+        if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return true;
+      }
+      return false;
+    }
+
+    // Return an address only. Never invoke a page's click handler or submit a form.
+    function follow(label, expected) {
+      if (String(win.location.href) !== expected) return { ok: false, error: "stale_page" };
+      const norm = s => clean(s).toLowerCase().replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/g, " ").trim();
+      const wanted = norm(label);
+      if (!wanted) return { ok: false, error: "no_link" };
+      const anchors = [];
+      collect(win.document, anchors);
+      if (anchors.length === MAX_CANDIDATES) return { ok: false, error: "ambiguous_link" };
+      const base = new URL(expected);
+      const urls = new Set();
+      const danger = /(?:^|[^a-z])(delete|remove|log[ -]?out|sign[ -]?out|unsubscribe|destroy|purchase|checkout|pay|submit)(?:[^a-z]|$)/i;
+      for (const el of anchors) {
+        if (String(el.tagName || "").toLowerCase() !== "a" || roleOf(el) !== "link" ||
+            norm(nameOf(el)) !== wanted || !visible(el) || hiddenAncestor(el)) continue;
+        try {
+          const raw = el.getAttribute("href");
+          const u = new URL(raw, win.document.baseURI || expected);
+          if (!raw || el.getAttribute("download") !== null || !["http:", "https:"].includes(u.protocol) ||
+              u.origin !== base.origin || u.username || u.password || u.href === expected ||
+              danger.test(decodeURIComponent(u.pathname + u.search + u.hash)) || danger.test(wanted)) {
+            return { ok: false, error: "unsafe_link" };
+          }
+          urls.add(u.href);
+          if (urls.size > 1) return { ok: false, error: "ambiguous_link" };
+        } catch (_) { return { ok: false, error: "unsafe_link" }; }
+      }
+      if (!urls.size) return { ok: false, error: "no_link" };
+      return { ok: true, url: Array.from(urls)[0] };
+    }
+
     function click(id) {
       const saved = nodes.get(String(id));
       const el = saved && saved.el;
@@ -238,7 +279,7 @@
       return { ok: true };
     }
 
-    return { nodes: nodes, snapshot: snapshot, click: click };
+    return { nodes: nodes, snapshot: snapshot, click: click, follow: follow };
   }
 
   if (typeof module !== "undefined" && module.exports) {

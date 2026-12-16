@@ -407,6 +407,29 @@ class ZenBrowser:
             )
         return nodes
 
+    async def follow_link(self, tab_id: int, url: str, label: str) -> str:
+        """Navigate one checked anchor in the tab opened for this specific request."""
+        params = {"tabId": tab_id, "url": url, "label": label}
+        try:
+            response = await self.bridge.call("page.follow", params, timeout=12.0)
+        except BridgeError as exc:
+            message = {
+                "ambiguous_link": "several links match",
+                "unsafe_link": "requires a safe link on the same site",
+                "stale_page": "the tab changed during navigation",
+                "no_link": "no matching visible link",
+                "unknown_method": "rebuild and reinstall the Dex extension",
+            }.get(exc.code, "the browser could not follow the link")
+            raise ValueError(f"Stopped at ‘{label}’ · {message}") from exc
+        dest = response.get("url") if isinstance(response, dict) and response.get("ok") else None
+        if not isinstance(dest, str) or not dest:
+            raise ValueError(f"Missing browser destination for ‘{label}’.")
+        before, after = urlsplit(url), urlsplit(dest)
+        if (after.scheme not in ("http", "https") or after.username is not None
+                or before.scheme != after.scheme or before.netloc.lower() != after.netloc.lower()):
+            raise ValueError("The destination changed sites.")
+        return dest
+
     async def tab_info(self, tab_id: int | None) -> TabInfo | None:
         params: dict[str, Any] = {} if tab_id is None else {"tabId": tab_id}
         try:

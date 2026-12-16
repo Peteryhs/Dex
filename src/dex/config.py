@@ -67,6 +67,7 @@ class SiteConfig:
     url: str = ""
     aliases: list[str] = field(default_factory=list)
     context: str | None = None
+    links: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -289,11 +290,18 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
             browser=bool(raw.get("browser", base.browser)),
         )
     for name, raw in data.get("sites", {}).items():
+        links = raw.get("links", {})
+        if not isinstance(links, dict) or any(
+            not key.strip() or not isinstance(url, str) or not url.strip()
+            for key, url in links.items()
+        ):
+            raise ValueError(f"[sites.{name}.links] needs named URL strings")
         cfg.sites[name] = SiteConfig(
             name=name,
             url=str(raw.get("url", "")),
             aliases=_str_list(raw.get("aliases"), [name]),
             context=raw.get("context"),
+            links=dict(links),
         )
     for name, raw in data.get("agents", {}).items():
         base_agent = cfg.agents.get(name) or AgentConfig(name=name, aliases=[name])

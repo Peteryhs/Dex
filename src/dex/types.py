@@ -198,12 +198,18 @@ class Step(_Dictable):
     wf_step: int = 0
     slot_key: str = ""
     wf_error: str = ""
+    github_repo: str = ""
+    github_project: str = ""
+    github_target: str = ""
+    web_links: list[str] = field(default_factory=list)
     alternatives: list[Alternative] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         target = (
             self.url
+            or self.github_repo
+            or self.github_project
             or self.path
             or self.app
             or self.name

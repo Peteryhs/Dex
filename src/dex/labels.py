@@ -19,6 +19,8 @@ def url_text(url: str, limit: int = 60) -> str:
         return url
     path = parts.path.rstrip("/")
     text = f"{parts.hostname}{path}" + (f"?{parts.query}" if parts.query else "")
+    if parts.fragment:
+        text += f"#{parts.fragment}"
     return short(text, limit)
 
 

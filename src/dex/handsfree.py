@@ -160,6 +160,8 @@ class Conversation:
         text = re.sub(
             r"^turned (?=(?:the |my )?(?:volume|brightness|screen|up|down))", "turn ", text
         )
+        text = re.sub(r"^now (?=(?:open|show me|go to) )", "", text)
+        text = re.sub(r"^(?:i want to see|i'd like to see|can i see) ", "show me ", text)
         text = _spoken_apps(text)
         text = re.sub(r"^what is my battery a ?level$", "what is my battery level", text)
         text = re.sub(r"^(what(?:'s| is) the date) to day$", r"\1 today", text)

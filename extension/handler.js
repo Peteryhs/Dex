@@ -1,10 +1,10 @@
 (function (root) {
   "use strict";
 
-  const METHODS = ["tabs.open", "tabs.activate", "tabs.get", "page.snapshot", "page.click", "containers.list", "rec.start", "rec.stop", "ping"];
+  const METHODS = ["tabs.open", "tabs.activate", "tabs.get", "page.snapshot", "page.click", "page.follow", "containers.list", "rec.start", "rec.stop", "ping"];
   const SNAPSHOT_WAIT_MS = 5000;
   const SNAPSHOT_POLL_MS = 100;
-  const VERSION = "0.2.0";
+  const VERSION = "0.3.0";
   const TRACK_MS = 60000;
   const MAX_TRACKED = 200;
 
@@ -69,9 +69,12 @@
           (t) => normalizeUrl(t.url) === want && (!store || t.cookieStoreId === store)
         );
         if (hit) {
-          await b.tabs.update(hit.id, { active: true });
+          // A reused page may point at a different heading or hash-based view.
+          const update = { active: true };
+          if (!sameDestination(hit.url, url)) update.url = url;
+          await b.tabs.update(hit.id, update);
           await b.windows.update(hit.windowId, { focused: true });
-          return { tabId: hit.id, url: hit.url, reused: true };
+          return { tabId: hit.id, url: update.url || hit.url, reused: true };
         }
       }
       const win = await lastFocusedWindow();
@@ -170,6 +173,57 @@
       return { ok: true };
     }
 
+    function sameDestination(actual, expected) {
+      // Permit canonical trailing slashes. A different fragment, query or host
+      // might represent an entirely different document.
+      try {
+        return normalizeUrl(actual) === normalizeUrl(expected) &&
+          new URL(actual).hash === new URL(expected).hash;
+      } catch (_) { return false; }
+    }
+
+    async function pageFollow(params) {
+      if (!params || !Number.isInteger(params.tabId) || typeof params.url !== "string" ||
+          typeof params.label !== "string" || !params.label.trim() || params.label.length > 120) {
+        throw new HandlerError("bad_params", "tabId, url and label required");
+      }
+      let base;
+      try { base = new URL(params.url); } catch (_) { throw new HandlerError("bad_params"); }
+      if (!["http:", "https:"].includes(base.protocol) || base.username || base.password) {
+        throw new HandlerError("bad_params", "invalid url");
+      }
+      const id = params.tabId;
+      await waitComplete(id);
+      const source = (await b.tabs.get(id)).url;
+      if (!sameDestination(source, base.href)) throw new HandlerError("stale_page");
+      await injectContent(id);
+      const code = "window.__dex.follow(" + JSON.stringify(params.label) + "," + JSON.stringify(source) + ")";
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const res = await runInTab(id, code);
+        if (res && res.ok) {
+          let target;
+          try { target = new URL(res.url); } catch (_) { throw new HandlerError("unsafe_link"); }
+          if (!["http:", "https:"].includes(target.protocol) || target.origin !== base.origin ||
+              target.username || target.password) throw new HandlerError("unsafe_link");
+          if ((await b.tabs.get(id)).url !== source) throw new HandlerError("stale_page");
+          await b.tabs.update(id, { url: target.href });
+          // tabs.update can resolve while the old document is still visible.
+          for (let waited = 0; waited < SNAPSHOT_WAIT_MS; waited += SNAPSHOT_POLL_MS) {
+            const tab = await b.tabs.get(id);
+            if (tab.status === "complete" && sameDestination(tab.url, target.href)) {
+              return { ok: true, url: tab.url };
+            }
+            if (tab.status === "complete" && tab.url !== source) break;
+            await sleep(SNAPSHOT_POLL_MS);
+          }
+          throw new HandlerError("stale_page");
+        }
+        const error = res && res.error || "no_link";
+        if (error !== "no_link" || attempt === 5) throw new HandlerError(error);
+        await sleep(100);
+      }
+    }
+
     async function containersList() {
       const list = await b.contextualIdentities.query({});
       return list.map((c) => ({ cookieStoreId: c.cookieStoreId, name: c.name, color: c.color, icon: c.icon }));
@@ -181,6 +235,7 @@
       "tabs.get": tabsGet,
       "page.snapshot": pageSnapshot,
       "page.click": pageClick,
+      "page.follow": pageFollow,
       "containers.list": containersList,
       "rec.start": async () => {
         if (!deps || !deps.recorder) throw new HandlerError("unsupported", "recording is not available");

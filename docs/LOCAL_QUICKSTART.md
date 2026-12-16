@@ -20,8 +20,8 @@ The extension is unsigned.
 
 1. Open `about:config` and set `xpinstall.signatures.required` to `false`.
 2. Open `about:addons`, click the gear, choose "Install Add-on From File...", pick `dist\dex.xpi`.
-3. Re-run `uv run dex extension build` and reinstall only if you change the port or delete
-   `<data>\token`.
+3. Re-run `uv run dex extension build` and reinstall when you update the extension,
+   change the port or delete `<data>\token`. Version 0.3.0 adds [navigation by link name](DEEP_LINKS.md).
 
 ## 3. Start Dex (once)
 
@@ -196,7 +196,7 @@ Teach Dex a routine in the browser, then replay it with a different value:
 
 If a page has changed and Dex can't find a link, it stops and asks which one you meant, then
 remembers your answer for that value. `uv run dex workflows list|show|export|import|delete` manages
-them. Reload the extension (`uv run dex extension build`, version 0.2.0) to enable recording.
+them. Reload the extension (`uv run dex extension build`, version 0.3.0) to enable recording.
 
 ## What Dex learns
 
@@ -209,7 +209,7 @@ within 8 seconds counts against that choice.
 
 `uv run dex learn status` shows what it has learned, `dex learn log` lists every automatic
 change, and `dex learn undo <id>` reverts one. Turn it off with `[learning] enabled = false`.
-Reload the Firefox extension (`dex extension build`, version 0.1.1) to enable the tab signal.
+Reload the Firefox extension (`dex extension build`, version 0.3.0) to enable the tab signal.
 
 ## In-app input
 

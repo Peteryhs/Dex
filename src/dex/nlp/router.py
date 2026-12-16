@@ -29,6 +29,7 @@ from dex.nlp.grammar import (
 )
 from dex.nlp.itn import normalize
 from dex.nlp.splitter import split
+from dex.nlp.web_navigation import navigation
 from dex.storage.db import Database
 from dex.types import Alternative, Intent, Plan, Step, StepKind, UrlCandidate, WindowRef
 from dex.workflows.compile import fill_template
@@ -106,7 +107,8 @@ def active_from_step(step: Step, previous: ActiveTarget | None) -> ActiveTarget 
     if k in (StepKind.APP_OPEN, StepKind.APP_FOCUS):
         return ActiveTarget("app", step.app or step.name)
     if k is StepKind.URL_OPEN:
-        return ActiveTarget("site", step.url)
+        url = step.url or (f"https://github.com/{step.github_repo}" if step.github_repo else "")
+        return ActiveTarget("site", url)
     if k in (StepKind.AGENT_OPEN, StepKind.AGENT_FOCUS, StepKind.AGENT_SEND):
         return ActiveTarget("agent", step.agent)
     if k in (StepKind.PROC_KILL, StepKind.PROC_CLOSE, StepKind.PROC_RESTART):
@@ -171,10 +173,34 @@ class Router:
         for clause in clauses:
             expanded.extend(self._expand_open_list(clause))
         for clause, exact_step in expanded:
-            parsed = parse_clause(
-                clause, agent_aliases, None if preview else self.embedder, self._key_aliases
-            )
             self._detail = {}
+            if exact_step is None:
+                active_url = active.name if active and active.kind == "site" else ""
+                try:
+                    exact_step = navigation(clause, self.resolver, active_url, in_span)
+                except ValueError as exc:
+                    plan.errors.append(str(exc))
+                    break
+                if exact_step is not None:
+                    exact_step.action = "navigate"
+                    if exact_step.context:
+                        ctx = self._open_step(exact_step.url, exact_step.context)
+                        exact_step.container_id = ctx.container_id
+                        exact_step.warnings.extend(ctx.warnings)
+                    self._detail = {
+                        "rule": "github" if exact_step.github_repo or exact_step.github_project
+                        else "site-link",
+                        "url": exact_step.url, "links": exact_step.web_links,
+                        "repository": exact_step.github_repo or exact_step.github_project,
+                        "destination": exact_step.github_target,
+                    }
+            parsed = (
+                Parsed(Intent.OPEN, target=clause, raw=clause)
+                if exact_step is not None else
+                parse_clause(
+                    clause, agent_aliases, None if preview else self.embedder, self._key_aliases
+                )
+            )
             if exact_step is not None:
                 steps, error = [exact_step], ""
             else:
@@ -279,6 +305,18 @@ class Router:
         out: list[Step] = []
         for i, step in enumerate(steps):
             nxt = steps[i + 1] if i + 1 < len(steps) else None
+            if (
+                step.github_repo
+                and not step.github_target
+                and nxt is not None
+                and nxt.github_repo == step.github_repo
+                and nxt.github_target
+            ):
+                # A single repository request can be refined later in the sentence.
+                if step.context and not nxt.context:
+                    nxt.context, nxt.container_id = step.context, step.container_id
+                nxt.warnings.extend(step.warnings)
+                continue
             if (
                 step.kind is StepKind.APP_OPEN
                 and self._is_browser_app(step.app)

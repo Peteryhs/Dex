@@ -59,6 +59,10 @@ url = "https://learn.uwaterloo.ca/"
 aliases = ["learn", "d2l"]
 context = "School"
 
+# To open "grades on Learn", use the actual path for your course.
+# [sites.learn.links]
+# grades = "/replace-with-your-grades-page"
+
 # Agents: "tell <agent> to ..." and "switch to <agent>".
 [agents.hermes]
 aliases = ["hermes", "hermes agent"]

@@ -48,7 +48,7 @@ def test_manifest() -> None:
     assert {
         "tabs", "cookies", "contextualIdentities", "<all_urls>", "webNavigation", "downloads",
     } <= set(manifest["permissions"])  # fmt: skip
-    assert manifest["version"] == "0.2.0"
+    assert manifest["version"] == "0.3.0"
     assert manifest["background"]["scripts"] == [
         "handler.js", "recorder.js", "connect.js", "background.js",
     ]  # fmt: skip
@@ -102,6 +102,14 @@ async def test_real_handler_over_live_bridge(config: Config) -> None:
         assert exc.value.code == "unknown_method"
 
         zen = ZenBrowser(config, bridge)
+        start = await zen.open_url("https://guide.test/")
+        assert start.tab_id is not None
+        docs = await zen.follow_link(start.tab_id, "https://guide.test/", "Docs")
+        assert docs == "https://guide.test/docs"
+        assert await zen.follow_link(start.tab_id, docs, "API") == "https://guide.test/docs/api"
+        with pytest.raises(ValueError, match="tab changed"):
+            await zen.follow_link(start.tab_id, docs, "API")
+
         res = await zen.open_url("https://new.test/x", "Work", "2")
         assert res.ok and res.warning == ""
         res = await zen.open_url("https://new.test/y", "Nine", "9")

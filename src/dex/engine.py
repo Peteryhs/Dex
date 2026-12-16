@@ -21,12 +21,14 @@ from dex.adapters.base import (
     UiAdapter,
     WindowAction,
 )
+from dex.adapters.github_nav import resolve_github, resolve_project
 from dex.adapters.null import NullFiles, NullSystem, NullUi
 from dex.adapters.url_resolver import UrlResolver
 from dex.config import Config
 from dex.learning import Learner
 from dex.nlp import ax_ranker
 from dex.nlp.router import NOTHING_FOCUSED, Router, Session, active_from_step
+from dex.nlp.web_navigation import github_url
 from dex.storage.db import Database
 from dex.types import (
     AxNode,
@@ -195,6 +197,9 @@ class DexEngine:
             if not plan.errors:
                 plan.errors.append("empty command")
             result.ok = False
+        elif not dry_run and not confirm and any(s.github_project for s in plan.steps):
+            # Confirm public repository name searches before running any earlier clause.
+            result.needs_confirm = True
         elif handsfree and any(
             s.needs_confirm
             or s.kind in {
@@ -355,8 +360,28 @@ class DexEngine:
     async def _url_open(self, step: Step) -> StepResult:
         if step.wf_error:
             return StepResult(False, step.wf_error)
-        res = await self.browser.open_url(step.url, step.context, step.container_id)
+        try:
+            if step.github_project:
+                slug = "-".join(step.github_project.split())
+                step.github_repo = await asyncio.to_thread(resolve_project, slug)
+                step.url = github_url(step.github_repo, step.github_target)
+            if step.github_repo and not step.url:
+                step.url = await asyncio.to_thread(
+                    resolve_github, step.github_repo, step.github_target
+                )
+            if step.web_links and not self.browser.connected:
+                return StepResult(False, "Connect the updated Dex extension to follow web links.")
+            res = await self.browser.open_url(step.url, step.context, step.container_id)
+            if res.ok and step.web_links:
+                if res.tab_id is None:
+                    return StepResult(False, "The browser didn't return a tab for this route.")
+                for label in step.web_links:
+                    step.url = await self.browser.follow_link(res.tab_id, step.url, label)
+                res.detail = f"opened {step.url}"
+        except ValueError as exc:
+            return StepResult(False, str(exc))
         if res.ok:
+            step.tentative = False
             self.session.last_tab_id = res.tab_id
             self.session.last_host = res.host or _host(step.url)
             self._last_context = (step.context, step.container_id)
