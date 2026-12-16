@@ -17,7 +17,9 @@ PROFILE = "speaker.json"
 KEYWORDS = Path(__file__).with_name("assets") / "hey-dex.txt"
 # The small recognizer sometimes joins the two words or spells the name phonetically.
 # These are only accepted after a separate acoustic keyword hit.
-_PREFIX = re.compile(r"^(?:hey|hay|he) ?(?:dex|decks|dax|dacks|dacs|daks|dix|dicks)\b\s*", re.I)
+_PREFIX = re.compile(
+    r"^(?:hey|hay|he|a|ah) ?(?:dex|decks|dax|dacks|dacs|daks|dix|dicks)\b\s*", re.I
+)
 
 
 def _audio(pcm: bytes) -> Any:
@@ -244,6 +246,10 @@ class OfflineVoice:
         if trimmed := _after_wake_name(text):
             return trimmed
         if not awake:
+            if len(text.split()) <= 3:
+                # The spotter heard the wake phrase and nothing longer: treat it as a
+                # standalone wake ("a dex", "hey there") rather than discarding it.
+                return ""
             self.diagnostic = "Keyword detected, but the transcript did not start with Hey Dex."
             return None
         return text or None

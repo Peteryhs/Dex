@@ -499,17 +499,24 @@ class HandsFree:
             for offset in range(0, len(chunk), FRAME_BYTES):
                 frame = chunk[offset : offset + FRAME_BYTES]
                 speech = is_speech(frame)
-                # Light the listening cue as soon as the wake phrase is spoken, not
-                # after the whole command and its trailing pause.
+                # Feed the keyword spotter the same audio the segment keeps, including
+                # pre-roll and trailing silence: gating on VAD frames alone loses the
+                # soft start of "Hey Dex" and the spotter never matches.
+                starting = speech and not segments.frames and not segments.dropping
+                in_segment = starting or bool(segments.frames)
+                if starting and wake_stream is not None and not session.awake:
+                    preroll = b"".join(segments.preroll)
+                    if preroll and wake_stream.feed(preroll):
+                        session.wake()
+                pcm = segments.feed(frame, speech)
                 if (
                     wake_stream is not None
-                    and speech
+                    and in_segment
                     and not session.awake
                     and not segments.dropping
                     and wake_stream.feed(frame)
                 ):
                     session.wake()
-                pcm = segments.feed(frame, speech)
                 if pcm is None:
                     continue
                 if wake_stream is not None:
