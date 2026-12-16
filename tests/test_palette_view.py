@@ -64,7 +64,8 @@ def test_idle_palette_is_compact_with_hint_and_context(palette: Any) -> None:
     palette.show("Zen \u00b7 Page", "browser extension offline", [])
     assert palette.ctx_left.cget("text") == "Zen \u00b7 Page"
     assert palette.ctx_right.cget("text") == "browser extension offline"
-    assert "lock" in palette.rendered_preview()
+    assert palette.home.winfo_manager()
+    assert len(palette.home.items) == 5
     assert palette.rendered_alts() == [] and palette.rendered_status() == ""
     assert not palette.fb_row.winfo_manager()
     assert palette.shown
@@ -108,7 +109,7 @@ def test_zero_alternatives_collapse_all_optional_rows(palette: Any) -> None:
     palette.render()
     assert palette.rendered_status().startswith("\u2713")
     assert palette.fb_row.winfo_manager()
-    assert palette.root.winfo_reqheight() > idle_height
+    assert palette.root.winfo_reqheight() < idle_height
 
 
 def test_debounce_coalesces_quick_typing_into_one_preview_request(palette: Any) -> None:
@@ -232,3 +233,96 @@ def test_only_a_paste_like_change_into_an_empty_entry_reports_a_paste(palette: A
     palette.var.set("anything long")
     assert palette.calls["paste"] == ["open learn now"]  # only while idle
     palette.model.mode = "idle"
+
+
+def test_post_reaches_withdrawn_palette(palette: Any) -> None:
+    import threading
+
+    root = palette.root
+    assert root.state() == "withdrawn"
+    calls: list[int] = []
+
+    def wake() -> None:
+        calls.append(threading.get_ident())
+        palette.show()
+        root.quit()
+
+    worker = threading.Thread(target=lambda: palette.post(wake), daemon=True)
+    timeout = root.after(1500, root.quit)
+    root.after(0, worker.start)
+    root.mainloop()
+    root.after_cancel(timeout)
+    worker.join(2)
+    assert calls == [threading.get_ident()] and palette.shown
+
+
+def test_quick_checks_and_editing_last_result(palette: Any) -> None:
+    palette.show("Editor", "", [])
+    palette._pick(1)
+    assert palette.calls["run"] == [RunRequest("check storage")]
+    palette.show_result(RunResult(Plan("x", "x"), [], True, log_id=4))
+    assert palette.entry.selection_present()
+    assert palette.copy_btn.winfo_manager()
+    palette.var.set("next command")
+    assert not palette.rendered_status()
+    assert not palette.copy_btn.winfo_manager() and not palette.fb_row.winfo_manager()
+
+
+def test_recent_pages_require_enter_and_never_trigger_paste(palette: Any) -> None:
+    palette.show("Editor", "", ["lock"] + [f"open app {i}" for i in range(6)])
+    palette._navigate(1)
+    palette._navigate(1, page=True)
+    palette._pick(0)
+    assert palette.get_text() == "open app 4"
+    assert palette.calls["run"] == palette.calls["paste"] == []
+    palette._clear()
+    assert palette.home.winfo_manager()
+    palette._navigate(-1, page=True)
+    palette._pick(0)
+    assert palette.calls["run"] == []
+    palette.submit()
+    assert palette.calls["run"] == [RunRequest("lock")]
+
+
+def test_workflow_tab_prefills_first_variable_without_running(palette: Any) -> None:
+    from dex.storage.db import WorkflowRecord
+
+    wf = WorkflowRecord(
+        1,
+        "exam 115",
+        "exam {n1}",
+        [{"name": "n1", "example": "115", "kind": "number"}],
+        [{}],
+        1.0,
+        2.0,
+    )
+    palette.home.workflows = lambda: [wf]
+    palette.show()
+    palette._navigate(-1)
+    palette._pick(0)
+    assert palette.get_text() == "learn workflow "
+    palette.submit()
+    assert "Add a name" in palette.rendered_preview()
+    assert not palette.action.winfo_manager()
+    assert not palette.calls["run"]
+    palette._clear()
+    palette._pick(1)
+    assert palette.get_text() == "run workflow exam 115"
+    assert palette.entry.index("sel.first") == len("run workflow exam ")
+    assert palette.entry.index("sel.last") == len(palette.get_text())
+    assert palette.calls["run"] == palette.calls["paste"] == []
+
+
+def test_appearance_change_preserves_visible_draft(palette: Any, monkeypatch: Any) -> None:
+    from dex.ui import appearance
+
+    monkeypatch.setattr(appearance, "detect_appearance", lambda root: "light")
+    palette.show()
+    palette.set_text("check battery")
+    light = palette.colors["bg"]
+    monkeypatch.setattr(appearance, "detect_appearance", lambda root: "dark")
+    palette.show()
+    assert palette.colors["bg"] != light
+    assert palette.entry.get() == "check battery"
+    palette.submit()
+    assert palette.calls["run"] == [RunRequest("check battery")]

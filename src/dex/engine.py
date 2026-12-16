@@ -297,7 +297,8 @@ class DexEngine:
     # handlers
     async def _app_open(self, step: Step) -> StepResult:
         running = {n.casefold() for n in await asyncio.to_thread(self.apps.running_names)}
-        if step.app.casefold() in running:
+        process = self._app_process(step.app).removesuffix(".exe")
+        if step.app.casefold() in running or process in running:
             if await asyncio.to_thread(self.apps.focus, step.app):
                 await self._track_app(step.app, launched=False)
                 return StepResult(True, f"{step.app} already running; focused")
@@ -439,14 +440,17 @@ class DexEngine:
 
     async def _system(self, step: Step) -> StepResult:
         sysa = self.system
-        if step.action == "lock":
-            res = await asyncio.to_thread(sysa.lock)
-        elif step.action == "volume_set":
-            res = await asyncio.to_thread(sysa.volume_set, step.value)
-        elif step.action == "volume_step":
-            res = await asyncio.to_thread(sysa.volume_step, step.value)
-        elif step.action == "mute_toggle":
-            res = await asyncio.to_thread(sysa.mute_toggle)
+        if step.action in (
+            "lock", "mute_toggle", "volume_get", "brightness_get", "battery",
+            "memory", "cpu", "uptime", "system_status",
+        ):
+            res = await asyncio.to_thread(getattr(sysa, step.action))
+        elif step.action in ("volume_set", "volume_step", "brightness_set", "brightness_step"):
+            res = await asyncio.to_thread(getattr(sysa, step.action), step.value)
+        elif step.action in ("mute", "unmute"):
+            res = await asyncio.to_thread(sysa.mute_set, step.action == "mute")
+        elif step.action == "storage":
+            res = await asyncio.to_thread(sysa.storage, step.name or None)
         elif step.action == "media" and step.name in ("play_pause", "next", "previous"):
             key: Literal["play_pause", "next", "previous"] = step.name  # type: ignore[assignment]
             res = await asyncio.to_thread(sysa.media, key)

@@ -213,7 +213,7 @@ class Step(_Dictable):
         if self.kind is StepKind.WINDOW:
             return f"window({self.action}{', ' + self.name if self.name else ''})"
         if self.kind is StepKind.SYSTEM:
-            arg = self.name or (str(self.value) if self.action.startswith("volume") else "")
+            arg = self.name or (str(self.value) if self.action.endswith(("_set", "_step")) else "")
             return f"system({self.action}{', ' + arg if arg else ''})"
         flag = ", force" if self.kind is StepKind.PROC_KILL and self.force else ""
         return f"{self.kind.value}({target}{flag})"

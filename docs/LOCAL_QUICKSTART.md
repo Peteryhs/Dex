@@ -38,8 +38,9 @@ from the tray menu), and `uv run dex uninstall` removes the shortcuts.
 Day to day:
 
 - `uv run dex start` starts it without a window (it says "already running" if it is);
-  `uv run dex stop` quits it; `uv run dex restart` does both. Starting Dex again from the
-  Start Menu while it runs just shows the palette.
+  `uv run dex stop` quits it; `uv run dex restart` does both. The Start Menu shortcut and
+  `uv run dex start --show` open the palette on both first launch and subsequent launches.
+  Login still starts Dex quietly.
 - The tray icon: left click toggles the palette, right click opens the menu (start/stop
   listening, record a workflow, open the config or the log, run `doctor`, start at login, quit).
   The tooltip says "extension offline" when the browser extension isn't connected.
@@ -66,7 +67,8 @@ through its command line.
 
 ## 5. Palette and voice
 
-- `Ctrl+Alt+Space` shows the palette. Enter runs, Esc hides, Up recalls the last command.
+- `Ctrl+Alt+Space` brings the palette forward and focuses the input. Press it again while
+  focused to hide the palette. Enter runs, Esc hides, Up recalls the last command.
   `uv run dex palette` shows it from a terminal.
 - **Voice is hold-to-talk.** Hold `Ctrl+Alt+D`, speak, release: Dex transcribes through Hex and
   runs it. A small "listening... release to run" badge appears; the palette does not, so
@@ -82,6 +84,35 @@ through its command line.
 
 Change the hotkeys under `[hotkeys]` and the timing under `[voice]` (`hold_ms`, `max_s`,
 `submit_hex_paste`, `auto_start_hex`) in `dex.toml`.
+
+## Desktop commands
+
+Type these in the palette, say them with hold-to-talk, or run
+`uv run dex run "system status"`. These commands work offline without the browser extension.
+Previewing a command or adding `--dry-run` never reads or changes a device.
+
+| Try saying | What Dex does |
+| --- | --- |
+| `system status` | Summarizes CPU, memory, storage, battery and uptime. |
+| `how much storage do I have left?` | Checks free and total space on the system drive. |
+| `check disk space on D:` | Checks a specific Windows drive. |
+| `battery level`, `am I plugged in?` | Reports charge and power connection when available. |
+| `CPU usage`, `RAM usage`, `uptime` | Checks one reading at a time. |
+| `what's my volume?`, `am I muted?` | Reads the default Windows playback level and mute state. |
+| `set volume to 35%`, `turn down the volume by five` | Sets or adjusts playback volume. |
+| `mute`, `unmute`, `toggle mute` | Repeating mute or unmute keeps the requested state. |
+| `how bright is my screen?`, `set brightness to 60%`, `make my screen dimmer` | Reads or adjusts a supported built-in Windows display. |
+
+You can chain requests, such as `check storage and battery then check volume`.
+Changes default to 10 percentage points and stay between 0 and 100. Brightness needs
+one active panel with a Windows WMI brightness provider. External monitors that only
+support DDC/CI are unsupported. Voice results appear on the badge for five seconds.
+
+**Upgrading an existing Windows install** — From the updated project directory, run
+`uv sync --frozen` (include `--extra ml` if you use the optional model), then
+`uv run dex install` to refresh the Start Menu shortcut and `uv run dex restart` to load
+the updated code. Use `uv run dex install --no-startup` if you keep login startup disabled.
+The Windows foreground policy can still deny focus, especially for elevated windows.
 
 ## 6. Configure
 
@@ -128,9 +159,21 @@ after a command when the history file changed.
 
 ## The palette
 
-Type and the palette shows what Dex is about to do, before you press Enter:
+Dex follows the Windows app theme, including high contrast, each time you open it.
+On Linux it checks the GTK theme override and Tk background. You can type immediately.
 
-- The top line says which window Dex will act on (the one you summoned it from) and warns when
+With an empty input, click a tab or press **Ctrl+Tab** to switch tabs. Click an item or
+press **Alt+1** through **Alt+5** to pick it. **Page Up** and **Page Down** change pages.
+
+- **Quick actions** checks system status, storage, volume, brightness or battery immediately.
+  The checks leave your settings alone. Copy the answer with **Ctrl+Shift+C** or **Copy result**.
+- **Recent** puts a previous command back in the input. Edit it or press **Enter** to run.
+- **Workflows** lets you start a recording or load a saved routine. Dex selects the first
+  variable for editing and waits for **Enter** before running the routine.
+
+Use **Ctrl+L** to clear the input. Type to see the plan before you press **Enter**.
+
+- The footer says which window Dex will act on (the one you summoned it from) and warns when
   something is degraded ("browser extension offline").
 - Under the entry is the plan, for example `open learn.uwaterloo.ca [School] › click "math 117"`.
   A trailing `?` means "my best lexical guess; the full run may do better".
@@ -150,7 +193,10 @@ Teach Dex a routine in the browser, then replay it with a different value:
    (open the course, click Content, click the exam information link...). Only clicks and keyboard
    shortcuts are recorded, never what you type.
 2. Summon the palette (or say `stop recording`). The review shows each step; `{n1}` marks the part
-   that changes. Remove steps with Del, rename to change what varies, Enter saves, Esc discards.
+   that changes. Use **Up** or **Down** to select a step, **Ctrl+Up** or **Ctrl+Down** to move it,
+   and **Del** to remove it. **Ctrl+Z** undoes a step edit. Rename the recording to change what
+   varies. Press **Enter** to save and press it again to confirm a replacement. Press **Esc**
+   twice to discard the recording.
 3. Replay: `run workflow exam 117` (or `exam 117 workflow`). Dex opens the page and clicks
    "MATH 117", never "MATH 115".
 

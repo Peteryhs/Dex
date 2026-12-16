@@ -7,8 +7,8 @@ import sys
 import tkinter as tk
 from typing import Any
 
+from dex.ui.appearance import colors_for, font_family
 from dex.ui.format import FAIL, INFO, OK, WARN
-from dex.ui.palette import BG, COLORS, FG
 
 NO_ACTIVATE = 0x08000000
 TOOL_WINDOW = 0x00000080
@@ -42,13 +42,26 @@ class Badge:
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
-        self.window.configure(bg=BG, highlightthickness=1, highlightbackground="#3a3f4b")
-        self.dot = tk.Label(
-            self.window, text="\u25cf", bg=BG, fg=COLORS[FAIL], font=("Segoe UI", 11)
+        self.colors = colors_for(root)
+        family = font_family(root)
+        self.window.configure(highlightthickness=1)
+        self.dot = tk.Label(self.window, text="\u25cf", font=(family, 11))
+        self.label = tk.Label(
+            self.window,
+            text="",
+            font=(family, 10),
+            wraplength=min(650, self.window.winfo_screenwidth() - 60),
+            justify="left",
         )
-        self.label = tk.Label(self.window, text="", bg=BG, fg=FG, font=("Segoe UI", 10))
+        self._theme()
         self.dot.pack(side="left", padx=(10, 4), pady=6)
         self.label.pack(side="left", padx=(0, 12), pady=6)
+
+    def _theme(self) -> None:
+        c = self.colors = colors_for(self.root)
+        self.window.configure(bg=c["panel"], highlightbackground=c["border"])
+        self.dot.configure(bg=c["panel"], fg=c[FAIL])
+        self.label.configure(bg=c["panel"], fg=c["fg"])
 
     # ---- inspection (tests)
     def text(self) -> str:
@@ -60,8 +73,9 @@ class Badge:
     # ---- states
     def _apply(self, mode: str, text: str, level: str, dot: str = "\u25cf") -> None:
         self._cancel_job()
+        self._theme()
         self.mode = mode
-        self.dot.configure(text=dot, fg=COLORS.get(level, FG))
+        self.dot.configure(text=dot, fg=self.colors.get(level, self.colors["fg"]))
         self.label.configure(text=text)
         self._present()
 
@@ -73,7 +87,9 @@ class Badge:
 
     def flash(self, text: str, level: str = INFO, ms: int = 1800) -> None:
         """Show a line for `ms` (one-shot timer), then go back to recording or disappear."""
-        self._apply("flash", truncate(text), level if level in (OK, WARN, FAIL, INFO) else INFO)
+        limit = 240 if level == OK else FLASH_MAX_CHARS
+        color = level if level in (OK, WARN, FAIL, INFO) else INFO
+        self._apply("flash", truncate(text, limit), color)
         self._job = self.window.after(ms, self._flash_done)
 
     def _flash_done(self) -> None:
@@ -90,16 +106,17 @@ class Badge:
         if self.mode in ("flash", "listening", "transcribing"):
             return  # a transient state is showing; recording text returns afterwards
         self.mode = "recording"
-        self.dot.configure(text="\u25cf", fg=COLORS[FAIL])
+        self.dot.configure(text="\u25cf", fg=self.colors[FAIL])
         self.label.configure(text=recording_text(name, steps, self.hotkey))
         if self.visible:
             self._place()
 
     def show(self) -> None:
         """Show the recording badge."""
+        self._theme()
         if self._recording is not None and self.mode in ("idle", "recording"):
             self.mode = "recording"
-            self.dot.configure(text="\u25cf", fg=COLORS[FAIL])
+            self.dot.configure(text="\u25cf", fg=self.colors[FAIL])
             self.label.configure(text=recording_text(*self._recording, self.hotkey))
         self._present()
 

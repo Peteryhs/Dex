@@ -315,6 +315,7 @@ def test_confirm_flow_needs_a_second_enter() -> None:
     m.on_result(RunResult(plan, [], ok=False, needs_confirm=True, log_id=3))
     assert m.mode == "confirm"
     assert "Enter = yes" in m.view().status[0][0]
+    assert m.view().feedback == "hidden" and m.rate("good") is None
     assert m.should_autohide_ms() is None
     assert m.submit() == RunRequest("open the quarterly llama benchmarks page", True, {})
     assert m.mode == "running"
@@ -335,6 +336,8 @@ def test_confirm_keeps_the_picks_and_typing_cancels_it() -> None:
     m.on_result(RunResult(Plan("x", "x"), [], ok=False, needs_confirm=True, log_id=5))
     type_text(m, "something else")
     assert m.mode == "idle" and m.view().status == []
+    type_text(m, "")
+    assert not m.view().preview and m.view().feedback == "hidden"
 
 
 def test_error_returns_to_idle_with_a_failure_line() -> None:

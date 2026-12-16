@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from dex.files import ALL_EXTENSIONS
-from dex.nlp.itn import number_fold
+from dex.nlp.system import parse_system
 from dex.types import Intent
 from dex.workflows.words import parse_rec, workflow_words
 
@@ -49,60 +49,6 @@ _SINK_RE = [re.compile(rf"^{re.escape(p)}(?=\s|$)", re.I) for p in SINK_VERBS]
 _TRAILING_NOUNS = re.compile(r"\s+(?:page|website|site|app|tab|window)$", re.I)
 _LEADING_ARTICLES = re.compile(r"^(?:the|my|a|an)\s+", re.I)
 _POSSESSIVE = re.compile(r"(?<=\w)['\u2019]s\b")
-
-
-_PFX = r"(?:(?:set|turn|put)\s+)?(?:(?:the|my)\s+)?"
-_PCT = r"\s*(?:%|percent)?"
-_SYSTEM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(r"^lock(?:\s+(?:(?:the|my)\s+(?:screen|computer|pc|laptop|device)|it))?$", re.I),
-        "lock",
-    ),
-    (re.compile(rf"^{_PFX}volume\s+(?:(?:to|at)\s+)?(\d+){_PCT}$", re.I), "volume_set"),
-    (
-        re.compile(
-            r"^(?:turn\s+(?:it|(?:the\s+)?volume)|(?:the\s+)?volume)\s+(up|down)"
-            rf"(?:\s+(?:by\s+)?(\d+){_PCT})?$",
-            re.I,
-        ),
-        "volume_step",
-    ),
-    (re.compile(r"^(louder|quieter)$", re.I), "volume_step"),
-    (re.compile(r"^(?:un)?mute(?:\s+(?:the\s+)?(?:volume|sound|audio))?$", re.I), "mute_toggle"),
-    (re.compile(r"^(?:pause|play|resume|play\s+pause)$", re.I), "media:play_pause"),
-    (
-        re.compile(r"^(?:next(?:\s+(?:track|song))?|skip(?:\s+(?:track|song))?)$", re.I),
-        "media:next",
-    ),
-    (
-        re.compile(
-            r"^(?:previous(?:\s+(?:track|song))?|last\s+(?:track|song)"
-            r"|go\s+back\s+a\s+(?:track|song))$",
-            re.I,
-        ),
-        "media:previous",
-    ),
-]
-DEFAULT_STEP = 10
-
-
-def parse_system(clause: str) -> tuple[str, int] | None:
-    """Whole-clause system commands -> (action, value). Media actions are 'media:<key>'."""
-    text = number_fold(clause.strip().rstrip(".!?,;: "))
-    for rx, action in _SYSTEM_PATTERNS:
-        m = rx.match(text)
-        if m is None:
-            continue
-        if action == "volume_set":
-            return action, max(0, min(100, int(m.group(1))))
-        if action == "volume_step":
-            sign = 1 if m.group(1).lower() in ("up", "louder") else -1
-            amount = DEFAULT_STEP
-            if rx.groups >= 2 and m.group(2):
-                amount = int(m.group(2))
-            return action, sign * max(0, min(100, amount))
-        return action, 0
-    return None
 
 
 _LITERAL = re.compile(

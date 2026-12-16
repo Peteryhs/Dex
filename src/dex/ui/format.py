@@ -86,10 +86,22 @@ def describe(step: Step) -> str:
     if k is StepKind.SYSTEM:
         if step.action == "lock":
             return "lock the screen"
-        if step.action == "volume_set":
-            return f"volume {step.value}%"
-        if step.action == "volume_step":
-            return f"volume {'up' if step.value > 0 else 'down'} {abs(step.value)}%"
+        if step.action == "storage":
+            return "check storage" + (f" on {step.name}:" if step.name else "")
+        if step.action in ("battery", "memory", "cpu", "uptime", "system_status"):
+            label = "CPU" if step.action == "cpu" else step.action.replace("_", " ")
+            return f"check {label}"
+        if step.action in ("mute", "unmute"):
+            return step.action
+        if step.action.startswith(("volume_", "brightness_")):
+            level, _, op = step.action.partition("_")
+            if op == "get":
+                return f"check {level}"
+            if op == "set":
+                return f"{level} {step.value}%"
+            if op == "step":
+                direction = "up" if step.value >= 0 else "down"
+                return f"{level} {direction} {abs(step.value)}%"
         if step.action == "mute_toggle":
             return "toggle mute"
         if step.action == "media":
@@ -159,7 +171,14 @@ def format_result(result: RunResult) -> list[tuple[str, str]]:
     for err in result.plan.errors:
         segs.append((f"\u2717 {err}", FAIL))
     for step, res in zip(result.plan.steps, result.results, strict=False):
-        if res.ok:
+        if (
+            res.ok
+            and step.kind is StepKind.SYSTEM
+            and step.action == "system_status"
+            and "\n" in res.detail
+        ):
+            segs.append((res.detail, "metrics"))
+        elif res.ok:
             segs.append((f"\u2713 {_describe(step, res.detail)}", OK))
         else:
             segs.append((f"\u2717 {res.detail or step.label()}", FAIL))

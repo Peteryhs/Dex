@@ -267,6 +267,8 @@ class WorkflowDraft:
     _base_warnings: list[str] = field(default_factory=list, repr=False)
     _toggles: dict[str, bool] = field(default_factory=dict, repr=False)
 
+    _undo: list[tuple[list[_Raw], int]] = field(default_factory=list, repr=False)
+
     # ---- slots
     def _occurs(self, token: str) -> bool:
         return any(token in tokens(f) for raw in self._raw for f in _fields(raw))
@@ -290,8 +292,26 @@ class WorkflowDraft:
 
     def remove_step(self, index: int) -> None:
         if 0 <= index < len(self._raw):
+            self._undo.append((self._raw.copy(), index))
             del self._raw[index]
             self._recompute()
+
+    def move_step(self, index: int, delta: int) -> bool:
+        target = index + delta
+        if not (0 <= index < len(self._raw) and 0 <= target < len(self._raw)):
+            return False
+        self._undo.append((self._raw.copy(), index))
+        self._raw.insert(target, self._raw.pop(index))
+        self._recompute()
+        return True
+
+    def undo_step(self) -> int | None:
+        """Restore step order and selection, keeping any subsequent name edits."""
+        if not self._undo:
+            return None
+        self._raw, index = self._undo.pop()
+        self._recompute()
+        return index
 
     def _recompute(self) -> None:
         words = clean_name(self.name)

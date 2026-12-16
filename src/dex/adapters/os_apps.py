@@ -557,6 +557,7 @@ class WindowsApps(_AppsBase):
         exe = self._config_exe(app)
         if exe:
             _popen_detached([exe])
+            self._focus_after_launch(app)
             return ProcResult(True, f"launched {exe}")
         app_id = self._app_id(app)
         if not app_id:
@@ -566,19 +567,48 @@ class WindowsApps(_AppsBase):
         else:
             # ShellExecute; `explorer.exe shell:AppsFolder\<aumid>` silently fails for custom AUMIDs
             os.startfile(f"shell:AppsFolder\\{app_id}")
+        self._focus_after_launch(app)
         return ProcResult(True, f"launched {app}")
 
-    def _target(self, name: str) -> tuple[str, str]:
+    def _focus_after_launch(self, name: str) -> None:
+        from dex.adapters import winutil
+
+        # Stop if the user switches away while the app is starting. Never keep
+        # forcing activation after a matching window has already been found.
+        deadline = time.monotonic() + 3.0
+        try:
+            original = winutil.foreground_hwnd()
+            while time.monotonic() < deadline:
+                if winutil.foreground_hwnd() not in (0, original):
+                    return
+                win = self._window(name)
+                if win is not None:
+                    winutil.focus_window(win.hwnd)
+                    return
+                time.sleep(0.15)
+        except (OSError, RuntimeError):
+            return  # launch itself succeeded
+
+    def _window(self, name: str) -> WindowInfo | None:
+        from dex.adapters import winutil
+
         cfg = self._config_app(name)
-        process = _target_stem(name, self.config)
-        match = cfg.name if cfg is not None else name
-        return match, process
+        process = stem(cfg.process) if cfg and cfg.process else stem(name)
+        if cfg and cfg.exe and not cfg.process:
+            process = stem(Path(cfg.exe).name)
+        windows = winutil.list_windows()
+        for win in windows:
+            if winutil.process_stem(win.pid) == process:
+                return win
+        if cfg and cfg.process:
+            return None
+        target = _norm_title(cfg.name if cfg else name)
+        return next((w for w in windows if _norm_title(w.title) == target), None)
 
     def focus(self, name: str) -> bool:
         from dex.adapters import winutil
 
-        match, process = self._target(name)
-        win = winutil.find_window(match, process)
+        win = self._window(name)
         return win is not None and winutil.focus_window(win.hwnd)
 
     def _compute_running(self) -> list[str]:

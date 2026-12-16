@@ -65,6 +65,9 @@ def _format(result: dict[str, Any]) -> str:
         if i < len(results):
             status = "  ok" if results[i]["ok"] else f"  FAILED: {results[i]['detail']}"
         lines.append(f"  {i + 1}. {describe(step_from_dict(step))}{extra}{status}")
+        if step["kind"] == "system" and i < len(results) and results[i]["ok"]:
+            if detail := results[i].get("detail"):
+                lines.extend(f"     {line}" for line in detail.splitlines())
         for w in step.get("warnings", []):
             lines.append(f"     warning: {w}")
         if i < len(results) and results[i].get("warning"):
@@ -227,13 +230,19 @@ def _cmd_start(args: argparse.Namespace) -> int:
     pid = status["pid"] if status else "?"
     if outcome == "already":
         print(f"dex is already running (pid {pid})")
-        if args.show:
-            try:
-                call_daemon(config, "dex.palette")
-            except (DaemonUnavailable, DaemonError) as exc:
-                print(f"couldn't show the palette: {exc}", file=sys.stderr)
     else:
         print(f"dex started (pid {pid}, port {config.browser.port}); log {log_path(config)}")
+    if args.show:
+        # A foreground launcher can grant the background daemon activation rights.
+        if sys.platform == "win32" and isinstance(pid, int):
+            import ctypes
+
+            ctypes.WinDLL("user32").AllowSetForegroundWindow(pid)
+        try:
+            call_daemon(config, "dex.palette")
+        except (DaemonUnavailable, DaemonError) as exc:
+            print(f"couldn't show the palette: {exc}", file=sys.stderr)
+            return EXIT_FAILED
     return EXIT_OK
 
 
@@ -619,7 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument("--config", default=argparse.SUPPRESS)
     daemon.set_defaults(func=_cmd_daemon)
     start = sub.add_parser("start", help="start the daemon in the background (no window)")
-    start.add_argument("--show", action="store_true", help="also show the palette if it runs")
+    start.add_argument("--show", action="store_true", help="open the palette on launch")
     for name in ("--no-ui", "--no-hotkeys", "--no-tray"):
         start.add_argument(name, action="store_true")
     start.set_defaults(func=_cmd_start)

@@ -107,7 +107,7 @@ utterance
 | (keys)  | `press`/`hit` + key spec (CLICK verbs) | `UI_KEYS(combo)` when the target is a key spec |
 | (alias) | whole-clause key aliases (`copy`, `paste`, `go back`, ...) | `UI_KEYS` on the current surface |
 | (window)| `close this`, `minimize|maximize|restore [app]`, `snap [this|app] [to the] left|right` | `WINDOW(action, target)` |
-| SYSTEM  | whole-clause patterns, checked before verb parsing (below) | lock, volume, mute, media keys |
+| SYSTEM  | whole-clause patterns, checked before verb parsing (below) | status, storage, audio, brightness, lock, media keys |
 
 Verbs match only when followed by whitespace or the end of the clause, so
 `google.com` is not the `google` verb.
@@ -119,7 +119,10 @@ but never greedy sinks:
 - volume set: `[set|turn|put] [the|my] volume [to|at] N[%| percent]` (clamped 0-100)
 - volume step: `volume up|down [by N]`, `turn (it|the volume) up|down`, `louder`/`quieter`
   (default step 10)
-- mute: `mute`, `unmute`, `mute (the) (volume|sound|audio)` -> `mute_toggle`
+- `mute` and `unmute` set an explicit state. Only `toggle mute` inverts it.
+- `brightness` accepts the same level and step syntax as volume, plus `brighter` and `dimmer`.
+- Questions such as `what's my volume?`, `check brightness` and `how much storage is left?`
+  match read-only actions in `nlp/system.py`. A drive letter can follow `on`.
 - media: `pause|play|resume|play pause` (only as the whole clause) -> play_pause;
   `next [track|song]`, `skip [track|song]` -> next; `previous [track|song]`,
   `last (track|song)`, `go back a (track|song)` -> previous
@@ -202,8 +205,8 @@ container via workspace name, then container name (case-insensitive).
 `PAGE_GOTO(query, fallback_host)`, `PAGE_CLICK(query)`, `PROC_KILL(name, force)`,
 `PROC_CLOSE(name)`, `PROC_RESTART(name)`, `FILE_OPEN(path)`, `FILE_REVEAL(path)`,
 `FOLDER_OPEN(path)`, `AGENT_OPEN(agent)`, `AGENT_FOCUS(agent)`,
-`AGENT_SEND(agent, payload)`, `SYSTEM(action, value | name)` (`lock`, `volume_set`,
-`volume_step`, `mute_toggle`, `media` with the key in `name`), `UI_TYPE(payload)`,
+`AGENT_SEND(agent, payload)`, `SYSTEM(action, value | name)` (the numeric level or delta
+in `value`, a media key or drive letter in `name`), `UI_TYPE(payload)`,
 `UI_KEYS(combo)`, `UI_CLICK(query)`, `WINDOW(action, name)`. `PROC_KILL` / `PROC_RESTART` carry
 an optional `pid` (set for "kill this", addressed through `kill_pid` / `restart_pid`).
 `Plan(utterance, normalized, steps, errors, trace)`; `StepResult(ok, detail, warning)`;
@@ -316,16 +319,19 @@ when stale, in the background after a command completes.
   `snapshot(tab_id)`, `click(tab_id, node_id)`.
 - `AgentAdapter`: `focus() -> bool`, `send(payload) -> AgentResult`.
 - `DictationAdapter`: `start()`, `stop() -> str | None`, `cancel()`.
-- `SystemAdapter`: `lock()`, `volume_set(percent)`, `volume_step(delta)`, `mute_toggle()`,
-  `media(key)` with key in `play_pause|next|previous`; all return `ProcResult`.
+- `SystemAdapter` methods return `ProcResult`. The engine runs them on a worker thread.
 
-### System (adapters/system_win.py)
-Windows, ctypes only: lock = `user32.LockWorkStation()`; media/mute = `keybd_event` with
-the media virtual keys (play/pause 0xB3, next 0xB0, previous 0xB1, mute 0xAD); volume
-step = volume up/down key presses (0xAF/0xAE, 2% each); volume set = 50 presses down
-then round(percent/2) up. This is deliberately the media-key route (shows the OSD);
-switch to IAudioEndpointVolume if exact levels matter. Other platforms return
-`ProcResult(False, "not supported on this OS")`. The engine defaults to a null adapter.
+### System
+
+`adapters/system_info.py` uses psutil for storage, battery, memory, CPU and uptime on
+supported platforms. CPU usage is sampled over 100 ms. A partial system summary preserves
+the available readings when a sensor fails.
+
+On Windows, `adapters/system_win.py` handles locking and media keys through user32.
+`adapters/hardware_win.py` uses pycaw to read and change the default Core Audio endpoint
+and reports the resulting level and mute state. A bounded Windows PowerShell CIM call
+reads and optionally sets the active internal panel through WMI. Only integer levels and
+deltas enter that script. Other platforms report unsupported hardware controls.
 
 ### Files (files.py, adapters/files_os.py)
 Known folders: downloads, documents, desktop, pictures, videos, music, home, with
@@ -374,7 +380,8 @@ AUMIDs). Every launched process gets a scrubbed environment (`ELECTRON_RUN_AS_NO
 `dex` removes them from its own environment at startup. When an app counts as running
 but `focus()` fails (tray-only), the engine launches it instead; focus via user32 (`EnumWindows`, match
 process stem then title, restore if minimized, `SetForegroundWindow` with the
-ALT-key workaround). macOS: `open -a`, `osascript ... activate`. Linux:
+ALT-key workaround). After launch, Windows checks for a matching window for up to
+three seconds and stops if the foreground changes. macOS: `open -a`, `osascript ... activate`. Linux:
 `gtk-launch` / `wmctrl -a`. Non-Windows paths are untested.
 
 ### Browser (adapters/browser.py)
@@ -445,8 +452,8 @@ daemon only wires it.
    `listening... release to run`, `listening... press again to run` (locked), `transcribing...`,
    result flashes, and the workflow-recording text.
 3. **After the transcript** it runs straight away with the captured origin, without showing the
-   palette. Success: the badge shows the result line (single line, truncated to 90 characters)
-   for 1.8 s; the palette stays hidden and the run is still rate-able from the next summon. Needs
+   palette. On success the badge wraps up to 240 characters and stays visible for
+   5 s for system commands or 1.8 s otherwise. The next summon offers rating buttons. Needs
    confirmation, a workflow question, a failure or "didn't understand": the palette opens
    focused with the transcript in the entry and the result or prompt shown. No speech: the badge
    says "no speech heard" for 1.2 s. Badge timers are one-shot `after` calls.
@@ -742,8 +749,8 @@ recorded". `cancel recording` discards without review. A daemon without a UI sav
 - **Windowless start.** `dex start [--show]` spawns `pythonw.exe -m dex.main daemon --config
   <resolved path>` from the environment's own `Scripts` folder (detached, no console; with no
   pythonw it falls back to python.exe with `CREATE_NO_WINDOW`), waits up to 10 s for `dex.status`
-  and prints one line; if one is running it says "already running" (and `--show` shows the
-  palette). `dex stop` is an alias of `dex quit`; `dex restart` stops and starts. `python -m dex`
+  and prints one line. With `--show` it asks the new or existing daemon to focus the
+  palette. Local client connections always use loopback directly. `dex stop` is an alias of `dex quit`; `dex restart` stops and starts. `python -m dex`
   works. Config is found by `--config` > `$DEX_CONFIG` > `./dex.toml` > the platform config dir;
   shortcuts and `dex start` always pass the resolved absolute path so the working directory does
   not matter.
@@ -755,7 +762,8 @@ recorded". `cancel recording` discards without review. A daemon without a UI sav
 - **Install.** `dex install [--no-startup] [--no-start] [--dir FOLDER]` (Windows) creates
   `Start Menu\Programs\Dex.lnk` and `...\Programs\Startup\Dex.lnk` (the latter skipped with
   `--no-startup`) through `WScript.Shell`: target the environment's `pythonw.exe`, arguments
-  `-m dex.main daemon --config "<abs path>"`, working directory the config's folder, icon
+  `-m dex.main --config "<abs path>" start --show` for the menu and
+  `-m dex.main daemon --config "<abs path>"` at login, working directory the config's folder, icon
   `dex.ico`. With no config anywhere it runs `dex init` first, and it ends with `dex start`.
   `--dir` writes `Dex.lnk` and `Startup\Dex.lnk` under FOLDER instead (tests). `dex uninstall`
   removes both. Other OSes print how to autostart manually. `dex doctor` also reports the log
@@ -791,8 +799,9 @@ top-5 URL candidates (url, title[:80], score, source, coverage) or top-5 file hi
 repairs, whether the embedder was used, the resulting step labels and any error. It reuses
 what was already computed (no extra resolver calls) and is stored in `log.trace_json`.
 - Palette: a pure state machine (`ui/palette_model.py`, no tkinter, unit-tested) plus a thin
-  Tk view (`ui/palette.py`, lazy) that renders its `PaletteView`. Borderless, topmost, 680 px
-  wide in the upper third of the screen, rounded corners on Windows 11, no animations. Rows,
+  Tk view (`ui/palette.py`, lazy) that renders its `PaletteView`. It opens 680 px wide in
+  the upper third of the screen and focuses the entry. Windows uses a borderless topmost
+  window with rounded corners on Windows 11. X11 uses a managed dialog for activation. Rows,
   top to bottom, all but the entry collapsing to nothing when empty:
   1. context (9 pt, dim): left = the origin window as `Zen · <title>` (middle-truncated at 70
      characters, "no window" when there is none); right = a notice in the warning colour
@@ -811,8 +820,8 @@ what was already computed (no extra resolver calls) and is stored in `log.trace_
   one directly, Up / Down recall the last 50 distinct utterances from the log (Down past the
   newest restores what was being typed), Esc hides (skips the note in note mode, cancels
   dictation while listening: the daemon runs `hex dictation cancel`; the palette is not shown while listening). After a successful run
-  the palette hides after 2.5 s unless a key was pressed or the pointer moved over it; if the
-  run had input steps it is already hidden (see Surfaces and input) and stays hidden.
+  the palette hides after 2.5 s (5 s for system results) unless a key was pressed or the
+  pointer moved over it. Input steps leave it hidden (see Surfaces and input).
   The view requests previews through a single one-shot 60 ms `after` debounce (no repeating
   timers); results come back through `post()` carrying the request's sequence number and are
   dropped when stale. The palette only calls `on_run(RunRequest)`, `on_preview(text, seq)`,
