@@ -159,7 +159,7 @@ def test_more_than_twelve_steps_are_summarised() -> None:
     draft = many_steps(15)
     m.start_review(draft, set())
     rows = m.view().alts
-    assert len(rows) == 13 and rows[-1].label == "+3 more" and rows[-1].level == "info"
+    assert len(rows) == 12
     assert rows[0].kind == "open" and rows[1].label == 'click "Item 0"'
     assert rows[11].label == 'click "Item 10"'
     m.move_alt(-1)
@@ -253,8 +253,8 @@ def test_view_renders_review_rows_and_saves_on_enter(palette: Any) -> None:
     assert [r[0] for r in rows] == ["open", "click", "click", "click"]
     assert rows[1][1] == 'click "MATH {n1}"' and rows[3][2] == "downloads exam-info.pdf"
     assert [r[3] for r in rows] == [True, False, False, False]
-    assert palette.alt_rows[1]["label"].cget("fg") == "#f0b24a"
-    assert palette.alt_rows[3]["label"].cget("fg") == "#f06a6a"
+    assert palette.alt_rows[1]["label"].cget("fg") == palette.colors["warn"]
+    assert palette.alt_rows[3]["label"].cget("fg") == palette.colors["fail"]
     assert "template: exam {n1}" in palette.rendered_preview()
     palette._move_alt(1)
     assert palette.rendered_alts()[1][3] is True
@@ -282,10 +282,10 @@ def test_view_review_rename_is_debounced_and_escape_needs_two_presses(palette: A
     assert palette.saved == []
 
 
-def test_view_shows_twelve_rows_and_a_more_row(palette: Any) -> None:
+def test_view_shows_twelve_rows_and_tracks_the_selection(palette: Any) -> None:
     palette.show_review(many_steps(15), set())
     rows = palette.rendered_alts()
-    assert len(rows) == 13 and rows[-1][1] == "+3 more"
+    assert len(rows) == 12
     palette.model.start_review(many_steps(2), set())
     palette.render()
     assert len(palette.rendered_alts()) == 2
@@ -305,3 +305,53 @@ def test_view_choice_flow(palette: Any) -> None:
     palette.show_result(choice_result())
     palette._on_escape()
     assert palette.resumed[-1] == ("tok123", -1) and not palette.shown
+
+
+def test_review_move_undo_and_rename_preserve_edits() -> None:
+    m = reviewing()
+    original = [row.label for row in m.view().alts]
+    m.pick_alt(1)
+    assert m.review_move(1)
+    assert m.review.selected == 2
+    assert [row.label for row in m.view().alts][2] == original[1]
+    assert m.review_delete()
+    m.on_text("open exam 116")
+    assert m.review_undo()
+    assert m.review.selected == 2
+    assert m.review_undo()
+    assert m.review.selected == 1
+    assert m.review.draft.name == "open exam 116"
+    assert [step.kind for step in m.review.draft.steps] == [
+        "open_page",
+        "page_click",
+        "page_click",
+        "page_click",
+    ]
+    assert not m.review_undo()
+
+
+def test_review_window_tracks_selection_and_click_indices() -> None:
+    m = PaletteModel()
+    m.start_review(many_steps(15), set())
+    m.move_alt(-1)
+    rows = m.view().alts
+    assert len(rows) == 12 and rows[-1].selected
+    assert rows[-1].label == 'click "Item 13"'
+    m.pick_alt(0)
+    assert m.review.selected == 3
+    assert m.view().alts[0].selected
+
+
+def test_view_replace_confirmation_is_visible_and_edit_cancels_it(palette: Any) -> None:
+    draft = compile_events("open exam 115", canonical())
+    palette.show_review(draft, {draft.template})
+    palette.submit()
+    assert palette.rendered_status() == REPLACE_PROMPT
+    assert palette.action.cget("text") == "Replace" and not palette.saved
+    palette._move_step(1)
+    assert not palette.rendered_status()
+    palette._undo_step()
+    palette.submit()
+    assert not palette.saved
+    palette.submit()
+    assert palette.saved == [draft]

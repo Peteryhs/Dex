@@ -67,7 +67,7 @@ def _format(result: dict[str, Any]) -> str:
         lines.append(f"  {i + 1}. {describe(step_from_dict(step))}{extra}{status}")
         if step["kind"] == "system" and i < len(results) and results[i]["ok"]:
             if detail := results[i].get("detail"):
-                lines.append(f"     {detail}")
+                lines.extend(f"     {line}" for line in detail.splitlines())
         for w in step.get("warnings", []):
             lines.append(f"     warning: {w}")
         if i < len(results) and results[i].get("warning"):

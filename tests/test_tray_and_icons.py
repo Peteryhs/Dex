@@ -173,6 +173,6 @@ def test_icons_are_in_the_built_wheel(tmp_path: Path) -> None:
     wheels = list(out.glob("dex-*.whl"))
     assert len(wheels) == 1
     names = zipfile.ZipFile(wheels[0]).namelist()
-    for icon in ICONS:
+    for icon in (*ICONS, "palette-32.png", "palette-48.png"):
         assert f"dex/assets/{icon}" in names, names
     assert "dex/__main__.py" in names and sys.platform

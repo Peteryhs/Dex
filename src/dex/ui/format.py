@@ -171,7 +171,14 @@ def format_result(result: RunResult) -> list[tuple[str, str]]:
     for err in result.plan.errors:
         segs.append((f"\u2717 {err}", FAIL))
     for step, res in zip(result.plan.steps, result.results, strict=False):
-        if res.ok:
+        if (
+            res.ok
+            and step.kind is StepKind.SYSTEM
+            and step.action == "system_status"
+            and "\n" in res.detail
+        ):
+            segs.append((res.detail, "metrics"))
+        elif res.ok:
             segs.append((f"\u2713 {_describe(step, res.detail)}", OK))
         else:
             segs.append((f"\u2717 {res.detail or step.label()}", FAIL))

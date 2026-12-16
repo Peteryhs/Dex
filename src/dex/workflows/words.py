@@ -7,7 +7,9 @@ import re
 from dex.nlp.itn import number_fold
 
 INVOKE_VERBS = {"run", "open", "do", "start", "launch"}
-_REC_START = re.compile(r"^(?:learn|record|teach)\s+(?:a\s+)?(?:new\s+)?workflow\s+(.+)$", re.I)
+_REC_START = re.compile(
+    r"^(?:learn|record|teach)\s+(?:a\s+)?(?:new\s+)?workflow(?:\s+(.+))?$", re.I
+)
 _REC_STOP = re.compile(r"^(?:stop|finish|done|end)\s+recording$", re.I)
 _REC_CANCEL = re.compile(r"^(?:cancel|abort|discard)\s+recording$", re.I)
 
@@ -32,7 +34,7 @@ def parse_rec(clause: str) -> tuple[str, str] | None:
     text = " ".join(clause.strip().rstrip(".!?,;: ").split())
     m = _REC_START.match(text)
     if m:
-        return "start", m.group(1).strip()
+        return "start", (m.group(1) or "").strip()
     if _REC_STOP.match(text):
         return "stop", ""
     if _REC_CANCEL.match(text):

@@ -68,7 +68,7 @@ class SystemInfo:
             return ProcResult(False, f"uptime unavailable: {exc}")
 
     def system_status(self) -> ProcResult:
-        results = [self.cpu(), self.memory(), self.storage(), self.battery(), self.uptime()]
-        return ProcResult(
-            any(result.ok for result in results), " · ".join(r.detail for r in results)
-        )
+        storage = self.storage()
+        results = [self.cpu(), self.memory(), storage, self.battery(), self.uptime()]
+        lines = [f"storage {r.detail}" if r is storage and r.ok else r.detail for r in results]
+        return ProcResult(any(result.ok for result in results), "\n".join(lines))

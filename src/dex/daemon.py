@@ -379,6 +379,12 @@ class Daemon:
                     on_save_workflow=self._palette_save_workflow,
                     on_resume=self._palette_resume,
                     on_paste=self._palette_paste,
+                    workflows=self.db.workflows_all,
+                    voice_shortcut=lambda: (
+                        format_combo(self.hotkeys.registered.get("voice", ""))
+                        if self.hotkeys
+                        else ""
+                    ),
                 )
                 hotkey = format_combo(self.config.hotkeys.palette or default_hotkeys()["palette"])
                 self.badge = Badge(self.palette.root, hotkey)

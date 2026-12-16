@@ -159,9 +159,21 @@ after a command when the history file changed.
 
 ## The palette
 
-Type and the palette shows what Dex is about to do, before you press Enter:
+Dex follows the Windows app theme, including high contrast, each time you open it.
+On Linux it checks the GTK theme override and Tk background. You can type immediately.
 
-- The top line says which window Dex will act on (the one you summoned it from) and warns when
+With an empty input, click a tab or press **Ctrl+Tab** to switch tabs. Click an item or
+press **Alt+1** through **Alt+5** to pick it. **Page Up** and **Page Down** change pages.
+
+- **Quick actions** checks system status, storage, volume, brightness or battery immediately.
+  The checks leave your settings alone. Copy the answer with **Ctrl+Shift+C** or **Copy result**.
+- **Recent** puts a previous command back in the input. Edit it or press **Enter** to run.
+- **Workflows** lets you start a recording or load a saved routine. Dex selects the first
+  variable for editing and waits for **Enter** before running the routine.
+
+Use **Ctrl+L** to clear the input. Type to see the plan before you press **Enter**.
+
+- The footer says which window Dex will act on (the one you summoned it from) and warns when
   something is degraded ("browser extension offline").
 - Under the entry is the plan, for example `open learn.uwaterloo.ca [School] › click "math 117"`.
   A trailing `?` means "my best lexical guess; the full run may do better".
@@ -181,7 +193,10 @@ Teach Dex a routine in the browser, then replay it with a different value:
    (open the course, click Content, click the exam information link...). Only clicks and keyboard
    shortcuts are recorded, never what you type.
 2. Summon the palette (or say `stop recording`). The review shows each step; `{n1}` marks the part
-   that changes. Remove steps with Del, rename to change what varies, Enter saves, Esc discards.
+   that changes. Use **Up** or **Down** to select a step, **Ctrl+Up** or **Ctrl+Down** to move it,
+   and **Del** to remove it. **Ctrl+Z** undoes a step edit. Rename the recording to change what
+   varies. Press **Enter** to save and press it again to confirm a replacement. Press **Esc**
+   twice to discard the recording.
 3. Replay: `run workflow exam 117` (or `exam 117 workflow`). Dex opens the page and clicks
    "MATH 117", never "MATH 115".
 

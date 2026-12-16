@@ -10,6 +10,7 @@ from typing import Literal
 from dex.types import Alternative, Choice, Preview, RunResult, StepKind, WindowRef
 from dex.ui.format import FAIL, INFO, OK, WARN, format_result, preview_segments
 from dex.workflows.compile import WorkflowDraft, describe_wf_step
+from dex.workflows.words import parse_rec
 
 Segment = tuple[str, str]
 Mode = Literal["idle", "running", "confirm", "note", "listening", "review", "choose"]
@@ -110,6 +111,7 @@ class _Review:
     draft: WorkflowDraft
     existing: set[str]
     selected: int = 0
+    window_start: int = 0
     confirm_replace: bool = False
     confirm_discard: bool = False
 
@@ -201,6 +203,7 @@ class PaletteModel:
             return self.seq
         if self.mode == "confirm":
             self.mode = "idle"
+        if self.mode == "idle":
             self.status_segments = []
         self.history_pos = -1
         self.selected_alt = 0
@@ -210,8 +213,11 @@ class PaletteModel:
             self.preview = None
         return self.seq
 
+    def needs_workflow_name(self) -> bool:
+        return self.mode == "idle" and parse_rec(self.text) == ("start", "")
+
     def wants_preview(self) -> bool:
-        return self.mode == "idle" and bool(self.text.strip())
+        return self.mode == "idle" and bool(self.text.strip()) and not self.needs_workflow_name()
 
     def on_preview(self, seq: int, preview: Preview) -> bool:
         if seq != self.seq or self.mode != "idle":
@@ -241,6 +247,10 @@ class PaletteModel:
 
     def pick_alt(self, index: int) -> None:
         if self.mode in ("review", "choose"):
+            if self.mode == "review":
+                if not 0 <= index < min(MAX_STEP_ROWS, self._rows_count()):
+                    return
+                index += self._review_window_start()
             if 0 <= index < self._rows_count():
                 self._set_selected(index)
             self._clear_review_prompts()
@@ -308,6 +318,29 @@ class PaletteModel:
         self._clear_review_prompts()
         return True
 
+    def review_move(self, delta: int) -> bool:
+        if self.mode != "review" or self.review is None or delta not in (-1, 1):
+            return False
+        self.apply_rename()
+        review = self.review
+        if not review.draft.move_step(review.selected, delta):
+            return False
+        review.selected += delta
+        self._clear_review_prompts()
+        return True
+
+    def review_undo(self) -> bool:
+        if self.mode != "review" or self.review is None:
+            return False
+        self.apply_rename()
+        index = self.review.draft.undo_step()
+        if index is None:
+            return False
+        self.review.selected = index
+        self.review.confirm_replace = self.review.confirm_discard = False
+        self.status_segments = []
+        return True
+
     def toggle_slot(self, token: str) -> None:
         if self.mode == "review" and self.review is not None:
             self.apply_rename()
@@ -362,6 +395,8 @@ class PaletteModel:
     def _set_recalled(self, text: str) -> int:
         self.text = text
         self._entry_override = text
+        self.status_segments = []
+        self.on_activity()
         self.seq += 1
         self.selected_alt = 0
         self.preview = None
@@ -397,7 +432,7 @@ class PaletteModel:
             self._showing_result = True
             return RunRequest(utterance, True, picks)
         utterance = self.text.strip()
-        if not utterance:
+        if not utterance or self.needs_workflow_name():
             return None
         picks = self._picks()
         self._pending = (utterance, picks)
@@ -444,7 +479,12 @@ class PaletteModel:
         self._hide_ms = None
         if self._armed and any(s.kind is StepKind.SYSTEM for s in result.plan.steps):
             self._hide_ms = 5000  # allow time to read system status and chained readings
-        self.last_run = _LastRun(result.log_id, list(self.status_segments), stamp)
+        # A pending confirmation isn't a completed run to rate or recall on the home screen.
+        self.last_run = (
+            _LastRun(result.log_id, list(self.status_segments), stamp)
+            if self.mode == "idle"
+            else None
+        )
 
     def on_error(self, message: str) -> None:
         self.mode = "idle"
@@ -454,12 +494,7 @@ class PaletteModel:
 
     def rate(self, rating: str) -> FeedbackRequest | None:
         run = self.last_run
-        if (
-            run is None
-            or run.log_id <= 0
-            or run.rated is not None
-            or self.mode in ("running", "note", "listening")
-        ):
+        if run is None or run.log_id <= 0 or run.rated is not None or self.mode != "idle":
             return None
         run.rated = rating
         self._saved = rating
@@ -524,11 +559,23 @@ class PaletteModel:
             and self.clock() - run.ts < RECENT_RUN_S
         )
 
+    def _review_window_start(self) -> int:
+        assert self.review is not None
+        review = self.review
+        start = min(review.window_start, max(0, len(review.draft.steps) - MAX_STEP_ROWS))
+        if review.selected < start:
+            start = review.selected
+        elif review.selected >= start + MAX_STEP_ROWS:
+            start = review.selected - MAX_STEP_ROWS + 1
+        review.window_start = max(0, start)
+        return review.window_start
+
     def _review_rows(self) -> list[AltRow]:
         assert self.review is not None
         steps = self.review.draft.steps
         rows: list[AltRow] = []
-        for i, step in enumerate(steps[:MAX_STEP_ROWS]):
+        start = self._review_window_start()
+        for i, step in enumerate(steps[start : start + MAX_STEP_ROWS], start):
             text = describe_wf_step(step)
             level = "fail" if step.flags else ("warn" if "{" in text else "")
             rows.append(
@@ -541,10 +588,6 @@ class PaletteModel:
                     False,
                     level,
                 )  # fmt: skip
-            )
-        if len(steps) > MAX_STEP_ROWS:
-            rows.append(
-                AltRow(f"+{len(steps) - MAX_STEP_ROWS} more", "", "", False, False, False, "info")
             )
         return rows
 
@@ -594,6 +637,8 @@ class PaletteModel:
                 dim = True
             elif not self._showing_result:
                 hint = HINT
+        elif self.needs_workflow_name():
+            preview = [("Add a name, then press Enter to start recording.", INFO)]
         elif self.preview is not None and self.preview_text == self.text:
             preview = preview_segments(self.preview)
         feedback = "hidden"

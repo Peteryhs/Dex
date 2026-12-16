@@ -133,7 +133,7 @@ def test_recording_commands_parse_and_do_not_combine(config: Config, synced_db: 
         assert engine.plan(text).errors == [
             "recording commands can't be combined with other commands"
         ]
-    assert engine.plan("learn workflow").errors  # no name -> not a recording command
+    assert engine.plan("learn workflow").errors == ["name the workflow: 'learn workflow <name>'"]
     assert engine.plan("learn").steps[0].url == "https://learn.uwaterloo.ca/"
 
 

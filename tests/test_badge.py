@@ -52,12 +52,12 @@ def test_texts() -> None:
 def test_listening_states(badge: Badge) -> None:
     badge.set_listening(locked=False)
     assert (badge.mode, badge.text()) == ("listening", LISTENING_HOLD)
-    assert badge.dot_color() == "#f06a6a" and badge.dot.cget("text") == "\u25cf"
+    assert badge.dot_color() == badge.colors["fail"] and badge.dot.cget("text") == "\u25cf"
     badge.set_listening(locked=True)
     assert badge.text() == LISTENING_LOCKED
     badge.set_transcribing()
     assert (badge.mode, badge.text()) == ("transcribing", TRANSCRIBING)
-    assert badge.dot_color() == "#9aa0aa"
+    assert badge.dot_color() == badge.colors["info"]
     assert len(badge.presented) == 3  # type: ignore[attr-defined]
     badge.stop_transient()
     assert badge.mode == "idle" and badge.visible is False
@@ -66,13 +66,13 @@ def test_listening_states(badge: Badge) -> None:
 def test_flash_is_one_shot_and_disappears(badge: Badge, tk_root: Any) -> None:
     badge.flash("\u2713 opened learn.uwaterloo.ca [School]", "ok", ms=40)
     assert badge.mode == "flash" and badge.text().startswith("\u2713 opened")
-    assert badge.dot_color() == "#7fd18b"
+    assert badge.dot_color() == badge.colors["ok"]
     pump(tk_root, 0.2)
     assert badge.mode == "idle" and badge.visible is False
     badge.flash("x " * 100, "fail", ms=10_000)
-    assert len(badge.text()) == 90 and badge.dot_color() == "#f06a6a"
+    assert len(badge.text()) == 90 and badge.dot_color() == badge.colors["fail"]
     badge.flash("no speech heard", "warn", ms=10_000)  # replaces the pending timer
-    assert badge.text() == "no speech heard" and badge.dot_color() == "#f0b24a"
+    assert badge.text() == "no speech heard" and badge.dot_color() == badge.colors["warn"]
     badge.hide()
     assert badge._job is None and badge.visible is False
 
