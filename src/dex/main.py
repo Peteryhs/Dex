@@ -565,6 +565,12 @@ def _print_learn_status(status: dict[str, Any]) -> None:
         print(f"{label.replace('signals_', 'signals, last ')}: {counts}")
 
 
+def _cmd_voice(args: argparse.Namespace) -> int:
+    from dex import voice_cli
+
+    return voice_cli.main(args)
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from dex.doctor import run_doctor
 
@@ -652,6 +658,14 @@ def build_parser() -> argparse.ArgumentParser:
         func=_cmd_quit
     )
     sub.add_parser("doctor", help="check the installation").set_defaults(func=_cmd_doctor)
+    voice = sub.add_parser("voice", help="set up and test offline Hey Dex")
+    voice.set_defaults(func=_cmd_voice)
+    voice_sub = voice.add_subparsers(dest="voice_command", required=True)
+    setup = voice_sub.add_parser("setup", help="download verified English speech models")
+    setup.add_argument("--speaker", action="store_true", help="also install speaker verification")
+    voice_sub.add_parser("enroll", help="create or replace a speaker profile")
+    voice_sub.add_parser("forget", help="delete the local speaker profile")
+    voice_sub.add_parser("test", help="test the wake phrase without running actions")
     ext = sub.add_parser("extension", help="browser extension tools")
     ext_sub = ext.add_subparsers(dest="ext_command", required=True)
     ext_sub.add_parser("build", help="write config.json and dist/dex.xpi").set_defaults(

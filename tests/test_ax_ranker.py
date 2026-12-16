@@ -94,3 +94,28 @@ def test_cosine_never_overrides_digit_lock() -> None:
 
 def test_empty_nodes() -> None:
     assert ax_ranker.rank("anything", []) == []
+
+
+def test_structural_references_select_visible_matching_role_in_order() -> None:
+    nodes = [
+        node("hidden", "Save", "button", False),
+        node("link", "Save", "link"),
+        node("a", "Save", "button"),
+        node("b", "Save", "button"),
+    ]
+    assert ax_ranker.best("second Save button", nodes).node.id == "b"  # type: ignore[union-attr]
+    assert ax_ranker.best("last Save button", nodes).node.id == "b"  # type: ignore[union-attr]
+    assert ax_ranker.best("Save link", nodes).node.id == "link"  # type: ignore[union-attr]
+    assert ax_ranker.best("Save button", nodes) is None
+    assert ax_ranker.best("third Save button", nodes) is None
+
+
+def test_structural_references_do_not_fuzz_or_override_exact_names() -> None:
+    nodes = [node("a", "Save changes", "button"), node("b", "First button", "button")]
+    assert ax_ranker.best("Save button", nodes) is None
+    assert ax_ranker.best("First button", nodes).node.id == "b"  # type: ignore[union-attr]
+
+
+def test_duplicate_literal_structural_names_are_ambiguous() -> None:
+    nodes = [node("a", "First button"), node("b", "First button")]
+    assert ax_ranker.best("First button", nodes) is None

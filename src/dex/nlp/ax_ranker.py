@@ -19,6 +19,13 @@ CONFIDENT_LEXICAL = 90.0
 CONFIDENT_MARGIN = 8.0
 DIGIT_PENALTY = 0.3
 _TOKEN = re.compile(r"[^\W_]+")
+_REFERENCE = re.compile(
+    r"^(?:the )?(?:(first|second|third|fourth|fifth|last) )?"
+    r"(?:(.+?) )?(button|link|checkbox|tab|menu item|text box)$",
+    re.I,
+)
+_ORDINAL = {"first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4, "last": -1}
+_ROLES = {"menu item": "menuitem", "text box": "textbox"}
 _ROLE_PRIORITY = {"link": 0, "button": 0}
 
 
@@ -33,6 +40,10 @@ class Ranked:
     accepted: bool = False
 
 
+def is_reference(query: str) -> bool:
+    return _REFERENCE.fullmatch(query.strip()) is not None
+
+
 def fold(text: str) -> str:
     return number_fold(text).casefold()
 
@@ -43,14 +54,52 @@ def tokens(text: str) -> list[str]:
 
 def _competition_ranks(values: list[float]) -> list[int]:
     order = sorted(values, reverse=True)
-    return [order.index(v) + 1 for v in values]
+    ranks: dict[float, int] = {}
+    for i, value in enumerate(order):
+        ranks.setdefault(value, i + 1)
+    return [ranks[v] for v in values]
 
 
 def rank(query: str, nodes: list[AxNode], embedder: Embedder | None = None) -> list[Ranked]:
     if not nodes:
         return []
-    q = " ".join(tokens(query))
+    # An exact accessible name takes precedence over interpreting its words as
+    # structural instructions (a control can literally be named "First button").
+    reference = _REFERENCE.fullmatch(query.strip())
+    exact_count = 0
+    if reference:
+        normalized_query = fold(query).strip()
+        exact_count = sum(fold(n.name).strip() == normalized_query for n in nodes)
+        if exact_count > 1:
+            return [Ranked(n, 0.0, 0.0, 0.0, True) for n in nodes]
+    if reference and not exact_count:
+        ordinal, label, role = reference.groups()
+        role = _ROLES.get(role.casefold(), role.casefold())
+        candidates = [n for n in nodes if n.in_viewport and n.role.casefold() == role]
+        if label:
+            # Only exact labels are safe when selecting among repeated controls.
+            label_tokens = tokens(label)
+            candidates = [n for n in candidates if tokens(n.name) == label_tokens]
+        chosen = None
+        if ordinal:
+            index = _ORDINAL[ordinal.casefold()]
+            if candidates and -len(candidates) <= index < len(candidates):
+                chosen = candidates[index]
+        elif len(candidates) == 1:
+            chosen = candidates[0]
+        return [
+            Ranked(
+                n,
+                1.0 if n is chosen else 0.0,
+                100.0 if n is chosen else 0.0,
+                1.0 if n is chosen else 0.0,
+                True,
+                accepted=n is chosen,
+            )
+            for n in ([chosen] if chosen else []) + [n for n in nodes if n is not chosen]
+        ]
     qtokens = tokens(query)
+    q = " ".join(qtokens)
     qnums = [t for t in qtokens if t.isdigit()]
     rows: list[Ranked] = []
     for node in nodes:

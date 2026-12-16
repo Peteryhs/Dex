@@ -82,6 +82,13 @@
     if (name) return name;
     name = labelledBy(el);
     if (name) return name;
+    // Editable content is never an accessible label for a click.
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "textarea" || el.isContentEditable || (tag === "input" &&
+        !["button", "submit", "reset"].includes(String(el.getAttribute("type")).toLowerCase()))) {
+      const labels = el.labels ? Array.from(el.labels, label => label.textContent) : [];
+      return clean(labels.join(" ")) || fromAttr("title") || fromAttr("placeholder");
+    }
     name = clean(el.textContent);
     if (name) return name;
     name = deepText(el);
@@ -95,7 +102,7 @@
       name = clean(img.getAttribute("alt"));
       if (name) return name;
     }
-    name = clean(el.value) || fromAttr("value");
+    name = tag === "input" ? clean(el.value) || fromAttr("value") : "";
     if (name) return name;
     return fromAttr("placeholder");
   }
@@ -104,6 +111,7 @@
     const nodes = new Map();
 
     function visible(el) {
+      if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") return null;
       const rect = el.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) return null;
       if (win.getComputedStyle) {
@@ -149,7 +157,7 @@
       nodes.clear();
       const out = rows.slice(0, MAX_NODES).map(function (row, i) {
         const id = "n" + (i + 1);
-        nodes.set(id, row.el);
+        nodes.set(id, { el: row.el, name: row.name, role: roleOf(row.el), href: row.el.getAttribute("href") });
         return {
           id: id,
           role: roleOf(row.el),
@@ -163,8 +171,12 @@
     }
 
     function click(id) {
-      const el = nodes.get(String(id));
-      if (!el || el.isConnected === false) return { ok: false, error: "stale_node" };
+      const saved = nodes.get(String(id));
+      const el = saved && saved.el;
+      if (!el || el.isConnected === false || !visible(el) || nameOf(el) !== saved.name ||
+          roleOf(el) !== saved.role || el.getAttribute("href") !== saved.href) {
+        return { ok: false, error: "stale_node" };
+      }
       if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
       el.click();
       return { ok: true };

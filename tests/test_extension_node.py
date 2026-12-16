@@ -134,11 +134,15 @@ def test_schema_covers_the_recording_protocol() -> None:
     assert {"rec.start", "rec.stop"} <= set(handler_methods())
 
 
-def test_extension_package_lists_every_script_the_manifest_loads() -> None:
-    from dex.extension_build import PACKAGE_FILES
+def test_extension_package_lists_every_script_the_manifest_loads(tmp_path: Path) -> None:
+    from dex.extension_build import PACKAGE_FILES, build
+
+    # config.json is generated at build time and never checked in.
+    shutil.copytree(ROOT / "extension", tmp_path / "extension")
+    build(Config(data_dir=tmp_path / "data"), tmp_path)
 
     manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
     assert set(manifest["background"]["scripts"]) <= set(PACKAGE_FILES)
     assert {"rec_content.js", "content.js", "recorder.js"} <= set(PACKAGE_FILES)
     for name in PACKAGE_FILES:
-        assert (ROOT / "extension" / name).is_file(), name
+        assert (tmp_path / "extension" / name).is_file(), name

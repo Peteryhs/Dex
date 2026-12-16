@@ -4,7 +4,8 @@ import re
 
 _FILLER_LEAD = re.compile(
     r"^(?:hey dex|hi dex|okay dex|ok dex|dex|hey|um+|uh+|erm?|please|can you|could you|"
-    r"would you|i want you to|okay|ok|so)\b[\s,]*",
+    r"would you mind|would you|i would like you to|i'd like you to|i want you to|"
+    r"i need you to|okay|ok|so)\b[\s,]*",
     re.I,
 )
 _FILLER_TRAIL = re.compile(r"[\s,]*\bplease$", re.I)

@@ -345,10 +345,10 @@ class UrlResolver:
         return out
 
     def _fuzzy_pool(self, q: str) -> list[HistoryRow]:
-        pool = self.db.history_top(FALLBACK_POOL)
-        titles = [r.title or url_words(r.url) for r in pool]
-        hits = process.extract(q, titles, scorer=fuzz.WRatio, limit=50, score_cutoff=60)
-        return [pool[idx] for _, _, idx in hits]
+        generation = self.db.generation
+        labels = self.db.history_labels(FALLBACK_POOL)
+        hits = process.extract(q, labels, scorer=fuzz.WRatio, limit=50, score_cutoff=60)
+        return self.db.history_matches([row_id for _, _, row_id in hits], generation)
 
 
 def registrable_label(host: str) -> str:

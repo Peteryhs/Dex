@@ -119,6 +119,13 @@ def run_doctor(config: Config) -> tuple[list[str], int]:
             f"{pkg}: {'importable' if found else 'missing (install the ml extra)'}",
         )
 
+    if config.voice.wake_enabled:
+        wake = (status or {}).get("wake", {})
+        if isinstance(wake, dict):
+            state = wake.get("state", "daemon unavailable")
+            level = FAIL if state == "error" else OK if state in ("listening", "armed") else WARN
+            add(level, f"Hey Dex: {state} {wake.get('error', '')}".rstrip())
+
     hex_exe = find_hex()
     if hex_exe is None:
         add(WARN, "hex: binary not found on PATH or %APPDATA%\\hex\\bin")

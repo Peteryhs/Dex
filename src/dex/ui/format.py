@@ -160,6 +160,9 @@ def confirm_prompt(result: RunResult) -> str:
     for step in result.plan.steps:
         if step.kind is StepKind.URL_OPEN and step.needs_confirm:
             return f"Open web search for '{step.query or step.url}'? Enter = yes, Esc = cancel"
+    if result.plan.steps:
+        summary = short(" → ".join(describe(s) for s in result.plan.steps), 100)
+        return f"{summary}? Enter = yes, Esc = cancel"
     return "Confirm? Enter = yes, Esc = cancel"
 
 

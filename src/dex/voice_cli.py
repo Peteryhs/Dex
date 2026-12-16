@@ -1,0 +1,103 @@
+"""Explicit model setup, enrollment and non-executing microphone diagnostics."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+from pathlib import Path
+
+from dex.config import Config, load_config
+from dex.handsfree import FRAME_BYTES, Segmenter, microphone
+from dex.offline_voice import PROFILE, RATE, OfflineVoice, Speaker
+
+PROMPTS = (
+    "Hey Dex, what is my battery level?",
+    "Hey Dex, open the browser and go to my calendar.",
+    "Turn the volume down by ten percent.",
+    "Hey Dex, show me the system status.",
+)
+
+
+def _sample(timeout: int = 10) -> bytes:
+    import webrtcvad
+
+    vad = webrtcvad.Vad(2)
+    segments = Segmenter(timeout)
+    remaining = RATE * 2 * timeout
+    for chunk, gap in microphone(threading.Event()):
+        if gap:
+            raise RuntimeError("Microphone dropped audio. Try again.")
+        for i in range(0, len(chunk), FRAME_BYTES):
+            frame = chunk[i : i + FRAME_BYTES]
+            pcm = segments.feed(frame, vad.is_speech(frame, RATE))
+            if pcm and len(pcm) > RATE * 2:
+                return pcm
+        remaining -= len(chunk)
+        if remaining <= 0:
+            break
+    raise RuntimeError("No clear speech. Check your default microphone and try again.")
+
+
+def _enroll(root: Path) -> None:
+    speaker = Speaker(root)
+    print("Read each line aloud after pressing Enter. Pause after each sentence.")
+    print("Only a numerical voice profile is saved. Enrollment replaces your previous profile.")
+    samples = []
+    for i, phrase in enumerate(PROMPTS, 1):
+        input(f"\n{i}/{len(PROMPTS)}  {phrase}  [Enter] ")
+        print("Listening…", flush=True)
+        samples.append(_sample())
+    speaker.enroll(samples)
+    print("Profile saved. Set speaker_only = true in [voice] and restart Dex.")
+
+
+def _test(config: Config, root: Path) -> None:
+    model = OfflineVoice(root, config.voice.speaker_only, config.voice.speaker_threshold)
+    print("Say “Hey Dex” with a command. No actions will run.", flush=True)
+    text = model.recognize(_sample(), False)
+    if text is None:
+        raise RuntimeError("No matching wake phrase or speaker detected.")
+    print("Wake detected.", text or "Try a follow-up command.")
+    if not text:
+        print("Listening…", flush=True)
+        text = model.recognize(_sample(), True)
+        if not text:
+            raise RuntimeError("No matching command or speaker detected.")
+        print(text)
+
+
+def main(args: argparse.Namespace) -> int:
+    from dex.launcher import daemon_status
+
+    try:
+        config = load_config(args.config)
+        root = config.data_dir / "voice"
+        action = args.voice_command
+        if action == "setup":
+            from dex.voice_models import install_models
+
+            print("Downloading and verifying offline models…", flush=True)
+            install_models(root, args.speaker)
+            print(f"Installed in {root}. Run dex voice test before enabling wake_enabled.")
+        elif action == "forget":
+            (root / PROFILE).unlink(missing_ok=True)
+            print("Profile removed. Speaker-only listening requires a new enrollment.")
+        else:
+            status = daemon_status(config) or {}
+            if status.get("wake", {}).get("state", "off") not in ("off", "paused", "error"):
+                raise RuntimeError("Pause Hey Dex in the tray or run dex stop first.")
+            if action == "enroll":
+                _enroll(root)
+            else:
+                _test(config, root)
+    except (KeyboardInterrupt, EOFError):
+        print("Cancelled.")
+        return 1
+    except ImportError as exc:
+        print(f"Install voice dependencies with uv sync --extra handsfree ({exc})", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Hey Dex: {exc}", file=sys.stderr)
+        return 1
+    return 0

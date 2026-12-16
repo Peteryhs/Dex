@@ -239,3 +239,13 @@ def test_lexical_ties_prefer_title_coverage_then_short_url(config: Config, db: D
     assert urls.index("https://c.test/model-garden") < urls.index(
         "https://a.test/model-garden/very/long/path"
     )
+
+
+def test_fuzzy_pool_refreshes_after_sync(config: Config, db: Database) -> None:
+    r = resolver(config, db)
+    first = HistoryRow("https://example.com/first", "Example first", "example.com", 10)
+    second = HistoryRow("https://example.com/second", "Example second", "example.com", 20)
+    db.replace_synced([first], [], [], [])
+    assert [row.url for row in r._fuzzy_pool("example")] == [first.url]
+    db.replace_synced([second], [], [], [])
+    assert [row.url for row in r._fuzzy_pool("example")] == [second.url]

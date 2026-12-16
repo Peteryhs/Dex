@@ -55,7 +55,7 @@ def _percent(digits: str) -> int:
 def parse_system(clause: str) -> tuple[str, int] | None:
     """Return (action[:name], value). Named actions carry a media key or drive letter."""
     text = number_fold(" ".join(clause.lower().split()).rstrip(".!?,;: ")).replace("’", "'")
-    text = re.sub(r"(\d+)\s*percent\b", r"\1%", text)
+    text = re.sub(r"(\d+)\s*per\s*cent\b", r"\1%", text)
     query = _QUERY.sub("", text, count=1)
     if m := _STORAGE.fullmatch(query):
         drive = m[1]

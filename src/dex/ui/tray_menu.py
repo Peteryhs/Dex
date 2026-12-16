@@ -16,6 +16,7 @@ class TrayStatus:
     recording: bool = False
     startup_enabled: bool = False
     palette_hotkey: str = "Ctrl+Alt+Space"
+    wake: str = "off"
 
 
 @dataclass(frozen=True)
@@ -36,13 +37,15 @@ def tooltip(status: TrayStatus) -> str:
         parts.append("extension offline")
     if status.listening:
         parts.append("listening")
+    if status.wake != "off":
+        parts.append(f"Hey Dex {status.wake}")
     if status.recording:
         parts.append("recording")
     return " \u00b7 ".join(parts)
 
 
 def icon_name(status: TrayStatus) -> str:
-    if status.listening:
+    if status.listening or status.wake == "listening":
         return LISTENING_ICON
     if status.recording:
         return RECORDING_ICON
@@ -51,9 +54,14 @@ def icon_name(status: TrayStatus) -> str:
 
 def build_menu(status: TrayStatus) -> list[MenuItem]:
     extension = "connected" if status.extension_connected else "offline"
+    wake_items = []
+    if status.wake != "off":
+        action = {"paused": "Resume", "error": "Retry"}.get(status.wake, "Pause")
+        wake_items.append(MenuItem("toggle_wake", f"{action} Hey Dex"))
     return [
         MenuItem("open_palette", f"Open palette\t{status.palette_hotkey}"),
         MenuItem("toggle_listening", "Stop listening" if status.listening else "Start listening"),
+        *wake_items,
         MenuItem("record_workflow", "Record a workflow\u2026"),
         SEPARATOR,
         MenuItem("extension_status", f"Browser extension: {extension}", enabled=False),

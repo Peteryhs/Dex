@@ -14,7 +14,7 @@ from dex.engine import DexEngine
 from dex.files import DIR_KIND, EXTENSIONS, name_tokens, search_tree
 from dex.nlp.files_nl import folder_lookup, parse_file_request
 from dex.storage.db import Database
-from dex.types import FileHit, StepKind
+from dex.types import FileHit, ProcResult, StepKind
 from tests.fakes import FakeAppAdapter, FakeBrowser, FakeFiles, FakeProcessAdapter
 
 FOLDERS = folder_lookup()
@@ -328,7 +328,12 @@ def test_osfiles_uses_config_folders_and_never_opens_missing(
     assert files.folder_path("home") == Path.home()
     opened: list[str] = []
     monkeypatch.setattr(os, "startfile", opened.append, raising=False)
-    monkeypatch.setattr("dex.adapters.files_os._spawn", lambda args: opened.extend(args) or None)
+
+    def fake_spawn(args: list[str]) -> ProcResult:
+        opened.extend(args)
+        return ProcResult(True)
+
+    monkeypatch.setattr("dex.adapters.files_os._spawn", fake_spawn)
     assert not files.open(str(dl / "missing.pdf")).ok
     assert files.open(str(dl / "resume.pdf")).ok
     assert opened and opened[-1].endswith("resume.pdf")

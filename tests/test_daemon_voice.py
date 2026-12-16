@@ -14,6 +14,8 @@ from tests.test_ui_daemon import running_daemon  # noqa: F401  (pytest fixture)
 
 
 class Pal:
+    shown = False
+
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
         self.text = ""
@@ -264,3 +266,40 @@ def test_tray_status_and_commands(running_daemon, monkeypatch: pytest.MonkeyPatc
     daemon._tray_command("quit")
     assert stopped == [True]
     daemon._tray_command("something unknown")  # ignored
+
+
+def test_handsfree_serial_execution_tracks_focus_and_respects_busy_ui(
+    running_daemon: Any,
+) -> None:
+    from tests.fakes import FakeSystem, FakeUi
+
+    _cfg, daemon, _thread = running_daemon
+    pal, badge = wire(daemon, [], result())
+    system = FakeSystem()
+    daemon.engine.system = system
+    ui = FakeUi()
+    daemon.engine.ui = ui
+    windows = iter((WindowRef(1, 12, "one", "One"), WindowRef(2, 13, "two", "Two")))
+    daemon._foreground = lambda: next(windows)
+    assert daemon.status()["wake"]["state"] == "off" and daemon.wake.thread is None
+    assert daemon._handsfree_run("check battery").ok
+    assert daemon._handsfree_run("scroll down").ok
+    assert system.calls == [("battery",)]
+    assert ("focus", 2) in ui.calls
+    assert all(c[0] == "flash" for c in badge.calls)
+    assert all(c[0] != "show" for c in pal.calls)
+    pal.shown = True
+    assert daemon._handsfree_run("check battery") is None
+    assert system.calls == [("battery",)]
+
+
+def test_handsfree_hotkey_interrupts_and_tray_can_pause(running_daemon: Any) -> None:
+    _cfg, daemon, _thread = running_daemon
+    pal, _ = wire(daemon, [], result())
+    daemon.config.voice.wake_enabled = True
+    daemon.wake.status = "listening"
+    old_epoch = daemon.wake.epoch
+    daemon._on_palette_hotkey()
+    assert daemon.wake.epoch > old_epoch and not pal.calls
+    daemon._tray_command("toggle_wake")
+    assert daemon.wake.stop_event.is_set()

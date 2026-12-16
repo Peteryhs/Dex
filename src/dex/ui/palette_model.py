@@ -471,6 +471,9 @@ class PaletteModel:
             self.start_choose(result.needs_choice)
             self.last_run = _LastRun(result.log_id, [], stamp)
             return
+        if result.needs_confirm and self.mode != "running":
+            # A voice run can ask for confirmation without a preceding palette submit.
+            self._pending = (result.plan.utterance, {})
         self.mode = "confirm" if result.needs_confirm and not result.ok else "idle"
         self.status_segments = format_result(result)
         self._showing_result = True

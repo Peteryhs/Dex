@@ -23,4 +23,11 @@ Open Dex from the Start Menu to type immediately. Try **system status**, **how m
 is left on my C drive?**, **what's my volume?** or **lower brightness by ten percent**.
 See [the palette and desktop commands](docs/LOCAL_QUICKSTART.md#desktop-commands).
 
+**[Set up Hey Dex](docs/HEY_DEX.md)** for optional offline English voice activation,
+local speaker enrollment and follow-up commands. Try “Hey Dex, lower the brightness
+by ten”, then “another five”. Say “stop listening” to return to standby.
+
+Try **put Spotify and Notepad side by side**, **open Spotify and Calculator**, or
+**click the second Save button**. Dex uses accessible control labels on demand.
+
 Tests: `uv run pytest -q` and `node --test tests/extension/`.

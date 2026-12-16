@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -126,6 +128,8 @@ class DexEngine:
         self.resolver = UrlResolver(config, db, embedder)
         self.router = Router(config, db, apps, self.resolver, embedder, self.files)
         self.router.clock = lambda: self.learner.clock()
+        # Previews run on a worker. Router stores per-plan picks, origin and trace state.
+        self._plan_lock = threading.Lock()
         self.session = Session()
         self.poll_interval_s = POLL_INTERVAL_S
         self._last_context: tuple[str | None, str | None] = (None, None)
@@ -136,15 +140,17 @@ class DexEngine:
         origin: WindowRef | None = None,
         picks: dict[str, str] | None = None,
     ) -> Plan:
-        self.db.validate_cache()
-        return self.router.plan(utterance, self.session, origin, picks)
+        with self._plan_lock:
+            self.db.validate_cache()
+            return self.router.plan(utterance, self.session, origin, picks)
 
     def preview(self, utterance: str, origin: WindowRef | None = None) -> Preview:
         """Cheap, side-effect-free plan for the palette: no embedder, no DB writes, no log row,
         no app-index refresh. Weak-history queries return the best lexical candidate marked
         tentative."""
-        self.db.validate_cache()
-        plan = self.router.plan(utterance, self.session, origin, None, preview=True)
+        with self._plan_lock:
+            self.db.validate_cache()
+            plan = self.router.plan(utterance, self.session, origin, None, preview=True)
         out = Preview(
             steps=[preview_step(s) for s in plan.steps],
             errors=list(plan.errors),
@@ -165,6 +171,8 @@ class DexEngine:
         confirm: bool = False,
         origin: WindowRef | None = None,
         picks: dict[str, str] | None = None,
+        *,
+        handsfree: bool = False,
     ) -> RunResult:
         start = time.perf_counter()
         started = self.learner.clock()
@@ -183,6 +191,29 @@ class DexEngine:
             if not plan.errors:
                 plan.errors.append("empty command")
             result.ok = False
+        elif handsfree and any(
+            s.needs_confirm
+            or s.kind in {
+                StepKind.PROC_KILL,
+                StepKind.PROC_CLOSE,
+                StepKind.PROC_RESTART,
+                StepKind.AGENT_SEND,
+                StepKind.REC_START,
+            }
+            or (
+                s.kind in (StepKind.UI_CLICK, StepKind.PAGE_CLICK)
+                and re.search(
+                    r"\b(delete|remove|send|submit|buy|pay|publish|confirm)\b", s.query, re.I
+                )
+            )
+            or s.action in {"close", "lock"}
+            or s.workflow_id
+            or s.combo in {"enter", "ctrl+enter", "alt+f4", "ctrl+w", "delete", "shift+delete"}
+            for s in plan.steps
+        ):
+            # Ask before *any* step. Confirming a chain must not replay its prefix.
+            result.ok = False
+            result.needs_confirm = True
         elif dry_run:
             result.results = [
                 StepResult(True, "dry-run", "; ".join(s.warnings)) for s in plan.steps
@@ -342,8 +373,17 @@ class DexEngine:
     ) -> ax_ranker.Ranked | None:
         deadline = time.monotonic() + timeout
         last: ax_ranker.Ranked | None = None
+        previous: list[AxNode] | None = None
         while True:
             nodes = await snapshot()
+            # A stable snapshot also has a stable ranking. Do not repeat neural inference
+            # on the same controls every 250 ms while waiting for a new one to appear.
+            if previous == nodes:
+                if last is not None or time.monotonic() >= deadline:
+                    return last
+                await asyncio.sleep(self.poll_interval_s)
+                continue
+            previous = list(nodes)
             hit = next(
                 (
                     r
@@ -352,12 +392,11 @@ class DexEngine:
                 ),
                 None,
             )
-            if hit is not None and last is not None and hit.node.name == last.node.name:
+            if hit is not None and last is not None and hit.node == last.node:
                 return hit
-            if hit is not None:
-                last = hit
+            last = hit
             if time.monotonic() >= deadline:
-                return hit or last
+                return hit
             await asyncio.sleep(self.poll_interval_s)
 
     async def _page_goto(self, step: Step) -> StepResult:
@@ -469,7 +508,11 @@ class DexEngine:
     # ---- in-app input
     def _initial_surface(self) -> _Surface:
         if self._origin is not None:
-            return _Surface(win=self._origin, browser=self._is_browser_window(self._origin))
+            browser = self._is_browser_window(self._origin)
+            if browser:
+                # The user may have switched tabs since the previous command.
+                self.session.last_tab_id = None
+            return _Surface(win=self._origin, browser=browser)
         if self.session.last_host:
             return _Surface(browser=True)
         return _Surface()
@@ -579,11 +622,16 @@ class DexEngine:
             step.kind is StepKind.PAGE_CLICK or surface.browser
         )
         if page_first:
+            if not self.config.input.enabled:
+                return StepResult(False, "in-app input is disabled in dex.toml")
             hit = await self._wait_for_node(step.query)
             if hit is not None:
                 clicked = await self.browser.click(self.session.last_tab_id, hit.node.id)
                 if clicked:
                     return StepResult(True, f"clicked '{hit.node.name}'")
+                return StepResult(False, f"couldn't click '{hit.node.name}' (it changed)")
+            if ax_ranker.is_reference(step.query):
+                return StepResult(False, f"no unique page element matching '{step.query}'")
         win, err = await self._ready_surface(step)
         if win is None:
             if page_first or step.kind is StepKind.PAGE_CLICK:

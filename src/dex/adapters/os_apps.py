@@ -30,6 +30,7 @@ FUZZY_THRESHOLD = 90
 GRACE_S = 3.0
 APPS_TTL_S = 24 * 3600
 RUNNING_TTL_S = 2.0
+PREVIEW_RUNNING_TTL_S = 10.0
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 
@@ -469,15 +470,21 @@ class _AppsBase:
         return None
 
     def running_names(self) -> list[str]:
-        now = time.monotonic()
+        return self._running_names(RUNNING_TTL_S)
+
+    def preview_running_names(self) -> list[str]:
+        """Allow a slightly older snapshot while the user is typing."""
+        return self._running_names(PREVIEW_RUNNING_TTL_S)
+
+    def _running_names(self, ttl: float) -> list[str]:
         with self._lock:
             ts, cached = self._running_cache
-            if now - ts < RUNNING_TTL_S:
+            if ts and time.monotonic() - ts < ttl:
                 return list(cached)
-        names = self._compute_running()
-        with self._lock:
-            self._running_cache = (now, names)
-        return list(names)
+            # Keep concurrent previews and commands from enumerating processes twice.
+            names = self._compute_running()
+            self._running_cache = (time.monotonic(), names)
+            return list(names)
 
     def _compute_running(self) -> list[str]:
         names: set[str] = set()
@@ -499,9 +506,15 @@ class _AppsBase:
 
 
 class WindowsApps(_AppsBase):
+    def __init__(self, config: Config, db: Database | None = None) -> None:
+        super().__init__(config, db)
+        self._apps_lock = threading.Lock()
+        self._memory_apps: list[AppInfo] = []
+        self._next_apps_refresh = 0.0
+
     def _cached(self) -> list[AppInfo]:
         if self.db is None:
-            return []
+            return list(self._memory_apps)
         return [AppInfo(n, i, s) for n, i, s in self.db.apps_all()]
 
     def refresh(self) -> list[AppInfo]:
@@ -518,6 +531,8 @@ class WindowsApps(_AppsBase):
         except (OSError, subprocess.SubprocessError, ValueError):
             data = None
         if data is None:
+            # Avoid repeatedly starting PowerShell when discovery is temporarily broken.
+            self._next_apps_refresh = time.monotonic() + 60.0
             return self._cached()
         if isinstance(data, dict):
             data = [data]
@@ -526,6 +541,9 @@ class WindowsApps(_AppsBase):
             for d in data
             if d.get("Name")
         ]
+        if self.db is None:
+            self._memory_apps = list(apps)
+        self._next_apps_refresh = time.monotonic() + APPS_TTL_S
         if self.db is not None:
             self.db.replace_apps([(a.name, a.app_id, a.source) for a in apps])
             self.db.set_meta("apps_refreshed", str(time.time()))
@@ -536,12 +554,20 @@ class WindowsApps(_AppsBase):
         return self._cached()
 
     def list_apps(self) -> list[AppInfo]:
-        cached = self._cached()
-        stamp = self.db.get_meta("apps_refreshed") if self.db is not None else None
-        fresh = stamp is not None and time.time() - float(stamp) < APPS_TTL_S
-        if cached and fresh:
-            return cached
-        return self.refresh() or cached
+        # Serialize discovery so simultaneous requests share one PowerShell invocation.
+        with self._apps_lock:
+            cached = self._cached()
+            if time.monotonic() < self._next_apps_refresh:
+                return cached
+            stamp = self.db.get_meta("apps_refreshed") if self.db is not None else None
+            try:
+                age = time.time() - float(stamp) if stamp is not None else APPS_TTL_S
+            except ValueError:
+                age = APPS_TTL_S
+            if 0 <= age < APPS_TTL_S:
+                self._next_apps_refresh = time.monotonic() + APPS_TTL_S - age
+                return cached
+            return self.refresh() or cached
 
     def _app_id(self, name: str) -> str | None:
         app = self._config_app(name)

@@ -5,6 +5,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+import pytest
+
 from dex.config import Config
 from dex.storage import zen_discovery
 from dex.storage.db import ContextRow, Database, HistoryRow, OriginRow, PinRow
@@ -205,3 +207,11 @@ def test_containers_json_roundtrip_ignores_unnamed_non_builtin(tmp_path: Path) -
         json.dumps({"identities": [{"userContextId": 9, "public": True}]}), encoding="utf-8"
     )
     assert zen_discovery.read_containers(tmp_path) == []
+
+
+def test_recent_sync_skips_profile_discovery(
+    config: Config, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db.set_meta("last_sync", str(time.time()))
+    monkeypatch.setattr(zen_discovery, "find_profile_dir", lambda _: pytest.fail("read profile"))
+    assert not zen_discovery.is_stale(db, config)

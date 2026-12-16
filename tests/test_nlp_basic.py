@@ -56,6 +56,19 @@ def test_strip_leading_filler_per_clause() -> None:
     assert strip_leading_filler("open x") == "open x"
 
 
+def test_conversational_chains_and_shortcuts() -> None:
+    text = normalize("I'd like you to open up Zen, and then would you switch back to it")
+    clauses = split(text)
+    assert clauses == ["open up Zen", "switch back to it"]
+    assert parse_clause(clauses[0]).target == "Zen"
+    assert parse_clause(clauses[1]).intent is Intent.FOCUS
+    assert parse_clause("find on page").combo == "ctrl+f"
+    assert parse_clause("save as").combo == "ctrl+shift+s"
+    assert split("tell hermes to open up Zen and switch back to it") == [
+        "tell hermes to open up Zen and switch back to it"
+    ]
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

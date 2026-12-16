@@ -323,3 +323,27 @@ test("handler: ping reports the extension version", async () => {
   const h = createHandler(fakeBrowser());
   assert.equal((await h.handle("ping", {})).version, "0.2.0");
 });
+
+test("content.js: disabled controls are excluded and rechecked before click", () => {
+  const disabled = new El("button", { "aria-disabled": "true" }, "Save");
+  const enabled = new El("button", {}, "Save");
+  const dex = content.createDex(makeWin([disabled, enabled]));
+  const snapshot = dex.snapshot();
+  assert.equal(snapshot.nodes.length, 1);
+  assert.equal(snapshot.nodes[0].role, "button");
+  enabled.attrs["aria-disabled"] = "true";
+  assert.equal(dex.click(snapshot.nodes[0].id).ok, false);
+  assert.equal(enabled.clicked, false);
+});
+
+test("content.js: snapshots use labels, never editable values, and reject changed links", () => {
+  const secret = new El("input", { type: "password", value: "private" });
+  const area = new El("textarea", { placeholder: "Message" }, "private draft");
+  const link = new El("a", { href: "/report" }, "Report");
+  const dex = content.createDex(makeWin([secret, area, link]));
+  const snap = dex.snapshot();
+  assert.deepEqual(snap.nodes.map(n => n.name), ["Message", "Report"]);
+  link.attrs.href = "/other";
+  assert.equal(dex.click(snap.nodes[1].id).ok, false);
+  assert.equal(link.clicked, false);
+});

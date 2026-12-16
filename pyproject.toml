@@ -13,6 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ml = ["onnxruntime", "tokenizers", "numpy"]
+handsfree = ["sherpa-onnx==1.13.8", "sherpa-onnx-core==1.13.8", "numpy>=1.26", "sounddevice>=0.5", "webrtcvad-wheels>=2.0.14"]
 hotkeys = ["pynput; sys_platform != 'win32'"]
 
 [project.scripts]

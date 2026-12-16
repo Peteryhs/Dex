@@ -8,7 +8,7 @@ Windows first. macOS/Linux steps differ only where noted.
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
 ```
 
-(`scripts/bootstrap.sh` on macOS/Linux.) It creates `.venv`, installs all extras, downloads the
+(`scripts/bootstrap.sh` on macOS/Linux.) It creates `.venv`, installs the ML and hotkey extras, downloads the
 embedding model (about 18 MB, sha256-checked), writes a `dex.toml` to your config dir if none
 exists, builds `dist/dex.xpi`, copies your Zen history into Dex's database and runs `dex doctor`.
 
@@ -70,7 +70,9 @@ through its command line.
 - `Ctrl+Alt+Space` brings the palette forward and focuses the input. Press it again while
   focused to hide the palette. Enter runs, Esc hides, Up recalls the last command.
   `uv run dex palette` shows it from a terminal.
-- **Voice is hold-to-talk.** Hold `Ctrl+Alt+D`, speak, release: Dex transcribes through Hex and
+- **[Hey Dex](HEY_DEX.md)** adds opt-in hands-free listening, local speaker enrollment
+  and continuous commands. The separate speech models download only during voice setup.
+- **Hold-to-talk is the default.** Hold `Ctrl+Alt+D`, speak, release: Dex transcribes through Hex and
   runs it. A small "listening... release to run" badge appears; the palette does not, so
   your current window keeps the focus ("type hello", "close this" mean that window). A quick tap
   instead locks the recording ("press again to run"); press again to finish. It stops by itself

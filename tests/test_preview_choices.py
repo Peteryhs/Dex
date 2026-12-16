@@ -60,7 +60,8 @@ def make_engine(
 # ---- describe
 def test_describe_covers_every_step_kind() -> None:
     home = str(Path.home())
-    resume = os.path.join(home, "Downloads", "Documents", "resume.html")
+    parent = os.path.join("Downloads", "Documents")
+    resume = os.path.join(home, parent, "resume.html")
     cases: list[tuple[Step, str]] = [
         (
             Step(StepKind.URL_OPEN, url="https://learn.uwaterloo.ca/d2l/home", context="School"),
@@ -94,10 +95,10 @@ def test_describe_covers_every_step_kind() -> None:
             Step(StepKind.AGENT_SEND, agent="hermes", payload="push the code to github"),
             'tell hermes: "push the code to github"',
         ),
-        (Step(StepKind.FILE_OPEN, path=resume), "open resume.html (Downloads\\Documents)"),
+        (Step(StepKind.FILE_OPEN, path=resume), f"open resume.html ({parent})"),
         (
             Step(StepKind.FILE_REVEAL, path=resume),
-            "show resume.html in its folder (Downloads\\Documents)",
+            f"show resume.html in its folder ({parent})",
         ),
         (Step(StepKind.FOLDER_OPEN, path=os.path.join(home, "Downloads")), "open folder Downloads"),
         (Step(StepKind.UI_TYPE, payload="hello"), 'type "hello"'),

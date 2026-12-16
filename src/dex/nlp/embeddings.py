@@ -63,6 +63,9 @@ class OnnxEmbedder:
         opts = ort.SessionOptions()
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
+        # Small intermittent batches don't justify spinning worker threads between runs.
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
         session = ort.InferenceSession(

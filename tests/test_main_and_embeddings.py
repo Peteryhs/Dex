@@ -65,13 +65,18 @@ def test_cli_sync_and_dry_run(
     assert 'go to "math 117"' in text and "open learn.uwaterloo.ca [School]" in text
 
 
-def test_load_embedder_none_without_model(tmp_path: Path) -> None:
+def test_load_embedder_none_without_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg = Config(data_dir=tmp_path, model_dir=tmp_path / "models")
     assert load_embedder(cfg) is None
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "model_quantized.onnx").write_bytes(b"x")
     assert load_embedder(cfg) is None
     (tmp_path / "models" / "tokenizer.json").write_text("{}")
+    monkeypatch.setattr("dex.nlp.embeddings._packages_present", lambda: False)
+    assert load_embedder(cfg) is None
+    monkeypatch.setattr("dex.nlp.embeddings._packages_present", lambda: True)
     assert isinstance(load_embedder(cfg), OnnxEmbedder)
     cfg.embeddings.enabled = False
     assert load_embedder(cfg) is None

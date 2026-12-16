@@ -37,6 +37,7 @@ class Badge:
         self.root = root
         self.mode = "idle"  # idle | listening | transcribing | flash | recording
         self.visible = False
+        self._awake = False
         self._recording: tuple[str, int] | None = None
         self._job: str | None = None
         self.colors = COLORS
@@ -81,6 +82,14 @@ class Badge:
         self.label.configure(text=text)
         self._present()
 
+    def set_awake(self, awake: bool) -> None:
+        """Small, persistent voice cue between commands. Keep a result visible until it expires."""
+        self._awake = awake
+        if awake and self.mode in ("idle", "awake"):
+            self._apply("awake", "Hey Dex  ·  listening", INFO)
+        elif not awake and self.mode == "awake":
+            self.stop_transient()
+
     def set_listening(self, locked: bool) -> None:
         self._apply("listening", LISTENING_LOCKED if locked else LISTENING_HOLD, FAIL)
 
@@ -99,6 +108,9 @@ class Badge:
         if self._recording is not None:
             self.mode = "idle"
             self.update(*self._recording)
+        elif self._awake:
+            self.mode = "idle"
+            self.set_awake(True)
         else:
             self.hide()
 
@@ -156,9 +168,9 @@ class Badge:
     def _present(self) -> None:
         self.visible = True
         self._place()
+        self._no_focus()
         self.window.deiconify()
         self.window.attributes("-topmost", True)
-        self._no_focus()
 
     def _withdraw(self) -> None:
         self.visible = False
