@@ -189,6 +189,19 @@ def test_provisional_wake_that_is_not_a_command_returns_to_armed() -> None:
     assert conv.awake and not conv.provisional
 
 
+def test_misspelled_wake_name_is_trimmed_after_a_keyword_hit() -> None:
+    from dex.offline_voice import _after_wake_name
+
+    assert _after_wake_name("a dex what time is it") == "what time is it"
+    assert _after_wake_name("hey there open browser") == "open browser"
+    assert _after_wake_name("hey there") is None
+    ran: list[str] = []
+    conv = Conversation(VoiceConfig(), lambda t: ran.append(t) or result(t), lambda _: None)
+    conv.wake()
+    conv.accept("a dex what time is it")
+    assert ran == ["what time is it"] and conv.awake
+
+
 def test_listener_falls_back_when_the_default_input_will_not_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

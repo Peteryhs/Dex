@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("dex.voice")
 
 RATE = 16_000
 PROFILE = "speaker.json"
@@ -55,6 +58,23 @@ def _detect(spotter: Any, pcm: bytes) -> bool:
         if spotter.get_result(stream):
             return True
     return False
+
+
+def _after_wake_name(text: str) -> str | None:
+    """The spotter heard the wake phrase, so the words start with the name.
+
+    The small recogniser often spells "Hey Dex" differently ("a text", "hey there").
+    Drop up to four leading words and keep the rest when it parses as a command.
+    """
+    from dex.nlp.grammar import parse_whole_clause, starts_with_verb
+    from dex.workflows.words import workflow_words
+
+    words = text.split()
+    for count in range(1, min(len(words), 5)):
+        rest = " ".join(words[count:])
+        if rest and (starts_with_verb(rest) or parse_whole_clause(rest) or workflow_words(rest)):
+            return rest
+    return None
 
 
 class WakeStream:
@@ -220,6 +240,9 @@ class OfflineVoice:
         text = " ".join(stream.result.text.casefold().split())
         if match := _PREFIX.match(text):
             return text[match.end() :]
+        log.info("keyword matched, transcript %r did not start with the wake phrase", text)
+        if trimmed := _after_wake_name(text):
+            return trimmed
         if not awake:
             self.diagnostic = "Keyword detected, but the transcript did not start with Hey Dex."
             return None

@@ -72,6 +72,16 @@ def _spoken_apps(text: str) -> str:
     return launch[1] + " " + " and ".join(_APP_NAMES.get(n, n) for n in names)
 
 
+def _command_clauses(command: str) -> list[str]:
+    """Clauses of `command` when every one is a command, otherwise an empty list."""
+    clauses = split(command, lambda t: parse_whole_clause(t) is not None)
+    if clauses and all(
+        starts_with_verb(c) or parse_whole_clause(c) or workflow_words(c) for c in clauses
+    ):
+        return clauses
+    return []
+
+
 def follow_up(text: str, last: Step | None) -> str:
     """Bind short corrections to just the last volume or brightness command."""
     if not last or last.kind != StepKind.SYSTEM:
@@ -184,10 +194,17 @@ class Conversation:
             return
         command = self.restore if restoring and self.restore else follow_up(text, self.last)
         # Ambient conversation must not become an implicit app launch or web search.
-        clauses = split(command, lambda t: parse_whole_clause(t) is not None)
-        if not clauses or not all(
-            starts_with_verb(c) or parse_whole_clause(c) or workflow_words(c) for c in clauses
-        ):
+        clauses = _command_clauses(command)
+        if not clauses and self.provisional and not restoring:
+            # The keyword spotter matched, so the name is in the words; the recogniser may
+            # have spelled it differently. Drop leading words until a command appears.
+            words = command.split()
+            for count in range(1, min(len(words), 5)):
+                candidate = " ".join(words[count:])
+                if clauses := _command_clauses(candidate):
+                    command = normalize(candidate)
+                    break
+        if not clauses:
             log.info("ignored %r: no command verb", text)
             if self.provisional:
                 # A keyword hit that turned out not to be a command: no follow-up window.
@@ -316,6 +333,16 @@ def _input_candidates(sd: Any) -> list[int | None]:
     return out
 
 
+def _device_label(sd: Any, device: int | None) -> str:
+    try:
+        index = sd.default.device[0] if device is None else device
+        info = sd.query_devices(index)
+        api = sd.query_hostapis(info["hostapi"])["name"]
+        return f"{info['name']} [{api}]"
+    except Exception:
+        return "the default input" if device is None else f"device {device}"
+
+
 def _open_input(sd: Any, callback: Callable[..., None]) -> Any:
     """Open the default input, retrying briefly, then fall back to another device.
 
@@ -328,7 +355,7 @@ def _open_input(sd: Any, callback: Callable[..., None]) -> Any:
     for device in candidates:
         for attempt in range(3 if device is None else 1):
             try:
-                return sd.RawInputStream(
+                stream = sd.RawInputStream(
                     samplerate=RATE,
                     channels=1,
                     dtype="int16",
@@ -341,6 +368,9 @@ def _open_input(sd: Any, callback: Callable[..., None]) -> Any:
                     errors.append(f"{device}: {exc}")
                 if device is None and attempt < 2:
                     time.sleep(0.4)
+            else:
+                log.info("microphone: %s", _device_label(sd, device))
+                return stream
     raise RuntimeError(errors[0] if errors else "no input device")
 
 
