@@ -57,6 +57,32 @@ def _detect(spotter: Any, pcm: bytes) -> bool:
     return False
 
 
+class WakeStream:
+    """Streaming keyword check: feed frames while speech is still arriving.
+
+    Lets the listener light the listening badge the moment the wake phrase is heard,
+    without waiting for the whole sentence and its trailing pause.
+    """
+
+    def __init__(self, spotter: Any) -> None:
+        self.spotter = spotter
+        self.stream: Any = None
+
+    def reset(self) -> None:
+        self.stream = None
+
+    def feed(self, pcm: bytes) -> bool:
+        if self.stream is None:
+            self.stream = self.spotter.create_stream()
+        self.stream.accept_waveform(RATE, _audio(pcm))
+        while self.spotter.is_ready(self.stream):
+            self.spotter.decode_stream(self.stream)
+            if self.spotter.get_result(self.stream):
+                self.stream = None
+                return True
+        return False
+
+
 def calibrate_wake(root: Path, samples: list[tuple[bytes, bool]]) -> tuple[int, int]:
     """Prefer the smallest search that detects the most wake prompts without false hits."""
     best, hits = 2, 0
@@ -157,6 +183,10 @@ class OfflineVoice:
 
     def _wake(self, pcm: bytes) -> bool:
         return _detect(self.kws, pcm)
+
+    def wake_stream(self) -> WakeStream:
+        """Incremental keyword check over live frames, for an immediate listening cue."""
+        return WakeStream(self.kws)
 
     def recognize(self, pcm: bytes, awake: bool) -> str | None:
         """None = ignore, empty = wake only, otherwise a verified command."""

@@ -129,15 +129,25 @@ class Conversation:
         self.deadline = 0.0
         self.last: Step | None = None
         self.restore: str | None = None
+        # True when the wake phrase was heard while the command was still being spoken.
+        self.provisional = False
 
     @property
     def awake(self) -> bool:
         return bool(self.deadline)
 
+    def wake(self) -> None:
+        """The keyword spotter matched mid-sentence: show listening before the command ends."""
+        if not self.awake:
+            self.provisional = True
+            self.deadline = self.clock() + self.config.follow_up_s
+            self.state("listening")
+
     def sleep(self) -> None:
         if self.awake:
             self.last = None
             self.restore = None
+            self.provisional = False
             self.deadline = 0
             self.state("armed")
 
@@ -179,9 +189,13 @@ class Conversation:
             starts_with_verb(c) or parse_whole_clause(c) or workflow_words(c) for c in clauses
         ):
             log.info("ignored %r: no command verb", text)
+            if self.provisional:
+                # A keyword hit that turned out not to be a command: no follow-up window.
+                self.sleep()
             if self.awake:
                 self.state("unrecognized")
             return
+        self.provisional = False
         # An incidental “hey decks of cards” must not enable subsequent ambient commands.
         if not self.awake:
             self.deadline = self.clock() + self.config.follow_up_s
@@ -365,6 +379,7 @@ class HandsFree:
     ) -> None:
         session = Conversation(self.config, self.run, self._state)
         segments = Segmenter(self.config.max_s)
+        wake_stream = model.wake_stream() if hasattr(model, "wake_stream") else None
         epoch = self.epoch
         ready = False
         holding = False
@@ -383,6 +398,8 @@ class HandsFree:
                     )  # fmt: skip
                 epoch = self.epoch
                 session.sleep()
+                if wake_stream is not None:
+                    wake_stream.reset()
                 if not segments.dropping:
                     segments = Segmenter(self.config.max_s)
                     segments.dropping = True
@@ -397,9 +414,22 @@ class HandsFree:
                     model.release()
             for offset in range(0, len(chunk), FRAME_BYTES):
                 frame = chunk[offset : offset + FRAME_BYTES]
-                pcm = segments.feed(frame, is_speech(frame))
+                speech = is_speech(frame)
+                # Light the listening cue as soon as the wake phrase is spoken, not
+                # after the whole command and its trailing pause.
+                if (
+                    wake_stream is not None
+                    and speech
+                    and not session.awake
+                    and not segments.dropping
+                    and wake_stream.feed(frame)
+                ):
+                    session.wake()
+                pcm = segments.feed(frame, speech)
                 if pcm is None:
                     continue
+                if wake_stream is not None:
+                    wake_stream.reset()
                 command = model.recognize(pcm, session.awake)
                 if command is None:
                     log.info(

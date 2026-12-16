@@ -59,7 +59,8 @@ local extension to pick up the page targeting changes.
 ## Control the session
 
 - An armed listener has the microphone open. During an active conversation, the
-  non-activating badge shows the listening cue and briefly displays results.
+  non-activating badge shows the listening cue as soon as the wake phrase is heard,
+  then briefly displays results.
 - Pause between utterances. Each successful action renews the window for
   `follow_up_s` seconds (1–120). Set `continuous = false` for one action per wake.
   Use explicit commands such as “open Spotify”. Bare names are ignored.

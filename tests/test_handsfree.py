@@ -146,6 +146,49 @@ def test_dropped_frames_do_not_join_unrelated_speech(tmp_path: Path) -> None:
     listener.consume(model, lambda f: f == VOICE, iter(blocks))
 
 
+def test_early_wake_shows_listening_before_the_command_is_recognized(tmp_path: Path) -> None:
+    states: list[str] = []
+    heard: list[tuple[str, bool]] = []
+    ran: list[str] = []
+
+    def recognize(pcm: bytes, awake: bool) -> str | None:
+        heard.append(("what time is it", awake))
+        return "what time is it"
+
+    class Spotter:
+        def __init__(self) -> None:
+            self.frames = 0
+
+        def feed(self, frame: bytes) -> bool:
+            self.frames += 1
+            return self.frames == 4  # the wake phrase matched mid-sentence
+
+        def reset(self) -> None:
+            self.frames = 0
+
+    listener = HandsFree(tmp_path, VoiceConfig(), lambda t: ran.append(t) or result(t),
+                         states.append, lambda: False)  # fmt: skip
+    model: Any = SimpleNamespace(
+        recognize=recognize, release=lambda: None, wake_stream=lambda: Spotter()
+    )
+    listener.consume(model, lambda frame: frame == VOICE, iter([UTTERANCE]))
+    assert states == ["armed", "listening"]
+    assert heard == [("what time is it", True)]
+    assert ran == ["what time is it"]
+
+
+def test_provisional_wake_that_is_not_a_command_returns_to_armed() -> None:
+    states: list[str] = []
+    conv = Conversation(VoiceConfig(), result, states.append)
+    conv.wake()
+    assert conv.awake and states == ["listening"]
+    conv.accept("hey decks of cards")
+    assert not conv.awake and states == ["listening", "armed"]
+    conv.wake()
+    conv.accept("open browser")
+    assert conv.awake and not conv.provisional
+
+
 def test_missing_models_report_failure_without_breaking_daemon(tmp_path: Path) -> None:
     states: list[str] = []
     listener = HandsFree(tmp_path, VoiceConfig(), result, states.append, lambda: False)
