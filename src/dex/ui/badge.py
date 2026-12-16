@@ -7,8 +7,9 @@ import sys
 import tkinter as tk
 from typing import Any
 
+from dex.ui import theme
 from dex.ui.format import FAIL, INFO, OK, WARN
-from dex.ui.palette import BG, COLORS, FG
+from dex.ui.theme import BG, COLORS, FG
 
 NO_ACTIVATE = 0x08000000
 TOOL_WINDOW = 0x00000080
@@ -42,13 +43,19 @@ class Badge:
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
-        self.window.configure(bg=BG, highlightthickness=1, highlightbackground="#3a3f4b")
+        self.window.configure(bg=BG, highlightthickness=1, highlightbackground=theme.BORDER)
+        self.scale = theme.scale(root)
+        family = theme.family(root)
+        px = self._px
         self.dot = tk.Label(
-            self.window, text="\u25cf", bg=BG, fg=COLORS[FAIL], font=("Segoe UI", 11)
+            self.window, text="\u25cf", bg=BG, fg=COLORS[FAIL], font=(family, 11)
         )
-        self.label = tk.Label(self.window, text="", bg=BG, fg=FG, font=("Segoe UI", 10))
-        self.dot.pack(side="left", padx=(10, 4), pady=6)
-        self.label.pack(side="left", padx=(0, 12), pady=6)
+        self.label = tk.Label(self.window, text="", bg=BG, fg=FG, font=(family, 10))
+        self.dot.pack(side="left", padx=(px(14), px(6)), pady=px(8))
+        self.label.pack(side="left", padx=(0, px(16)), pady=px(8))
+
+    def _px(self, value: int) -> int:
+        return round(value * self.scale)
 
     # ---- inspection (tests)
     def text(self) -> str:
@@ -131,8 +138,9 @@ class Badge:
     def _place(self) -> None:
         self.window.update_idletasks()
         width = self.window.winfo_reqwidth()
-        x = (self.window.winfo_screenwidth() - width) // 2
-        self.window.geometry(f"+{x}+12")
+        left, top, area_w, _area_h = theme.work_area(self.window)
+        x = left + (area_w - width) // 2
+        self.window.geometry(f"+{x}+{top + self._px(12)}")
 
     def _present(self) -> None:
         self.visible = True

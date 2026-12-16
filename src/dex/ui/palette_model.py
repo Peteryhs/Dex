@@ -19,7 +19,7 @@ HINT = " · ".join(
 )
 NOTE_PROMPT = "What did you expect? Enter to add a note, Esc to skip"
 RECENT_RUN_S = 600
-AUTOHIDE_MS = 2500
+AUTOHIDE_MS = 150  # a glimpse of the tick, then out of the way
 GOOD_HIDE_MS = 600
 MAX_ALT_ROWS = 5
 MAX_STEP_ROWS = 12
@@ -181,7 +181,7 @@ class PaletteModel:
         self.seq += 1
 
     def on_activity(self) -> None:
-        """A key press or pointer movement over the palette cancels the auto-hide."""
+        """A key press in the palette cancels the auto-hide."""
         self._armed = False
         self._hide_ms = None
 

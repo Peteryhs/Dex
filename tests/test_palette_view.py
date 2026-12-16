@@ -232,3 +232,25 @@ def test_only_a_paste_like_change_into_an_empty_entry_reports_a_paste(palette: A
     palette.var.set("anything long")
     assert palette.calls["paste"] == ["open learn now"]  # only while idle
     palette.model.mode = "idle"
+
+
+def test_palette_hides_itself_after_opening_even_with_a_warning(palette: Any) -> None:
+    palette.show("Zen", "", [])
+    palette.show_result(
+        RunResult(
+            Plan("x", "x", [Step(StepKind.APP_OPEN, app="Zen")]),
+            [StepResult(True, warning="browser extension offline")],
+            True,
+            log_id=0,
+        )
+    )
+    palette.root.event_generate("<Motion>", x=5, y=5)
+    pump(palette.root, 0.4)
+    assert not palette.shown
+
+
+def test_placeholder_shows_only_while_the_entry_is_empty(palette: Any) -> None:
+    palette.show("Zen", "", [])
+    assert palette.placeholder.winfo_manager() == "place"
+    palette.entry.insert("end", "o")
+    assert palette.placeholder.winfo_manager() == ""

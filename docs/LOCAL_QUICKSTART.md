@@ -120,7 +120,9 @@ after a command when the history file changed.
   ("kill task manager"), then by installed app name. "close x" asks its windows to close
   and never force-ends it; "kill x" ends it; "force kill x" is immediate. Elevated programs
   (Task Manager) can't be ended unless Dex itself runs elevated; the palette says so.
-- Feedback: after a command the palette shows `Good` / `Bad` (Ctrl+G / Ctrl+B). Bad asks
+- The palette hides itself as soon as a command succeeds; it stays open if something fails or
+  needs an answer.
+- Feedback: summon the palette after a command to rate it `Good` / `Bad` (Ctrl+G / Ctrl+B). Bad asks
   what you expected; Enter saves a note, Esc skips. Summon the palette again within 10
   minutes to rate a run you have since looked at. Review with `uv run dex feedback list --bad`
   and hand `uv run dex feedback export --bad -o bad.md` to a developer: it has the plan,

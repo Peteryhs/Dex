@@ -12,6 +12,7 @@ from dex.types import (
     WindowRef,
 )
 from dex.ui.palette_model import (
+    AUTOHIDE_MS,
     HINT,
     NOTE_PROMPT,
     FeedbackRequest,
@@ -350,7 +351,7 @@ def test_good_saves_and_hides_after_600ms() -> None:
     m = shown()
     m.on_result(result(), 1000.0)
     assert m.view().feedback == "buttons"
-    assert m.should_autohide_ms() == 2500
+    assert m.should_autohide_ms() == AUTOHIDE_MS
     assert m.rate("good") == FeedbackRequest(7, "good")
     assert m.view().feedback == "saved:good" and m.should_autohide_ms() == 600
     assert m.rate("good") is None and m.rate("bad") is None
@@ -399,7 +400,7 @@ def test_autohide_rules() -> None:
     m.on_result(result(ok=False))
     assert m.should_autohide_ms() is None  # failures stay
     m.on_result(result())
-    assert m.should_autohide_ms() == 2500
+    assert m.should_autohide_ms() == AUTOHIDE_MS
     m.on_activity()  # key press or pointer over the palette
     assert m.should_autohide_ms() is None
     m.on_result(result())

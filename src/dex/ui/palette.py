@@ -9,11 +9,11 @@ import queue
 import sys
 import tkinter as tk
 from collections.abc import Callable
-from tkinter import font as tkfont
 from typing import Any
 
 from dex.types import Preview, RunResult
-from dex.ui.format import FAIL, INFO, OK, WARN
+from dex.ui import theme
+from dex.ui.format import INFO, OK, WARN
 from dex.ui.palette_model import (
     FeedbackRequest,
     NoteRequest,
@@ -26,14 +26,15 @@ from dex.ui.palette_model import (
 from dex.voice import is_paste_like
 from dex.workflows.compile import WorkflowDraft
 
-BG = "#1b1d23"
-ENTRY_BG = "#23262e"
-FG = "#e8eaed"
-COLORS = {OK: "#7fd18b", WARN: "#f0b24a", FAIL: "#f06a6a", INFO: "#9aa0aa", "text": FG}
-WIDTH = 680
+BG, FG, COLORS = theme.BG, theme.FG, theme.COLORS
+WIDTH = 720  # design pixels at 100% scaling
+FADE_STEPS = (0.55, 0.8, 0.92, 1.0)
+PLACEHOLDER = "What should Dex do?"
+KEY_HINTS = (("Enter", "run"), ("Tab", "choose"), ("\u2191\u2193", "history"), ("Esc", "close"))
 DEBOUNCE_MS = 60
 CHARS_PER_LINE = 78
 MAX_ALT_ROWS = 13  # 12 step rows plus a "+N more" row
+DWMWA_BORDER_COLOR = 34
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 
@@ -75,6 +76,8 @@ class Palette:
         self.on_paste: Callable[[str], None] = on_paste or _ignore
         self.model = PaletteModel()
         self._owns_root = root is None
+        if root is None:
+            theme.enable_dpi_awareness()
         self.root = root or tk.Tk()
         self.root.withdraw()
         self.root.overrideredirect(True)
@@ -83,37 +86,56 @@ class Palette:
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._hide_job: str | None = None
         self._debounce_job: str | None = None
+        self._fade_job: str | None = None
         self._programmatic = False
         self._hidden_for_input = False
-        self._rounded = False
+        self._styled = False
         self.shown = False
-        families = set(tkfont.families(self.root))
-        family = "Segoe UI Variable Text" if "Segoe UI Variable Text" in families else "Segoe UI"
-        self.fonts = {
+        self.scale = theme.scale(self.root)
+        self.width = self._px(WIDTH)
+        family = theme.family(self.root)
+        self.fonts: dict[str, Any] = {
+            "brand": (family, 9, "bold"),
             "ctx": (family, 9),
-            "entry": (family, 20),
+            "key": (family, 8),
+            "entry": (family, 18),
             "body": (family, 11),
         }
 
-        self.frame = tk.Frame(self.root, bg=BG, padx=16, pady=12, highlightthickness=1)
-        self.frame.configure(highlightbackground="#3a3f4b", highlightcolor="#3a3f4b")
+        self.frame = tk.Frame(self.root, bg=BG, highlightthickness=1)
+        self.frame.configure(highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
         self.frame.pack(fill="both", expand=True)
 
         ctx = tk.Frame(self.frame, bg=BG)
-        ctx.pack(fill="x")
+        ctx.pack(fill="x", padx=self._px(20), pady=(self._px(14), 0))
+        tk.Label(ctx, text="DEX", font=self.fonts["brand"], bg=BG, fg=theme.ACCENT).pack(
+            side="left", padx=(0, self._px(10))
+        )
         self.ctx_left = tk.Label(ctx, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO])
         self.ctx_left.pack(side="left")
         self.ctx_right = tk.Label(ctx, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[WARN])
         self.ctx_right.pack(side="right")
 
+        search = tk.Frame(self.frame, bg=theme.SURFACE)
+        search.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
+        tk.Label(
+            search, text="\u276f", font=self.fonts["entry"], bg=theme.SURFACE, fg=theme.ACCENT
+        ).pack(side="left", padx=(self._px(14), self._px(10)))
         self.var = tk.StringVar()
         _KEEPALIVE.append(self.var)
         self.entry = tk.Entry(
-            self.frame, textvariable=self.var, font=self.fonts["entry"], bg=ENTRY_BG, fg=FG,
-            insertbackground=FG, relief="flat", borderwidth=0, highlightthickness=0,
+            search, textvariable=self.var, font=self.fonts["entry"], bg=theme.SURFACE, fg=FG,
+            insertbackground=theme.ACCENT, insertwidth=self._px(2), relief="flat",
+            borderwidth=0, highlightthickness=0, selectbackground=theme.SELECTED,
         )  # fmt: skip
-        self.entry.pack(fill="x", ipady=8, pady=(4, 0))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=self._px(11), padx=(0, 8))
+        self.placeholder = tk.Label(
+            self.entry, text=PLACEHOLDER, font=self.fonts["entry"], bg=theme.SURFACE,
+            fg=theme.MUTED, borderwidth=0, padx=0, pady=0, cursor="xterm",
+        )  # fmt: skip
+        self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
 
+        self._build_footer()
         self.preview_box = self._text_box()
         self.alt_frame = tk.Frame(self.frame, bg=BG)
         self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_ALT_ROWS)]
@@ -141,8 +163,6 @@ class Palette:
         self.entry.bind("<Key>", lambda e: self._activity(), add="+")
         self.root.bind("<<DexWake>>", self._drain)
         self.root.bind("<Escape>", self._on_escape)
-        self.root.bind("<Motion>", lambda e: self._activity())
-        self.root.bind("<Enter>", lambda e: self._activity())
         self.render()
 
     def _alt_binder(self, index: int) -> Callable[[object], str]:
@@ -152,6 +172,21 @@ class Palette:
         return handler
 
     # ---- widget factories
+    def _px(self, value: int) -> int:
+        return round(value * self.scale)
+
+    def _build_footer(self) -> None:
+        footer = tk.Frame(self.frame, bg=theme.SURFACE)
+        footer.pack(side="bottom", fill="x", pady=(self._px(12), 0))
+        for key, action in KEY_HINTS:
+            tk.Label(
+                footer, text=key, font=self.fonts["key"], bg=theme.BORDER, fg=FG,
+                padx=self._px(5),
+            ).pack(side="left", padx=(self._px(14), self._px(5)), pady=self._px(7))  # fmt: skip
+            tk.Label(
+                footer, text=action, font=self.fonts["key"], bg=theme.SURFACE, fg=theme.MUTED
+            ).pack(side="left")
+
     def _text_box(self) -> tk.Text:
         box = tk.Text(
             self.frame, font=self.fonts["body"], bg=BG, fg=FG, height=1, width=1, wrap="word",
@@ -165,25 +200,30 @@ class Palette:
     def _alt_row(self, index: int) -> dict[str, Any]:
         row = tk.Frame(self.alt_frame, bg=BG)
         font = self.fonts["body"]
-        tag = tk.Label(row, text="", font=font, bg=BG, fg=COLORS[INFO], width=5, anchor="w")
-        dot = tk.Label(row, text="", font=font, bg=BG, fg=COLORS[OK], width=1)
+        bar = tk.Frame(row, bg=BG, width=self._px(3))
+        tag = tk.Label(
+            row, text="", font=self.fonts["key"], bg=BG, fg=COLORS[INFO], width=7, anchor="w"
+        )
+        dot = tk.Label(row, text="", font=font, bg=BG, fg=theme.ACCENT, width=1)
         label = tk.Label(row, text="", font=font, bg=BG, fg=FG, anchor="w")
-        detail = tk.Label(row, text="", font=font, bg=BG, fg=COLORS[INFO], anchor="w")
-        tag.pack(side="left")
+        detail = tk.Label(row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w")
+        bar.pack(side="left", fill="y")
+        tag.pack(side="left", padx=(self._px(10), 0), pady=self._px(6))
         dot.pack(side="left")
-        label.pack(side="left")
-        detail.pack(side="left", padx=(8, 0))
-        for widget in (row, tag, dot, label, detail):
+        label.pack(side="left", padx=(self._px(4), 0))
+        detail.pack(side="left", padx=(self._px(10), 0))
+        for widget in (row, bar, tag, dot, label, detail):
             widget.bind("<Button-1>", self._alt_binder(index))
-        return {"row": row, "tag": tag, "dot": dot, "label": label, "detail": detail}
+        return {"row": row, "bar": bar, "tag": tag, "dot": dot, "label": label, "detail": detail}
 
     def _flat_button(self, text: str, command: Callable[[], None]) -> tk.Label:
         label = tk.Label(
-            self.fb_row, text=text, font=self.fonts["body"], bg=BG, fg=COLORS[INFO], cursor="hand2"
-        )
+            self.fb_row, text=text, font=self.fonts["ctx"], bg=theme.SURFACE, fg=COLORS[INFO],
+            cursor="hand2", padx=self._px(10), pady=self._px(2),
+        )  # fmt: skip
         label.bind("<Button-1>", lambda e: command())
-        label.bind("<Enter>", lambda e: label.configure(fg=FG))
-        label.bind("<Leave>", lambda e: label.configure(fg=COLORS[INFO]))
+        label.bind("<Enter>", lambda e: label.configure(fg=FG, bg=theme.SELECTED))
+        label.bind("<Leave>", lambda e: label.configure(fg=COLORS[INFO], bg=theme.SURFACE))
         return label
 
     # ---- cross-thread
@@ -217,37 +257,45 @@ class Palette:
         self.status_box.pack_forget()
         self.fb_row.pack_forget()
         if segments:
-            self.preview_box.pack(fill="x", pady=(8, 0))
+            self.preview_box.pack(fill="x", padx=self._px(20), pady=(self._px(12), 0))
         if view.alts:
-            self.alt_frame.pack(fill="x", pady=(4, 0))
+            self.alt_frame.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
         for i, parts in enumerate(self.alt_rows):
             row = parts["row"]
             if i >= len(view.alts):
                 row.pack_forget()
                 continue
             alt = view.alts[i]
-            bg = ENTRY_BG if alt.selected else BG
+            bg = theme.SELECTED if alt.selected else BG
             row.configure(bg=bg)
             row.pack(fill="x")
+            parts["bar"].configure(bg=theme.ACCENT if alt.selected else BG)
             parts["tag"].configure(text=alt.kind, bg=bg)
             parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
             parts["label"].configure(text=alt.label, bg=bg, fg=COLORS.get(alt.level, FG))
             detail = alt.detail + ("   remembered" if alt.remembered else "")
             parts["detail"].configure(text=detail, bg=bg)
         if view.status:
-            self.status_box.pack(fill="x", pady=(8, 0))
+            self.status_box.pack(fill="x", padx=self._px(20), pady=(self._px(12), 0))
         if view.feedback != "hidden":
-            self.fb_row.pack(fill="x", pady=(2, 0))
+            self.fb_row.pack(fill="x", padx=self._px(20), pady=(self._px(8), 0))
             for w in (self.btn_good, self.btn_bad, self.fb_saved):
                 w.pack_forget()
             if view.feedback == "buttons":
-                self.btn_bad.pack(side="right", padx=(10, 0))
+                self.btn_bad.pack(side="right", padx=(self._px(8), 0))
                 self.btn_good.pack(side="right")
             else:
                 self.fb_saved.configure(text=f"Saved: {view.feedback.split(':', 1)[1]}")
                 self.fb_saved.pack(side="right")
+        self._sync_placeholder()
         self._resize()
         return view
+
+    def _sync_placeholder(self) -> None:
+        if self.var.get():
+            self.placeholder.place_forget()
+        else:
+            self.placeholder.place(x=self._px(4), rely=0.5, anchor="w")
 
     def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> None:
         box.configure(state="normal")
@@ -260,7 +308,7 @@ class Palette:
 
     def _resize(self) -> None:
         self.root.update_idletasks()
-        self.root.geometry(f"{WIDTH}x{self.root.winfo_reqheight()}")
+        self.root.geometry(f"{self.width}x{self.root.winfo_reqheight()}")
 
     def _set_entry(self, text: str) -> None:
         self._programmatic = True
@@ -280,7 +328,7 @@ class Palette:
                         str(parts["tag"].cget("text")),
                         str(parts["label"].cget("text")),
                         str(parts["detail"].cget("text")),
-                        str(parts["row"].cget("bg")) == ENTRY_BG,
+                        str(parts["row"].cget("bg")) == theme.SELECTED,
                     )
                 )
         return out
@@ -318,20 +366,37 @@ class Palette:
     def _present(self) -> None:
         self.root.update_idletasks()
         height = self.root.winfo_reqheight()
-        x = (self.root.winfo_screenwidth() - WIDTH) // 2
-        y = self.root.winfo_screenheight() // 3 - height // 2
-        self.root.geometry(f"{WIDTH}x{height}+{x}+{max(y, 0)}")
+        left, top, area_w, area_h = theme.work_area(self.root)
+        self.width = min(self._px(WIDTH), area_w - self._px(24))
+        x = left + (area_w - self.width) // 2
+        y = top + max(area_h // 3 - height // 2, 0)
+        self.root.geometry(f"{self.width}x{height}+{x}+{y}")
         self.shown = True
+        self._cancel_fade()
+        self.root.attributes("-alpha", FADE_STEPS[0])
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
-        self._round_corners()
+        self._style_window()
         self._grab_focus()
+        self._fade(1)
 
-    def _round_corners(self) -> None:
-        if self._rounded or sys.platform != "win32":
+    def _fade(self, step: int) -> None:
+        self._fade_job = None
+        if step < len(FADE_STEPS):
+            self.root.attributes("-alpha", FADE_STEPS[step])
+            self._fade_job = self.root.after(16, lambda: self._fade(step + 1))
+
+    def _cancel_fade(self) -> None:
+        if self._fade_job is not None:
+            self.root.after_cancel(self._fade_job)
+            self._fade_job = None
+
+    def _style_window(self) -> None:
+        """Windows 11 rounded corners and matching border; older Windows ignores both."""
+        if self._styled or sys.platform != "win32":
             return
-        self._rounded = True
+        self._styled = True
         try:
             import ctypes
 
@@ -342,6 +407,12 @@ class Palette:
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
             )
+            rgb = theme.BORDER.lstrip("#")
+            border = ctypes.c_int(int(rgb[4:] + rgb[2:4] + rgb[:2], 16))  # COLORREF is BGR
+            if not ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, DWMWA_BORDER_COLOR, ctypes.byref(border), ctypes.sizeof(border)
+            ):
+                self.frame.configure(highlightthickness=0)  # DWM draws it, following the curve
         except Exception:
             pass
 
@@ -360,6 +431,7 @@ class Palette:
         self._cancel_hide()
         self._cancel_debounce()
         self.shown = False
+        self._cancel_fade()
         self.root.withdraw()
 
     def hide_for_input(self) -> None:
@@ -391,6 +463,7 @@ class Palette:
     def _on_var(self, *_args: object) -> None:
         if self._programmatic:
             return
+        self._sync_placeholder()
         previous = self.model.text
         seq = self.model.on_text(self.var.get())
         self._cancel_hide()
@@ -551,12 +624,13 @@ class Palette:
     def destroy(self) -> None:
         self._cancel_hide()
         self._cancel_debounce()
+        self._cancel_fade()
         try:
             if self._owns_root:
                 self.root.destroy()
             else:
                 self.frame.destroy()
-                for seq in ("<<DexWake>>", "<Escape>", "<Motion>", "<Enter>"):
+                for seq in ("<<DexWake>>", "<Escape>"):
                     self.root.unbind(seq)
         except tk.TclError:
             pass
