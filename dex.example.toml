@@ -32,6 +32,7 @@ idle_unload_s = 120
 [voice]
 # Opt in after running dex voice setup and dex voice test. See docs/HEY_DEX.md.
 wake_enabled = false       # use the default microphone while the daemon runs
+dictation = "auto"         # Ctrl+Alt+D uses Whisper after voice setup. Also "whisper" or "hex".
 continuous = true          # follow-ups without repeating “Hey Dex”
 follow_up_s = 12           # silence timeout, 1–120 seconds
 speaker_only = false       # requires dex voice setup --speaker and dex voice enroll

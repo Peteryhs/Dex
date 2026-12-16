@@ -58,6 +58,9 @@ class FakeBadge:
     def flash(self, text: str, level: str = "info", ms: int = 1800) -> None:
         self.calls.append(("flash", text, level, ms))
 
+    def set_awake(self, awake: bool, phase: str = "") -> None:
+        self.calls.append(("awake", awake))
+
     def set_listening(self, locked: bool) -> None:
         self.mode = "listening"
         self.calls.append(("listening", locked))
@@ -295,11 +298,39 @@ def test_handsfree_serial_execution_tracks_focus_and_respects_busy_ui(
 
 def test_handsfree_hotkey_interrupts_and_tray_can_pause(running_daemon: Any) -> None:
     _cfg, daemon, _thread = running_daemon
-    pal, _ = wire(daemon, [], result())
+    pal, badge = wire(daemon, [], result())
     daemon.config.voice.wake_enabled = True
     daemon.wake.status = "listening"
     old_epoch = daemon.wake.epoch
     daemon._on_palette_hotkey()
     assert daemon.wake.epoch > old_epoch and not pal.calls
+    assert badge.calls == [("awake", False)]
     daemon._tray_command("toggle_wake")
     assert daemon.wake.stop_event.is_set()
+
+
+def test_stalled_worker_and_late_ui_events_cannot_revive_wake(
+    running_daemon: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    _cfg, daemon, _thread = running_daemon
+    pal, badge = wire(daemon, [], result())
+    root = Mock()
+    monkeypatch.setattr(pal, "root", root, raising=False)
+    callbacks: list[Any] = []
+    monkeypatch.setattr(pal, "post", callbacks.append)
+    daemon.wake._state("listening")
+    daemon.wake.interrupt()
+    for fn in callbacks:
+        fn()
+    assert not any(c == ("awake", True) for c in badge.calls)
+    callbacks.clear()
+    daemon.wake._state("listening")
+    callbacks.pop()()
+    assert badge.calls[-1] == ("awake", True)
+    daemon.wake.valid_until = time.monotonic() - 1
+    watchdog = root.after.call_args.args[1]
+    watchdog()
+    callbacks.pop()()
+    assert daemon.wake.status == "armed" and badge.calls[-1] == ("awake", False)

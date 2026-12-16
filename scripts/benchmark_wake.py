@@ -14,18 +14,18 @@ from dex.handsfree import FRAME_BYTES, Segmenter
 from dex.offline_voice import RATE, _audio, _detect, _spotter
 
 
-def segment(path: Path) -> bytes:
-    import webrtcvad
+def segment(path: Path, root: Path) -> bytes:
+    from dex.voice_vad import make_vad
 
     with wave.open(str(path)) as wav:
         if (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) != (1, RATE, 2):
             raise ValueError(f"{path.name} needs 16 kHz, mono, 16-bit PCM")
         audio = bytes(RATE) + wav.readframes(10 * RATE) + bytes(40000)
-    vad = webrtcvad.Vad(2)
+    vad = make_vad(root)
     detector = Segmenter(10)
     for offset in range(0, len(audio) - FRAME_BYTES + 1, FRAME_BYTES):
         frame = audio[offset : offset + FRAME_BYTES]
-        if pcm := detector.feed(frame, vad.is_speech(frame, RATE)):
+        if pcm := detector.feed(frame, vad(frame)):
             return pcm
     raise ValueError(f"No short speech segment in {path.name}")
 
@@ -47,11 +47,11 @@ def main() -> None:
     parser.add_argument("folder", type=Path, help="WAV files, one short utterance each")
     parser.add_argument("--models", type=Path, default=default_data_dir() / "voice")
     args = parser.parse_args()
-    clips = [segment(p) for p in sorted(args.folder.glob("*.wav"))]
+    clips = [segment(p, args.models) for p in sorted(args.folder.glob("*.wav"))]
     if not clips:
         parser.error("No WAV files found")
-    original = _spotter(args.models, 4)
-    current = _spotter(args.models, 2)
+    original = _spotter(args.models, 2)
+    current = _spotter(args.models, 4)
 
     def baseline(pcm: bytes) -> bool:
         # The previous spotter appended half a second of synthetic silence.

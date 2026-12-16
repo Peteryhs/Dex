@@ -24,7 +24,9 @@ from dex.config import Config, platform_config_path
 from dex.engine import DexEngine
 from dex.handsfree import HandsFree
 from dex.logsetup import asyncio_exception_handler, log_path
+from dex.manual_voice import ManualVoice
 from dex.nlp.embeddings import load_embedder
+from dex.offline_voice import uses_whisper
 from dex.storage import zen_discovery
 from dex.storage.db import Database
 from dex.types import Preview, RunResult, StepKind, WindowRef
@@ -149,20 +151,26 @@ class Daemon:
         self._sync_lock = threading.Lock()
         self._next_sync_probe = 0.0
         self.started_at = time.time()
-        self.voice = VoiceSession(
-            self.hex,
-            config.voice,
-            self._voice_vk(),
-            key_is_down,
-            on_state=self._on_voice_state,
-            on_result=self._on_voice_result,
-        )
         self.wake = HandsFree(
             config.data_dir / "voice",
             config.voice,
             self._handsfree_run,
             self._on_wake_state,
             self._wake_busy,
+        )
+        self._wake_job: str | None = None
+        self._voice_revision = 0
+        self.local_dictation = uses_whisper(self.wake.root, config.voice)
+        manual = ManualVoice(self.wake.root, config.voice.max_s, lambda: self.wake.capturing)
+        if self.local_dictation:
+            self.wake.feed_manual = manual.feed
+        self.voice = VoiceSession(
+            manual if self.local_dictation else self.hex,
+            config.voice,
+            self._voice_vk(),
+            key_is_down,
+            on_state=self._on_voice_state,
+            on_result=self._on_voice_result,
         )
         self.bridge.on_connection = self._on_extension_state
 
@@ -184,6 +192,7 @@ class Daemon:
                 "state": self.wake.status,
                 "error": self.wake.error,
                 "speaker_only": self.config.voice.speaker_only,
+                "dictation": "whisper" if self.local_dictation else "hex",
             },
             "hotkeys": {
                 "backend": self.hotkeys.backend if self.hotkeys else "none",
@@ -664,14 +673,44 @@ class Daemon:
         if self._closing or pal is None or badge is None:
             return
 
-        def update() -> None:
-            if state == "nothing_to_restore":
-                badge.flash("No recent volume or brightness change to undo", "warn", 2000)
-            elif state == "unrecognized":
-                badge.flash("Try a command like “open browser”", "warn", 1600)
+        epoch = self.wake.epoch
+
+        def watchdog() -> None:
+            self._wake_job = None
+            if self._closing or self.wake.status != "listening":
+                return
+            remaining = self.wake.valid_until - time.monotonic()
+            if remaining > 0:
+                self._wake_job = pal.root.after(max(1, int(1000 * remaining)), watchdog)
             else:
-                badge.set_awake(state == "listening")
-            if state == "error":
+                # Don't leave a stale listening cue if capture or a decoder stalls.
+                self.wake.interrupt()
+
+        def update() -> None:
+            if self._closing:
+                return
+            # Tk may deliver several queued events together. Render the live state,
+            # never reopen the pill on behalf of a session which already ended.
+            live = self.wake.status
+            awake = live == "listening"
+            badge.set_awake(awake, self.wake.phase)
+            if awake:
+                if self._wake_job is None:
+                    self._wake_job = pal.root.after(5000, watchdog)
+            elif self._wake_job is not None:
+                pal.root.after_cancel(self._wake_job)
+                self._wake_job = None
+            if epoch != self.wake.epoch:
+                return
+            if state == "nothing_to_restore" and awake:
+                badge.flash("No recent volume or brightness change to undo", "warn", 2000)
+            elif state == "unrecognized" and awake:
+                badge.flash("Try a command like “open browser”", "warn", 1600)
+            elif state == "wake_rejected" and not awake and not self._wake_busy():
+                badge.flash("Wake phrase unclear · try “Hey Dex” again", "warn", 1500)
+            elif state == "speaker_rejected" and not self._wake_busy():
+                badge.flash("Voice didn’t match · try a longer phrase", "warn", 1800)
+            elif state == "error" and live == "error":
                 badge.flash(f"Hey Dex unavailable · {self.wake.error}", "fail", 5000)
             if self.tray:
                 self.tray.refresh()
@@ -695,7 +734,12 @@ class Daemon:
             return result
 
         try:
-            result = asyncio.run_coroutine_threadsafe(execute(), loop).result()
+            future = asyncio.run_coroutine_threadsafe(execute(), loop)
+            try:
+                result = future.result(timeout=30)
+            except TimeoutError:
+                future.cancel()
+                raise
         except Exception:
             log.exception("Hey Dex command failed")
             if pal is not None and self.badge is not None:
@@ -704,13 +748,19 @@ class Daemon:
         if result is None:
             log.info("wake run %r skipped (busy or interrupted)", text)
             return None
-        log.info("wake run %r ok=%s %.0fms", text, result.ok, result.ms)
-        if pal is not None and not self.wake.stop_event.is_set():
+        log.info("wake run ok=%s %.0fms", result.ok, result.ms)
+
+        def finish() -> None:
+            if self._closing or self.wake.stop_event.is_set() or self.wake.epoch != epoch:
+                return
             if result.needs_confirm or result.needs_choice or result.ok:
-                pal.post(lambda: self._voice_finished(text, result))
+                self._voice_finished(text, result)
             elif self.badge is not None:
                 summary = "  ".join(t for t, _ in format_result(result)) or "Try again"
-                pal.post(lambda: self.badge.flash(summary, "warn", 2400))
+                self.badge.flash(summary, "warn", 2400)
+
+        if pal is not None:
+            pal.post(finish)
         return result
 
     # ---- voice (hold-to-talk; no palette while listening, so the origin keeps the focus)
@@ -729,7 +779,12 @@ class Daemon:
         if pal is None or badge is None:
             return
 
+        self._voice_revision += 1
+        revision = self._voice_revision
+
         def apply() -> None:
+            if revision != self._voice_revision or self._closing:
+                return
             if state in (STARTING, HOLD):
                 badge.set_listening(locked=False)
             elif state == LOCKED:

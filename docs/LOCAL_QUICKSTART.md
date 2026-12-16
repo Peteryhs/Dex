@@ -72,8 +72,9 @@ through its command line.
   `uv run dex palette` shows it from a terminal.
 - **[Hey Dex](HEY_DEX.md)** adds opt-in hands-free listening, local speaker enrollment
   and continuous commands. The separate speech models download only during voice setup.
-- **Hold-to-talk is the default.** Hold `Ctrl+Alt+D`, speak, release: Dex transcribes through Hex and
-  runs it. A small "listening... release to run" badge appears; the palette does not, so
+- **Hold-to-talk is the default.** Hold `Ctrl+Alt+D`, speak and release to run a command.
+  After [voice setup](HEY_DEX.md), Dex transcribes locally with Whisper base.en.
+  Installations without voice setup use Hex. A small "listening... release to run" badge appears; the palette does not, so
   your current window keeps the focus ("type hello", "close this" mean that window). A quick tap
   instead locks the recording ("press again to run"); press again to finish. It stops by itself
   after 45 seconds. Esc in the palette or the palette hotkey cancels.
@@ -82,7 +83,7 @@ through its command line.
   Enter. Rate runs from the palette as usual.
 - Using Hex's own shortcut while the palette is focused also works: Dex notices that the pasted
   text is Hex's latest dictation and submits it. Typing or pasting something else does nothing.
-- If Hex isn't running Dex starts it once. This needs Hex installed.
+- When configured for Hex, Dex tries to start it once if needed.
 
 Change the hotkeys under `[hotkeys]` and the timing under `[voice]` (`hold_ms`, `max_s`,
 `submit_hex_paste`, `auto_start_hex`) in `dex.toml`.

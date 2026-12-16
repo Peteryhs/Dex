@@ -38,8 +38,10 @@ class Badge:
         self.mode = "idle"  # idle | listening | transcribing | flash | recording
         self.visible = False
         self._awake = False
+        self._phase = ""
         self._recording: tuple[str, int] | None = None
         self._job: str | None = None
+        self._generation = 0
         self.colors = COLORS
         self.window = tk.Toplevel(root)
         self.window.withdraw()
@@ -82,15 +84,18 @@ class Badge:
         self.label.configure(text=text)
         self._present()
 
-    def set_awake(self, awake: bool) -> None:
-        """Small, persistent voice cue between commands. Keep a result visible until it expires."""
+    def set_awake(self, awake: bool, phase: str = "") -> None:
+        """Keep the current result until it expires, then restore the live cue."""
         self._awake = awake
+        self._phase = phase if awake else ""
         if awake and self.mode in ("idle", "awake"):
-            self._apply("awake", "Hey Dex  ·  listening", INFO)
+            message = {"checking": "Checking voice…", "processing": "Transcribing…"}.get(
+                phase, "listening"
+            )
+            self._apply("awake", f"Hey Dex  ·  {message}", INFO)
         elif not awake and self.mode == "awake":
-            self.stop_transient()
+            self._restore()
         elif self.mode == "flash":
-            # Keep the mic state visible during the result, even if standby starts early.
             self.dot.configure(text="●  Listening  ·" if awake else "●")
             self._place()
 
@@ -106,18 +111,14 @@ class Badge:
         color = level if level in (OK, WARN, FAIL, INFO) else INFO
         dot = "●  Listening  ·" if self._awake else "●"
         self._apply("flash", truncate(text, limit), color, dot=dot)
-        self._job = self.window.after(ms, self._flash_done)
+        generation = self._generation
+        self._job = self.window.after(ms, lambda: self._flash_done(generation))
 
-    def _flash_done(self) -> None:
+    def _flash_done(self, generation: int) -> None:
+        if generation != self._generation or self.mode != "flash":
+            return
         self._job = None
-        if self._recording is not None:
-            self.mode = "idle"
-            self.update(*self._recording)
-        elif self._awake:
-            self.mode = "idle"
-            self.set_awake(True)
-        else:
-            self.hide()
+        self._restore()
 
     def update(self, name: str, steps: int) -> None:
         """Recording state: `recording "<name>" · N steps · <hotkey> to finish`."""
@@ -145,16 +146,25 @@ class Badge:
         self._withdraw()
 
     def stop_transient(self) -> None:
-        """Leave listening/transcribing: back to recording, or gone."""
+        """End voice capture without dismissing a result already being displayed."""
+        if self.mode in ("listening", "transcribing"):
+            self._restore()
+
+    def _restore(self) -> None:
         self._cancel_job()
         if self._recording is not None:
             self.mode = "idle"
             self.update(*self._recording)
+            self._present()
+        elif self._awake:
+            self.mode = "idle"
+            self.set_awake(True, self._phase)
         else:
             self.mode = "idle"
             self._withdraw()
 
     def _cancel_job(self) -> None:
+        self._generation += 1
         if self._job is not None:
             try:
                 self.window.after_cancel(self._job)
@@ -171,8 +181,10 @@ class Badge:
         self.window.geometry(f"+{x}+{top + self._px(12)}")
 
     def _present(self) -> None:
-        self.visible = True
         self._place()
+        if self.visible:
+            return
+        self.visible = True
         self._no_focus()
         self.window.deiconify()
         self.window.attributes("-topmost", True)

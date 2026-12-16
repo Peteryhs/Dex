@@ -665,7 +665,8 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--speaker", action="store_true", help="also install speaker verification")
     voice_sub.add_parser("enroll", help="create or replace a speaker profile")
     voice_sub.add_parser("forget", help="delete the local speaker profile")
-    voice_sub.add_parser("test", help="test the wake phrase without running actions")
+    test = voice_sub.add_parser("test", help="test the wake phrase without running actions")
+    test.add_argument("--rounds", type=int, default=1, help="repeat the microphone check (1–20)")
     ext = sub.add_parser("extension", help="browser extension tools")
     ext_sub = ext.add_subparsers(dest="ext_command", required=True)
     ext_sub.add_parser("build", help="write config.json and dist/dex.xpi").set_defaults(

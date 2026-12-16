@@ -121,6 +121,7 @@ class VoiceConfig:
     max_s: float = 45
     submit_hex_paste: bool = True
     auto_start_hex: bool = True
+    dictation: str = "auto"
     wake_enabled: bool = False
     continuous: bool = True
     follow_up_s: float = 12
@@ -322,6 +323,10 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
         if field_name in voice and not isinstance(voice[field_name], bool):
             raise ValueError(f"[voice] {field_name} must be true or false")
     _overlay(cfg.voice, voice)
+    if cfg.voice.dictation not in ("auto", "whisper", "hex"):
+        raise ValueError("[voice] dictation must be auto, whisper or hex")
+    if not 1 <= cfg.voice.max_s <= 300:
+        raise ValueError("[voice] max_s must be between 1 and 300")
     if not 1 <= cfg.voice.follow_up_s <= 120:
         raise ValueError("[voice] follow_up_s must be between 1 and 120")
     if not 0 < cfg.voice.speaker_threshold <= 1:

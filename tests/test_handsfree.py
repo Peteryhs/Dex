@@ -166,8 +166,11 @@ def test_early_wake_shows_listening_before_the_command_is_recognized(tmp_path: P
         def reset(self) -> None:
             self.frames = 0
 
-    listener = HandsFree(tmp_path, VoiceConfig(), lambda t: ran.append(t) or result(t),
-                         states.append, lambda: False)  # fmt: skip
+    def run(text: str) -> RunResult:
+        ran.append(text)
+        return result(text)
+
+    listener = HandsFree(tmp_path, VoiceConfig(), run, states.append, lambda: False)
     model: Any = SimpleNamespace(
         recognize=recognize, release=lambda: None, wake_stream=lambda: Spotter()
     )
@@ -196,7 +199,11 @@ def test_misspelled_wake_name_is_trimmed_after_a_keyword_hit() -> None:
     assert _after_wake_name("hey there open browser") == "open browser"
     assert _after_wake_name("hey there") is None
     ran: list[str] = []
-    conv = Conversation(VoiceConfig(), lambda t: ran.append(t) or result(t), lambda _: None)
+    def run(text: str) -> RunResult:
+        ran.append(text)
+        return result(text)
+
+    conv = Conversation(VoiceConfig(), run, lambda _: None)
     conv.wake()
     conv.accept("a dex what time is it")
     assert ran == ["what time is it"] and conv.awake

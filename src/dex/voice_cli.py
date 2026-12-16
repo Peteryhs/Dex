@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import platform
 import sys
 import threading
+import time
 from pathlib import Path
 
 from dex.config import Config, load_config
@@ -19,10 +21,10 @@ PROMPTS = (
 )
 
 
-def _sample(timeout: int = 10) -> bytes:
-    import webrtcvad
+def _sample(root: Path, timeout: int = 10) -> bytes:
+    from dex.voice_vad import make_vad
 
-    vad = webrtcvad.Vad(2)
+    vad = make_vad(root)
     segments = Segmenter(timeout)
     remaining = RATE * 2 * timeout
     for chunk, gap in microphone(threading.Event()):
@@ -30,8 +32,8 @@ def _sample(timeout: int = 10) -> bytes:
             raise RuntimeError("Microphone dropped audio. Try again.")
         for i in range(0, len(chunk), FRAME_BYTES):
             frame = chunk[i : i + FRAME_BYTES]
-            pcm = segments.feed(frame, vad.is_speech(frame, RATE))
-            if pcm and len(pcm) > RATE * 2:
+            pcm = segments.feed(frame, vad(frame))
+            if pcm:
                 return pcm
         remaining -= len(chunk)
         if remaining <= 0:
@@ -47,7 +49,7 @@ def _enroll(root: Path) -> None:
     for i, phrase in enumerate(PROMPTS, 1):
         input(f"\n{i}/{len(PROMPTS)}  {phrase}  [Enter] ")
         print("Listening…", flush=True)
-        samples.append(_sample())
+        samples.append(_sample(root))
     labeled = [
         (pcm, prompt.startswith("Hey Dex")) for pcm, prompt in zip(samples, PROMPTS, strict=True)
     ]
@@ -57,19 +59,36 @@ def _enroll(root: Path) -> None:
     print("Profile saved. Set speaker_only = true in [voice] and restart Dex.")
 
 
-def _test(config: Config, root: Path) -> None:
+def _test(config: Config, root: Path, rounds: int) -> None:
+    if not 1 <= rounds <= 20:
+        raise ValueError("--rounds must be between 1 and 20")
     model = OfflineVoice(root, config.voice.speaker_only, config.voice.speaker_threshold)
-    print("Say “Hey Dex” with a command. No actions will run.", flush=True)
-    text = model.recognize(_sample(), False)
-    if text is None:
-        raise RuntimeError(model.diagnostic or "No matching wake phrase or speaker detected.")
-    print("Wake detected.", text or "Try a follow-up command.")
-    if not text:
-        print("Listening…", flush=True)
-        text = model.recognize(_sample(), True)
-        if not text:
-            raise RuntimeError(model.diagnostic or "No matching command or speaker detected.")
-        print(text)
+    print(f"{platform.system()} {platform.machine()} · local Whisper base.en · no actions will run")
+    hits = 0
+    for attempt in range(1, rounds + 1):
+        print(f"[{attempt}/{rounds}] Say “Hey Dex” with a command.", flush=True)
+        try:
+            audio = _sample(root)
+            start = time.monotonic()
+            text = model.recognize(audio, False)
+            if text is None:
+                print(model.diagnostic or "No matching wake phrase or speaker detected.")
+                continue
+            elapsed = time.monotonic() - start
+            print(f"Wake verified in {elapsed:.2f}s after capture.", text or "Say a follow-up.")
+            if not text:
+                print("Listening…", flush=True)
+                text = model.recognize(_sample(root), True)
+                if not text:
+                    print(model.diagnostic or "No matching command or speaker detected.")
+                    continue
+            print(f"Command heard: {text}")
+            hits += 1
+        except RuntimeError as exc:
+            print(exc)
+    print(f"{hits}/{rounds} turns recognized.")
+    if hits != rounds:
+        raise RuntimeError("Some turns failed. Check the messages above and try again.")
 
 
 def main(args: argparse.Namespace) -> int:
@@ -82,7 +101,9 @@ def main(args: argparse.Namespace) -> int:
         if action == "setup":
             from dex.voice_models import install_models
 
-            print("Downloading and verifying offline models…", flush=True)
+            print(
+                "Downloading and verifying Whisper base.en, Silero and Hey Dex models…", flush=True
+            )
             install_models(root, args.speaker)
             print(f"Installed in {root}. Run dex voice test before enabling wake_enabled.")
         elif action == "forget":
@@ -95,7 +116,7 @@ def main(args: argparse.Namespace) -> int:
             if action == "enroll":
                 _enroll(root)
             else:
-                _test(config, root)
+                _test(config, root, args.rounds)
     except (KeyboardInterrupt, EOFError):
         print("Cancelled.")
         return 1

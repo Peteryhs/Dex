@@ -41,3 +41,21 @@ def test_download_rejects_bad_checksum(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(voice_models.urllib.request, "urlopen", lambda *a, **k: Response(b"bad"))
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         voice_models._download(("tag", "asset", "0" * 64), tmp_path / "asset")
+
+
+def test_whisper_installs_only_quantized_files(tmp_path: Path) -> None:
+    path = tmp_path / "model.tar.bz2"
+    archive(
+        path,
+        [
+            ("model/base.en-encoder.int8.onnx", b"encoder"),
+            ("model/base.en-decoder.int8.onnx", b"decoder"),
+            ("model/base.en-encoder.onnx", b"unused"),
+            ("model/base.en-tokens.txt", b"tokens"),
+        ],
+    )
+    voice_models._extract(path, "whisper", tmp_path)
+    assert (tmp_path / "whisper-encoder.onnx").read_bytes() == b"encoder"
+    assert (tmp_path / "whisper-decoder.onnx").read_bytes() == b"decoder"
+    assert (tmp_path / "whisper-tokens.txt").read_bytes() == b"tokens"
+    assert not (tmp_path / "base.en-encoder.onnx").exists()

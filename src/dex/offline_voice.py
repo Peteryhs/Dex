@@ -3,23 +3,81 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import tempfile
 from pathlib import Path
 from typing import Any
 
-log = logging.getLogger("dex.voice")
+from dex.config import VoiceConfig
 
 RATE = 16_000
 PROFILE = "speaker.json"
 KEYWORDS = Path(__file__).with_name("assets") / "hey-dex.txt"
-# The small recognizer sometimes joins the two words or spells the name phonetically.
-# These are only accepted after a separate acoustic keyword hit.
+# Whisper punctuates short addresses ("Hey, Dex!"). Never use spelling alone to wake.
 _PREFIX = re.compile(
-    r"^(?:hey|hay|he|a|ah) ?(?:dex|decks|dax|dacks|dacs|daks|dix|dicks)\b\s*", re.I
+    r"^(?:hey|hay|he|a|ah)[, .!?-]*(?:dex|decks|dax|dacks|dacs|daks|dix|dicks|tex)\b"
+    r"[\s,.!?;:…–—-]*",
+    re.I,
 )
+_REPEAT = re.compile(r"\b(\w+(?: \w+){0,3}?)(?: \1){3,}\b", re.I)
+WHISPER_FILES = ("whisper-encoder.onnx", "whisper-decoder.onnx", "whisper-tokens.txt")
+
+
+def whisper_installed(root: Path) -> bool:
+    return all((root / name).is_file() for name in WHISPER_FILES)
+
+
+def uses_whisper(root: Path, config: VoiceConfig) -> bool:
+    return config.dictation == "whisper" or (
+        config.dictation == "auto" and (config.wake_enabled or whisper_installed(root))
+    )
+
+
+class Whisper:
+    """CPU-only Whisper base.en. Keep each input within its 30-second context."""
+
+    def __init__(self, root: Path) -> None:
+        if not whisper_installed(root):
+            raise ValueError("Missing Whisper base.en. Run dex voice setup, then restart Dex.")
+        import sherpa_onnx as sherpa
+
+        encoder, decoder, tokens = (str(root / name) for name in WHISPER_FILES)
+        self.model = sherpa.OfflineRecognizer.from_whisper(
+            encoder=encoder,
+            decoder=decoder,
+            tokens=tokens,
+            language="en",
+            task="transcribe",
+            provider="cpu",
+            num_threads=2,
+        )
+
+    def transcribe(self, pcm: bytes) -> str:
+        import numpy as np
+
+        audio = _audio(pcm)
+        parts = []
+        while len(audio):
+            end = len(audio)
+            if end > 28 * RATE:
+                # Split long dictation near a pause instead of cutting at a fixed syllable.
+                window = audio[24 * RATE : 28 * RATE].reshape(-1, RATE // 10)
+                end = 24 * RATE + int(np.argmin(np.mean(window * window, axis=1))) * (RATE // 10)
+                end += RATE // 20
+            chunk, audio = audio[:end], audio[end:]
+            if np.max(np.abs(chunk)) < 1e-4:
+                continue
+            stream = self.model.create_stream()
+            stream.accept_waveform(RATE, chunk)
+            self.model.decode_stream(stream)
+            text = " ".join(stream.result.text.split())
+            # Repetition is a common decoder failure on brief or noisy utterances.
+            # Reject the entire turn rather than executing a partial command.
+            if not text or _REPEAT.search(re.sub(r"[^\w ]", "", text)):
+                return ""
+            parts.append(text)
+        return " ".join(parts)
 
 
 def _audio(pcm: bytes) -> Any:
@@ -44,36 +102,26 @@ def _spotter(root: Path, paths: int) -> Any:
         keywords_file=str(KEYWORDS),
         num_threads=1,
         max_active_paths=paths,
-        keywords_score=3.5,
-        keywords_threshold=0.035,
+        keywords_score=3.0 if paths == 4 else 3.5,
+        keywords_threshold=0.02 if paths == 4 else 0.035,
     )
 
 
 def _detect(spotter: Any, pcm: bytes) -> bool:
-    # The segmenter already captured trailing silence. For long utterances only
-    # inspect the first two seconds. There is no reason to decode a padded tail.
-    stream = spotter.create_stream()
-    stream.accept_waveform(RATE, _audio(pcm[: 4 * RATE]))
-    stream.input_finished()
-    while spotter.is_ready(stream):
-        spotter.decode_stream(stream)
-        if spotter.get_result(stream):
-            return True
-    return False
+    stream = WakeStream(spotter)
+    return stream.feed(pcm) or stream.finish()
 
 
 def _after_wake_name(text: str) -> str | None:
-    """The spotter heard the wake phrase, so the words start with the name.
-
-    The small recogniser often spells "Hey Dex" differently ("a text", "hey there").
-    Drop up to four leading words and keep the rest when it parses as a command.
-    """
+    """Only remove a recognizable address. Never skip an intervening negation."""
     from dex.nlp.grammar import parse_whole_clause, starts_with_verb
     from dex.workflows.words import workflow_words
 
-    words = text.split()
-    for count in range(1, min(len(words), 5)):
-        rest = " ".join(words[count:])
+    address = _PREFIX.match(text) or re.match(
+        r"^(?:hadex|8x|hey[, ]+there)\b[\s,.!?;:…–—-]*", text, re.I
+    )
+    if address:
+        rest = text[address.end() :]
         if rest and (starts_with_verb(rest) or parse_whole_clause(rest) or workflow_words(rest)):
             return rest
     return None
@@ -89,18 +137,40 @@ class WakeStream:
     def __init__(self, spotter: Any) -> None:
         self.spotter = spotter
         self.stream: Any = None
+        self.last_token_s: float | None = None
+        self.remaining = 4 * RATE
 
     def reset(self) -> None:
         self.stream = None
+        self.last_token_s = None
+        self.remaining = 4 * RATE
 
     def feed(self, pcm: bytes) -> bool:
+        if not self.remaining:
+            return False
         if self.stream is None:
             self.stream = self.spotter.create_stream()
+        pcm = pcm[: self.remaining]
+        self.remaining -= len(pcm)
         self.stream.accept_waveform(RATE, _audio(pcm))
+        return self._decode()
+
+    def finish(self) -> bool:
+        # Flush the last partial encoder window, particularly for a standalone wake.
+        if self.stream is None:
+            return False
+        self.stream.accept_waveform(RATE, _audio(bytes(RATE)))
+        self.stream.input_finished()
+        return self._decode()
+
+    def _decode(self) -> bool:
         while self.spotter.is_ready(self.stream):
             self.spotter.decode_stream(self.stream)
-            if self.spotter.get_result(self.stream):
-                self.stream = None
+            # Reading the binding consumes the hit. Fetch the name and token
+            # timestamps together, before another decode can clear the result.
+            result = self.spotter.keyword_spotter.get_result(self.stream)
+            if result.keyword:
+                self.last_token_s = result.timestamps[-1] if result.timestamps else None
                 return True
         return False
 
@@ -195,27 +265,42 @@ class Speaker:
 
 class OfflineVoice:
     def __init__(self, root: Path, speaker_only: bool, threshold: float) -> None:
-        self.asr_paths = _paths(root, "asr")
+        if not whisper_installed(root):
+            raise ValueError("Missing Whisper base.en. Run dex voice setup, then restart Dex.")
+        self.root = root
         self.speaker = Speaker(root) if speaker_only else None
         self.center = self.speaker.load() if self.speaker else None
         self.threshold = threshold
-        self.kws = _spotter(root, self.speaker.wake_paths if self.speaker else 2)
-        self.asr: Any = None
+        self.kws = _spotter(root, self.speaker.wake_paths if self.speaker else 4)
+        self.asr: Whisper | None = None
         self.diagnostic = ""
 
     def _wake(self, pcm: bytes) -> bool:
-        return _detect(self.kws, pcm)
+        stream = self.wake_stream()
+        hit = stream.feed(pcm) or stream.finish()
+        self.last_token_s = stream.last_token_s
+        return hit
 
     def wake_stream(self) -> WakeStream:
         """Incremental keyword check over live frames, for an immediate listening cue."""
         return WakeStream(self.kws)
 
-    def recognize(self, pcm: bytes, awake: bool) -> str | None:
+    def recognize(
+        self,
+        pcm: bytes,
+        awake: bool,
+        *,
+        keyword: bool = False,
+        last_token_s: float | None = None,
+    ) -> str | None:
         """None = ignore, empty = wake only, otherwise a verified command."""
         self.diagnostic = ""
-        if not awake and not self._wake(pcm):
-            self.diagnostic = "No wake detected. Start the sentence with Hey Dex."
-            return None
+        if not awake and not keyword:
+            self.last_token_s = None
+            if not self._wake(pcm):
+                self.diagnostic = "No wake detected. Start the sentence with Hey Dex."
+                return None
+            last_token_s = self.last_token_s
         if self.speaker:
             # Fail closed if the profile was removed during a session.
             if not self.speaker.path.is_file():
@@ -232,27 +317,34 @@ class OfflineVoice:
                     "Try a longer command or repeat enrollment with this microphone."
                 )
                 return None
+        tail = len(pcm) / (2 * RATE) - last_token_s if last_token_s is not None else None
+        # The endpoint includes 480 ms of silence and Silero's 100 ms hangover.
+        # Require at least one voiced frame after the final token timestamp.
+        # Hits in trailing silence and turns with extra speech still need Whisper.
+        if not awake and tail is not None and 0.61 <= tail <= 0.84:
+            return ""
         if self.asr is None:
-            import sherpa_onnx as sherpa
-
-            self.asr = sherpa.OfflineRecognizer.from_transducer(**self.asr_paths, num_threads=1)
-        stream = self.asr.create_stream()
-        stream.accept_waveform(RATE, _audio(pcm))
-        self.asr.decode_stream(stream)
-        text = " ".join(stream.result.text.casefold().split())
-        if match := _PREFIX.match(text):
-            return text[match.end() :]
-        log.info("keyword matched, transcript %r did not start with the wake phrase", text)
-        if trimmed := _after_wake_name(text):
-            return trimmed
-        if not awake:
-            if len(text.split()) <= 3:
-                # The spotter heard the wake phrase and nothing longer: treat it as a
-                # standalone wake ("a dex", "hey there") rather than discarding it.
-                return ""
-            self.diagnostic = "Keyword detected, but the transcript did not start with Hey Dex."
+            self.asr = Whisper(self.root)
+        text = self.asr.transcribe(pcm).casefold().replace("’", "'").strip()
+        if not text:
+            self.diagnostic = "No clear speech from Whisper. Please repeat."
             return None
-        return text or None
+        if match := _PREFIX.match(text):
+            rest = text[match.end() :]
+            if not rest and tail is not None and tail > 1.1 and last_token_s is not None:
+                # A verified address with more voiced audio, but the decoder only
+                # returned the address. Retry once on the command alone.
+                start = int((last_token_s + 0.12) * RATE) * 2
+                rest = self.asr.transcribe(pcm[start:]).strip().casefold()
+            if not rest.startswith("of "):
+                return rest
+        elif awake:
+            # Never drop the first verb from a follow-up such as "type open browser".
+            return text
+        elif trimmed := _after_wake_name(text):
+            return trimmed
+        self.diagnostic = "Keyword detected, but Whisper couldn't verify Hey Dex."
+        return None
 
     def release(self) -> None:
         self.asr = None

@@ -3,27 +3,36 @@
 from __future__ import annotations
 
 import logging
-import queue
 import re
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
 
 from dex.config import VoiceConfig
 from dex.nlp.grammar import parse_whole_clause, starts_with_verb
 from dex.nlp.itn import normalize, number_fold
 from dex.nlp.splitter import split
-from dex.offline_voice import RATE, OfflineVoice
+from dex.offline_voice import RATE, OfflineVoice, _after_wake_name
 from dex.types import RunResult, Step, StepKind
+from dex.voice_capture import BLOCK, FRAME_BYTES, FRAME_MS, MicrophoneLost, _open_input, microphone
+from dex.voice_vad import make_vad
 from dex.workflows.words import workflow_words
 
+__all__ = [
+    "BLOCK",
+    "FRAME_BYTES",
+    "FRAME_MS",
+    "Conversation",
+    "HandsFree",
+    "Segmenter",
+    "_open_input",
+    "follow_up",
+    "microphone",
+]
+
 log = logging.getLogger("dex.handsfree")
-FRAME_MS = 30
-FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
-BLOCK = 4  # 120 ms per audio callback
 _END = {
     "stop listening",
     "go to sleep",
@@ -49,7 +58,7 @@ _QUERY = re.compile(r"(?:what(?:'s| is) it(?: (?:at|set to))?(?: now)?|check (?:
 _SAME = re.compile(r"(?:do )?(?:the )?same (?:for|with) (?:the )?(volume|brightness)")
 
 
-# Common spellings from the bundled English transducer. Only correct whole names
+# Common spellings from English speech recognition. Only correct whole names
 # in launch requests. Dictation, searches, file names and click labels stay literal.
 _APP_NAMES = {
     "spottify": "spotify",
@@ -167,14 +176,17 @@ class Conversation:
 
     def accept(self, transcript: str) -> None:
         """Called only for verified speech, including an empty standalone wake."""
-        log.info("heard %r", transcript)
         text = normalize(transcript).casefold().replace("’", "'")
         if text in _END:
             self.sleep()
             return
         if not text:
-            if not self.awake:
-                self.deadline = self.clock() + self.config.follow_up_s
+            # The user gets the entire follow-up window *after* verification. A new
+            # wake also renews an existing session, without hiding and reopening it.
+            announce = not self.awake
+            self.provisional = False
+            self.deadline = self.clock() + self.config.follow_up_s
+            if announce:
                 self.state("listening")
             return
         text = re.sub(r"^opened (?=\w)", "open ", text)
@@ -196,16 +208,11 @@ class Conversation:
         # Ambient conversation must not become an implicit app launch or web search.
         clauses = _command_clauses(command)
         if not clauses and self.provisional and not restoring:
-            # The keyword spotter matched, so the name is in the words; the recogniser may
-            # have spelled it differently. Drop leading words until a command appears.
-            words = command.split()
-            for count in range(1, min(len(words), 5)):
-                candidate = " ".join(words[count:])
-                if clauses := _command_clauses(candidate):
-                    command = normalize(candidate)
-                    break
+            if candidate := _after_wake_name(command):
+                command = normalize(candidate)
+                clauses = _command_clauses(command)
         if not clauses:
-            log.info("ignored %r: no command verb", text)
+            log.info("ignored speech without a command verb")
             if self.provisional:
                 # A keyword hit that turned out not to be a command: no follow-up window.
                 self.sleep()
@@ -301,109 +308,6 @@ class Segmenter:
         return None
 
 
-def _input_candidates(sd: Any) -> list[int | None]:
-    """Default input first, then other input devices, useful ones first."""
-    out: list[int | None] = [None]
-    try:
-        devices = list(sd.query_devices())
-        host_apis = list(sd.query_hostapis())
-    except Exception:
-        return out
-    inputs = [
-        i
-        for i, d in enumerate(devices)
-        if d.get("max_input_channels", 0) > 0
-        and "wdm-ks" not in str(host_apis[d.get("hostapi", 0)]["name"]).lower()
-    ]
-    default = getattr(getattr(sd, "default", None), "device", None)
-    hostapi = None
-    try:
-        if default is not None and default[0] is not None and int(default[0]) >= 0:
-            hostapi = devices[int(default[0])].get("hostapi")
-    except (IndexError, TypeError, ValueError):
-        pass
-
-    def rank(i: int) -> tuple[int, int, int]:
-        device = devices[i]
-        name = str(device.get("name", "")).lower()
-        built_in = any(word in name for word in ("microphone", "internal", "array"))
-        return (device.get("hostapi") != hostapi, not built_in, i)
-
-    out.extend(sorted(inputs, key=rank))
-    return out
-
-
-def _device_label(sd: Any, device: int | None) -> str:
-    try:
-        index = sd.default.device[0] if device is None else device
-        info = sd.query_devices(index)
-        api = sd.query_hostapis(info["hostapi"])["name"]
-        return f"{info['name']} [{api}]"
-    except Exception:
-        return "the default input" if device is None else f"device {device}"
-
-
-def _open_input(sd: Any, callback: Callable[..., None]) -> Any:
-    """Open the default input, retrying briefly, then fall back to another device.
-
-    A sleeping Bluetooth headset can be the Windows default input and refuse to open
-    until its link wakes up; a disconnected one never opens. Either way the listener
-    should still start on a working microphone.
-    """
-    errors: list[str] = []
-    candidates = _input_candidates(sd)
-    for device in candidates:
-        for attempt in range(3 if device is None else 1):
-            try:
-                stream = sd.RawInputStream(
-                    samplerate=RATE,
-                    channels=1,
-                    dtype="int16",
-                    blocksize=BLOCK * FRAME_BYTES // 2,
-                    callback=callback,
-                    device=device,
-                )
-            except Exception as exc:
-                if attempt == 0:
-                    errors.append(f"{device}: {exc}")
-                if device is None and attempt < 2:
-                    time.sleep(0.4)
-            else:
-                log.info("microphone: %s", _device_label(sd, device))
-                return stream
-    raise RuntimeError(errors[0] if errors else "no input device")
-
-
-def microphone(stop: threading.Event) -> Iterator[tuple[bytes, bool]]:
-    import sounddevice as sd
-
-    blocks: queue.Queue[tuple[int, bytes]] = queue.Queue(maxsize=24)
-    serial = 0
-
-    def capture(data: Any, count: int, timing: Any, status: Any) -> None:
-        nonlocal serial
-        serial += 2 if status else 1
-        try:
-            blocks.put_nowait((serial, bytes(data)))
-        except queue.Full:
-            pass  # a serial gap discards the incomplete utterance on the consumer
-
-    expected = 1
-    with _open_input(sd, capture) as stream:
-        while not stop.is_set():
-            try:
-                index, chunk = blocks.get(timeout=1)
-            except queue.Empty:
-                if not stream.active:
-                    raise RuntimeError("Microphone disconnected") from None
-                continue
-            # Never drain stale commands after a slow action or a queue overflow.
-            if serial - index >= blocks.maxsize:
-                continue
-            yield chunk, index != expected
-            expected = index + 1
-
-
 class HandsFree:
     def __init__(
         self,
@@ -419,6 +323,10 @@ class HandsFree:
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
         self.epoch = 0
+        self.feed_manual: Callable[[bytes, bool], None] | None = None
+        self.capturing = False
+        self.phase = ""
+        self.valid_until = 0.0
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -431,6 +339,8 @@ class HandsFree:
 
     def interrupt(self) -> None:
         self.epoch += 1
+        if self.status == "listening":
+            self._state("armed")
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -438,22 +348,42 @@ class HandsFree:
 
     def _state(self, status: str) -> None:
         if status not in ("unrecognized", "nothing_to_restore"):
+            if self.status == status:
+                return
             self.status = status
+            self.phase = ""
         self.notify(status)
 
     def _listen(self) -> None:
         try:
-            import webrtcvad
-
             model = OfflineVoice(self.root, self.config.speaker_only, self.config.speaker_threshold)
-            vad = webrtcvad.Vad(2)
-            self.consume(model, lambda data: vad.is_speech(data, RATE), microphone(self.stop_event))
+            for attempt in range(3):
+                try:
+                    self.consume(model, make_vad(self.root), microphone(self.stop_event))
+                    break
+                except MicrophoneLost:
+                    if attempt == 2:
+                        raise
+                    self._state("starting")
+                    if self.stop_event.wait(0.5):
+                        break
+                finally:
+                    self.capturing = False
+                    model.release()
+                    if self.feed_manual:
+                        self.feed_manual(b"", True)
         except Exception as exc:
             log.exception("Hey Dex unavailable")
             self.error = str(exc)
             self._state("error")
         else:
             self._state("paused")
+
+    def _phase(self, phase: str) -> None:
+        # Status stays "listening" so cancel and the tray work throughout a turn.
+        if self.phase != phase and self.status == "listening":
+            self.phase = phase
+            self.notify(phase or "listening")
 
     def consume(
         self,
@@ -466,20 +396,17 @@ class HandsFree:
         wake_stream = model.wake_stream() if hasattr(model, "wake_stream") else None
         epoch = self.epoch
         ready = False
-        holding = False
         for chunk, gap in blocks:
             if self.stop_event.is_set():
                 break
             if not ready:
+                self.capturing = True
                 self._state("armed")
                 ready = True
+            if self.feed_manual:
+                self.feed_manual(chunk, gap)
+            self.valid_until = time.monotonic() + 5
             if gap or epoch != self.epoch or self.busy():
-                if not holding:
-                    holding = True
-                    log.info(
-                        "listener paused (gap=%s busy=%s epoch=%s)",
-                        gap, self.busy(), epoch != self.epoch,
-                    )  # fmt: skip
                 epoch = self.epoch
                 session.sleep()
                 if wake_stream is not None:
@@ -489,46 +416,79 @@ class HandsFree:
                     segments.dropping = True
                 model.release()
                 continue
-            if holding:
-                holding = False
-                log.info("listener resumed")
-            if not segments.frames:
-                session.expire()
-                if not session.awake:
-                    model.release()
             for offset in range(0, len(chunk), FRAME_BYTES):
+                if self.stop_event.is_set() or epoch != self.epoch:
+                    break
+                if not segments.frames:
+                    session.expire()
+                    if not session.awake and getattr(model, "asr", None) is not None:
+                        model.release()
                 frame = chunk[offset : offset + FRAME_BYTES]
                 speech = is_speech(frame)
-                # Feed the keyword spotter the same audio the segment keeps, including
-                # pre-roll and trailing silence: gating on VAD frames alone loses the
-                # soft start of "Hey Dex" and the spotter never matches.
                 starting = speech and not segments.frames and not segments.dropping
-                in_segment = starting or bool(segments.frames)
+                active = starting or bool(segments.frames)
+                # The keyword detector and transcriber must see the same pre-roll.
                 if starting and wake_stream is not None and not session.awake:
                     preroll = b"".join(segments.preroll)
                     if preroll and wake_stream.feed(preroll):
                         session.wake()
                 pcm = segments.feed(frame, speech)
-                if (
-                    wake_stream is not None
-                    and in_segment
-                    and not session.awake
-                    and not segments.dropping
-                    and wake_stream.feed(frame)
-                ):
+                if not active:
+                    continue
+                if segments.dropping or (not segments.frames and pcm is None):
+                    # A too-short burst or overrun previously leaked keyword history
+                    # and a provisional listening cue into the next sentence.
+                    if wake_stream is not None:
+                        wake_stream.reset()
+                    if session.provisional or segments.dropping:
+                        session.sleep()
+                    continue
+                if wake_stream is not None and not session.awake and wake_stream.feed(frame):
                     session.wake()
                 if pcm is None:
                     continue
+                last_token_s = None
                 if wake_stream is not None:
+                    if not session.awake and hasattr(wake_stream, "finish"):
+                        if wake_stream.finish():
+                            session.wake()
+                        else:
+                            wake_stream.reset()
+                            continue
+                    last_token_s = getattr(wake_stream, "last_token_s", None)
                     wake_stream.reset()
-                command = model.recognize(pcm, session.awake)
-                if command is None:
-                    log.info(
-                        "segment %.1fs ignored: %s",
-                        len(pcm) / (RATE * 2),
-                        getattr(model, "diagnostic", "") or "no wake phrase",
+                self.valid_until = time.monotonic() + 30
+                if session.awake and isinstance(model, OfflineVoice):
+                    if self.config.speaker_only and session.provisional:
+                        self._phase("checking")
+                    elif not session.provisional or len(pcm) > 4 * RATE:
+                        self._phase("processing")
+                    command = model.recognize(
+                        pcm,
+                        not session.provisional,
+                        keyword=session.provisional,
+                        last_token_s=last_token_s,
                     )
+                else:
+                    command = model.recognize(pcm, session.awake)
                 if self.stop_event.is_set() or self.busy() or epoch != self.epoch:
+                    session.sleep()
                     break
-                if command is not None:
+                if command is None:
+                    reason = getattr(model, "diagnostic", "")
+                    log.info("segment %.1fs ignored: %s", len(pcm) / (RATE * 2), reason)
+                    rejected_wake = session.provisional
+                    if rejected_wake:
+                        session.sleep()
+                    if reason.startswith(("Speaker match", "Too little clear")):
+                        self.notify("speaker_rejected")
+                    elif rejected_wake:
+                        self.notify("wake_rejected")
+                else:
+                    # An address verified by Whisper can safely outlive a misheard
+                    # command. Bare words still cannot launch an app or search.
+                    if session.provisional and isinstance(model, OfflineVoice):
+                        session.accept("")
                     session.accept(command)
+                self._phase("")
+                self.valid_until = time.monotonic() + 5
