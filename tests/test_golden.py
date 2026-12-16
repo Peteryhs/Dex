@@ -8,7 +8,7 @@ import pytest
 from dex.config import Config
 from dex.engine import DexEngine
 from dex.storage.db import Database
-from dex.types import AxNode, Plan, StepKind
+from dex.types import AxNode, Plan, Step, StepKind
 from tests.fakes import (
     FakeAgent,
     FakeAppAdapter,
@@ -403,3 +403,26 @@ async def test_site_from_previous_utterance_does_not_bias_open(make_rig: Any) ->
     assert rig.engine.session.last_host == "learn.uwaterloo.ca"
     step = rig.engine.plan("open spotify").steps[0]
     assert (step.kind, step.app) == (StepKind.APP_OPEN, "Spotify")
+
+
+async def test_contextual_page_target_does_not_fall_back_to_history(
+    make_rig: Any, config: Config
+) -> None:
+    config.browser.page_wait_s = 0.01
+    browser = FakeBrowser({"": [
+        AxNode("a", "Edit", "button", context="Budget"),
+        AxNode("b", "Edit", "button", context="Budget"),
+    ]})
+    rig: Rig = make_rig(browser)
+    result = await rig.engine._page_goto(Step(StepKind.PAGE_GOTO, query="Edit next to Budget"))
+    assert not result.ok
+    assert browser.non_snapshot_calls() == []
+
+
+async def test_contextual_page_target_clicks_unique_control(make_rig: Any, config: Config) -> None:
+    config.browser.page_wait_s = 0.02
+    browser = FakeBrowser({"": [AxNode("a", "Edit", "button", context="Budget")]})
+    rig: Rig = make_rig(browser)
+    result = await rig.engine._page_goto(Step(StepKind.PAGE_GOTO, query="Edit next to Budget"))
+    assert result.ok
+    assert browser.non_snapshot_calls() == [("click", None, "a")]

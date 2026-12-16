@@ -43,6 +43,13 @@ def describe(step: Step) -> str:
     if k is StepKind.REC_CANCEL:
         return "cancel recording"
     if k is StepKind.URL_OPEN:
+        if step.github_repo or step.github_project:
+            project = step.github_repo or step.github_project
+            target = step.github_target.removeprefix("file:")
+            suffix = f" › {target}" if target else ""
+            return f"open GitHub › {project}{suffix}"
+        if step.web_links:
+            return "open " + " › ".join([url_text(step.url), *step.web_links])
         if step.query:
             return f'search the web for "{step.query}"'
         ctx = f" [{step.context}]" if step.context else ""
@@ -88,7 +95,7 @@ def describe(step: Step) -> str:
             return "lock the screen"
         if step.action == "storage":
             return "check storage" + (f" on {step.name}:" if step.name else "")
-        if step.action in ("battery", "memory", "cpu", "uptime", "system_status"):
+        if step.action in ("battery", "memory", "cpu", "uptime", "system_status", "time", "date"):
             label = "CPU" if step.action == "cpu" else step.action.replace("_", " ")
             return f"check {label}"
         if step.action in ("mute", "unmute"):
@@ -129,13 +136,18 @@ def preview_segments(preview: Preview) -> list[tuple[str, str]]:
     for err in preview.errors:
         segs.append((("  " if segs else "") + err, FAIL))
     if preview.needs_confirm and not preview.errors:
-        segs.append(("  \u00b7 Enter twice to search the web", INFO))
+        verb = "look up on GitHub" if any(
+            s.text.startswith("open GitHub ›") and s.tentative for s in preview.steps
+        ) else "search the web"
+        segs.append((f"  · Enter twice to {verb}", INFO))
     return segs
 
 
 def _describe(step: Step, detail: str) -> str:
     k = step.kind
     if k is StepKind.URL_OPEN:
+        if step.action == "navigate":
+            return "opened " + url_text(step.url, 100)
         host = urlsplit(step.url).hostname or step.url
         ctx = f" [{step.context}]" if step.context else ""
         return f"opened {host}{ctx}"
@@ -158,8 +170,13 @@ def _describe(step: Step, detail: str) -> str:
 
 def confirm_prompt(result: RunResult) -> str:
     for step in result.plan.steps:
+        if step.github_project and step.needs_confirm:
+            return f"Look up ‘{step.github_project}’ on public GitHub? Enter = yes, Esc = cancel"
         if step.kind is StepKind.URL_OPEN and step.needs_confirm:
             return f"Open web search for '{step.query or step.url}'? Enter = yes, Esc = cancel"
+    if result.plan.steps:
+        summary = short(" → ".join(describe(s) for s in result.plan.steps), 100)
+        return f"{summary}? Enter = yes, Esc = cancel"
     return "Confirm? Enter = yes, Esc = cancel"
 
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -19,12 +21,14 @@ from dex.adapters.base import (
     UiAdapter,
     WindowAction,
 )
+from dex.adapters.github_nav import resolve_github, resolve_project
 from dex.adapters.null import NullFiles, NullSystem, NullUi
 from dex.adapters.url_resolver import UrlResolver
 from dex.config import Config
 from dex.learning import Learner
 from dex.nlp import ax_ranker
 from dex.nlp.router import NOTHING_FOCUSED, Router, Session, active_from_step
+from dex.nlp.web_navigation import github_url
 from dex.storage.db import Database
 from dex.types import (
     AxNode,
@@ -59,6 +63,10 @@ UI_KINDS = {
     StepKind.PAGE_CLICK,
     StepKind.WINDOW,
 }
+
+
+class _AmbiguousClick(Exception):
+    """The user needs to specify which visible control to click."""
 
 
 def _host(url: str) -> str:
@@ -126,6 +134,8 @@ class DexEngine:
         self.resolver = UrlResolver(config, db, embedder)
         self.router = Router(config, db, apps, self.resolver, embedder, self.files)
         self.router.clock = lambda: self.learner.clock()
+        # Previews run on a worker. Router stores per-plan picks, origin and trace state.
+        self._plan_lock = threading.Lock()
         self.session = Session()
         self.poll_interval_s = POLL_INTERVAL_S
         self._last_context: tuple[str | None, str | None] = (None, None)
@@ -136,15 +146,17 @@ class DexEngine:
         origin: WindowRef | None = None,
         picks: dict[str, str] | None = None,
     ) -> Plan:
-        self.db.validate_cache()
-        return self.router.plan(utterance, self.session, origin, picks)
+        with self._plan_lock:
+            self.db.validate_cache()
+            return self.router.plan(utterance, self.session, origin, picks)
 
     def preview(self, utterance: str, origin: WindowRef | None = None) -> Preview:
         """Cheap, side-effect-free plan for the palette: no embedder, no DB writes, no log row,
         no app-index refresh. Weak-history queries return the best lexical candidate marked
         tentative."""
-        self.db.validate_cache()
-        plan = self.router.plan(utterance, self.session, origin, None, preview=True)
+        with self._plan_lock:
+            self.db.validate_cache()
+            plan = self.router.plan(utterance, self.session, origin, None, preview=True)
         out = Preview(
             steps=[preview_step(s) for s in plan.steps],
             errors=list(plan.errors),
@@ -165,6 +177,8 @@ class DexEngine:
         confirm: bool = False,
         origin: WindowRef | None = None,
         picks: dict[str, str] | None = None,
+        *,
+        handsfree: bool = False,
     ) -> RunResult:
         start = time.perf_counter()
         started = self.learner.clock()
@@ -183,6 +197,32 @@ class DexEngine:
             if not plan.errors:
                 plan.errors.append("empty command")
             result.ok = False
+        elif not dry_run and not confirm and any(s.github_project for s in plan.steps):
+            # Confirm public repository name searches before running any earlier clause.
+            result.needs_confirm = True
+        elif handsfree and any(
+            s.needs_confirm
+            or s.kind in {
+                StepKind.PROC_KILL,
+                StepKind.PROC_CLOSE,
+                StepKind.PROC_RESTART,
+                StepKind.AGENT_SEND,
+                StepKind.REC_START,
+            }
+            or (
+                s.kind in (StepKind.UI_CLICK, StepKind.PAGE_CLICK)
+                and re.search(
+                    r"\b(delete|remove|send|submit|buy|pay|publish|confirm)\b", s.query, re.I
+                )
+            )
+            or s.action in {"close", "lock"}
+            or s.workflow_id
+            or s.combo in {"enter", "ctrl+enter", "alt+f4", "ctrl+w", "delete", "shift+delete"}
+            for s in plan.steps
+        ):
+            # Ask before *any* step. Confirming a chain must not replay its prefix.
+            result.ok = False
+            result.needs_confirm = True
         elif dry_run:
             result.results = [
                 StepResult(True, "dry-run", "; ".join(s.warnings)) for s in plan.steps
@@ -288,6 +328,10 @@ class DexEngine:
                 StepKind.REC_CANCEL: self._rec_cancel,
             }[step.kind]
             res = await handler(step)
+        except _AmbiguousClick:
+            return StepResult(
+                False, "Several matches. Specify a position or nearby text.", ambiguous_click=True
+            )
         except Exception as exc:  # adapters are external; never crash the run loop
             return StepResult(False, f"{step.label()} failed: {exc}", warn)
         if warn:
@@ -316,8 +360,28 @@ class DexEngine:
     async def _url_open(self, step: Step) -> StepResult:
         if step.wf_error:
             return StepResult(False, step.wf_error)
-        res = await self.browser.open_url(step.url, step.context, step.container_id)
+        try:
+            if step.github_project:
+                slug = "-".join(step.github_project.split())
+                step.github_repo = await asyncio.to_thread(resolve_project, slug)
+                step.url = github_url(step.github_repo, step.github_target)
+            if step.github_repo and not step.url:
+                step.url = await asyncio.to_thread(
+                    resolve_github, step.github_repo, step.github_target
+                )
+            if step.web_links and not self.browser.connected:
+                return StepResult(False, "Connect the updated Dex extension to follow web links.")
+            res = await self.browser.open_url(step.url, step.context, step.container_id)
+            if res.ok and step.web_links:
+                if res.tab_id is None:
+                    return StepResult(False, "The browser didn't return a tab for this route.")
+                for label in step.web_links:
+                    step.url = await self.browser.follow_link(res.tab_id, step.url, label)
+                res.detail = f"opened {step.url}"
+        except ValueError as exc:
+            return StepResult(False, str(exc))
         if res.ok:
+            step.tentative = False
             self.session.last_tab_id = res.tab_id
             self.session.last_host = res.host or _host(step.url)
             self._last_context = (step.context, step.container_id)
@@ -326,12 +390,16 @@ class DexEngine:
         return StepResult(res.ok, res.detail or f"opened {step.url}", res.warning)
 
     async def _wait_for_node(
-        self, query: str, timeout: float | None = None
+        self, query: str, timeout: float | None = None, *, direct_click: bool = False
     ) -> ax_ranker.Ranked | None:
-        async def snap() -> list[AxNode]:
-            return await self.browser.snapshot(self.session.last_tab_id)
+        context = ax_ranker.is_contextual(query)
 
-        return await self._settled(snap, query, timeout or self.config.browser.page_wait_s)
+        async def snap() -> list[AxNode]:
+            return await self.browser.snapshot(self.session.last_tab_id, context=context)
+
+        return await self._settled(
+            snap, query, timeout or self.config.browser.page_wait_s, direct_click=direct_click
+        )
 
     async def _settled(
         self,
@@ -339,11 +407,24 @@ class DexEngine:
         query: str,
         timeout: float,
         min_coverage: float = 0.0,
+        *,
+        direct_click: bool = False,
     ) -> ax_ranker.Ranked | None:
         deadline = time.monotonic() + timeout
         last: ax_ranker.Ranked | None = None
+        previous: list[AxNode] | None = None
         while True:
             nodes = await snapshot()
+            # A stable snapshot also has a stable ranking. Do not repeat neural inference
+            # on the same controls every 250 ms while waiting for a new one to appear.
+            if previous == nodes:
+                if last is not None or time.monotonic() >= deadline:
+                    return last
+                await asyncio.sleep(self.poll_interval_s)
+                continue
+            previous = list(nodes)
+            if direct_click and ax_ranker.ambiguous_click(query, nodes):
+                raise _AmbiguousClick
             hit = next(
                 (
                     r
@@ -352,12 +433,22 @@ class DexEngine:
                 ),
                 None,
             )
-            if hit is not None and last is not None and hit.node.name == last.node.name:
+            # A fuzzy match may also point at a label repeated in several rows.
+            if (
+                direct_click and hit is not None and not ax_ranker.is_contextual(query)
+                and not ax_ranker.is_reference(query)
+                and any(
+                    n is not hit.node and n.in_viewport
+                    and n.name.casefold() == hit.node.name.casefold()
+                    for n in nodes
+                )
+            ):
+                raise _AmbiguousClick
+            if hit is not None and last is not None and hit.node == last.node:
                 return hit
-            if hit is not None:
-                last = hit
+            last = hit
             if time.monotonic() >= deadline:
-                return hit or last
+                return hit
             await asyncio.sleep(self.poll_interval_s)
 
     async def _page_goto(self, step: Step) -> StepResult:
@@ -373,6 +464,10 @@ class DexEngine:
                 warning = f"no link matching '{step.query}' on the page; "
         else:
             warning = "browser extension not connected; "
+        if ax_ranker.is_contextual(step.query):
+            return StepResult(
+                False, f"couldn't find a unique match for '{step.query}'", warning.rstrip("; ")
+            )
         cands = [c for c in self.resolver.resolve(step.query, step.fallback_host) if not c.novel]
         if not cands:
             return StepResult(False, f"couldn't find '{step.query}'", warning.rstrip("; "))
@@ -440,6 +535,9 @@ class DexEngine:
 
     async def _system(self, step: Step) -> StepResult:
         sysa = self.system
+        if step.action in ("time", "date"):
+            fmt = "%H:%M" if step.action == "time" else "%A, %B %d, %Y"
+            return StepResult(True, time.strftime(fmt))
         if step.action in (
             "lock", "mute_toggle", "volume_get", "brightness_get", "battery",
             "memory", "cpu", "uptime", "system_status",
@@ -456,7 +554,7 @@ class DexEngine:
             res = await asyncio.to_thread(sysa.media, key)
         else:
             return StepResult(False, f"unknown system action {step.action}")
-        return StepResult(res.ok, res.detail or step.label())
+        return StepResult(res.ok, res.detail or step.label(), previous_level=res.previous_level)
 
     async def _file_open(self, step: Step) -> StepResult:
         res = await asyncio.to_thread(self.files.open, step.path)
@@ -469,7 +567,11 @@ class DexEngine:
     # ---- in-app input
     def _initial_surface(self) -> _Surface:
         if self._origin is not None:
-            return _Surface(win=self._origin, browser=self._is_browser_window(self._origin))
+            browser = self._is_browser_window(self._origin)
+            if browser:
+                # The user may have switched tabs since the previous command.
+                self.session.last_tab_id = None
+            return _Surface(win=self._origin, browser=browser)
         if self.session.last_host:
             return _Surface(browser=True)
         return _Surface()
@@ -579,11 +681,16 @@ class DexEngine:
             step.kind is StepKind.PAGE_CLICK or surface.browser
         )
         if page_first:
-            hit = await self._wait_for_node(step.query)
+            if not self.config.input.enabled:
+                return StepResult(False, "in-app input is disabled in dex.toml")
+            hit = await self._wait_for_node(step.query, direct_click=True)
             if hit is not None:
                 clicked = await self.browser.click(self.session.last_tab_id, hit.node.id)
                 if clicked:
                     return StepResult(True, f"clicked '{hit.node.name}'")
+                return StepResult(False, f"couldn't click '{hit.node.name}' (it changed)")
+            if ax_ranker.is_reference(step.query) or ax_ranker.is_contextual(step.query):
+                return StepResult(False, f"no unique page element matching '{step.query}'")
         win, err = await self._ready_surface(step)
         if win is None:
             if page_first or step.kind is StepKind.PAGE_CLICK:
@@ -593,7 +700,9 @@ class DexEngine:
         async def snap() -> list[AxNode]:
             return await asyncio.to_thread(self.ui.snapshot, win)
 
-        ui_hit = await self._settled(snap, step.query, self.config.input.click_wait_s)
+        ui_hit = await self._settled(
+            snap, step.query, self.config.input.click_wait_s, direct_click=True
+        )
         if ui_hit is None:
             return StepResult(False, f"no element matching '{step.query}' in {win.title}")
         ok = await asyncio.to_thread(self.ui.click, win, ui_hit.node.id)

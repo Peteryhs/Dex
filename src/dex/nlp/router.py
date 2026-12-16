@@ -16,6 +16,7 @@ from dex.files import DIR_KIND, query_tokens
 from dex.keys import spoken_to_combo
 from dex.labels import alt_app, alt_file, alt_url
 from dex.nlp.ax_ranker import tokens
+from dex.nlp.ellipsis import open_targets
 from dex.nlp.files_nl import FileRequest, folder_lookup, parse_file_request
 from dex.nlp.grammar import (
     ORIGIN_WORDS,
@@ -28,6 +29,7 @@ from dex.nlp.grammar import (
 )
 from dex.nlp.itn import normalize
 from dex.nlp.splitter import split
+from dex.nlp.web_navigation import navigation
 from dex.storage.db import Database
 from dex.types import Alternative, Intent, Plan, Step, StepKind, UrlCandidate, WindowRef
 from dex.workflows.compile import fill_template
@@ -105,7 +107,8 @@ def active_from_step(step: Step, previous: ActiveTarget | None) -> ActiveTarget 
     if k in (StepKind.APP_OPEN, StepKind.APP_FOCUS):
         return ActiveTarget("app", step.app or step.name)
     if k is StepKind.URL_OPEN:
-        return ActiveTarget("site", step.url)
+        url = step.url or (f"https://github.com/{step.github_repo}" if step.github_repo else "")
+        return ActiveTarget("site", url)
     if k in (StepKind.AGENT_OPEN, StepKind.AGENT_FOCUS, StepKind.AGENT_SEND):
         return ActiveTarget("agent", step.agent)
     if k in (StepKind.PROC_KILL, StepKind.PROC_CLOSE, StepKind.PROC_RESTART):
@@ -166,12 +169,42 @@ class Router:
         active = session.active_target
         in_span, span_host = False, ""
         surface_known = origin is not None or active is not None or bool(session.last_host)
+        expanded: list[tuple[str, Step | None]] = []
         for clause in clauses:
-            parsed = parse_clause(
-                clause, agent_aliases, None if preview else self.embedder, self._key_aliases
-            )
+            expanded.extend(self._expand_open_list(clause))
+        for clause, exact_step in expanded:
             self._detail = {}
-            steps, error = self._plan_clause(parsed, active, in_span, span_host, surface_known)
+            if exact_step is None:
+                active_url = active.name if active and active.kind == "site" else ""
+                try:
+                    exact_step = navigation(clause, self.resolver, active_url, in_span)
+                except ValueError as exc:
+                    plan.errors.append(str(exc))
+                    break
+                if exact_step is not None:
+                    exact_step.action = "navigate"
+                    if exact_step.context:
+                        ctx = self._open_step(exact_step.url, exact_step.context)
+                        exact_step.container_id = ctx.container_id
+                        exact_step.warnings.extend(ctx.warnings)
+                    self._detail = {
+                        "rule": "github" if exact_step.github_repo or exact_step.github_project
+                        else "site-link",
+                        "url": exact_step.url, "links": exact_step.web_links,
+                        "repository": exact_step.github_repo or exact_step.github_project,
+                        "destination": exact_step.github_target,
+                    }
+            parsed = (
+                Parsed(Intent.OPEN, target=clause, raw=clause)
+                if exact_step is not None else
+                parse_clause(
+                    clause, agent_aliases, None if preview else self.embedder, self._key_aliases
+                )
+            )
+            if exact_step is not None:
+                steps, error = [exact_step], ""
+            else:
+                steps, error = self._plan_clause(parsed, active, in_span, span_host, surface_known)
             plan.trace.append(self._trace_entry(clause, parsed, steps, error))
             if error:
                 plan.errors.append(error)
@@ -183,6 +216,36 @@ class Router:
             in_span, span_host = self._span_after(parsed, steps, in_span, span_host)
         plan.steps = self._collapse(plan.steps)
         return plan
+
+    def _expand_open_list(self, clause: str) -> list[tuple[str, Step | None]]:
+        original: list[tuple[str, Step | None]] = [(clause, None)]
+        parsed = open_targets(clause)
+        if parsed is None:
+            return original
+        verb, targets = parsed
+        pool = self._app_pool()
+
+        def exact(target: str) -> Step | None:
+            key = _norm(target)
+            hits = self._alias_hits(key)
+            if "app" in hits:
+                return Step(StepKind.APP_OPEN, app=hits["app"], name=hits["app"])
+            if "site" in hits and self.config.sites[hits["site"]].url:
+                site = self.config.sites[hits["site"]]
+                return self._open_step(site.url, site.context or None)
+            if key in pool:
+                return Step(StepKind.APP_OPEN, app=pool[key], name=pool[key])
+            url = literal_url(target)
+            return Step(StepKind.URL_OPEN, url=url) if url else None
+
+        # An existing full name takes precedence over interpreting it as a list.
+        full = re.sub(r"^both\s+", "", clause[len(verb) :].strip(), flags=re.I)
+        if exact(full) is not None:
+            return original
+        steps = [exact(target) for target in targets]
+        if any(step is None for step in steps):
+            return original
+        return [(f"{verb} {target}", step) for target, step in zip(targets, steps, strict=True)]
 
     _DEFAULT_RULES = {
         Intent.SYSTEM: "system",
@@ -242,6 +305,18 @@ class Router:
         out: list[Step] = []
         for i, step in enumerate(steps):
             nxt = steps[i + 1] if i + 1 < len(steps) else None
+            if (
+                step.github_repo
+                and not step.github_target
+                and nxt is not None
+                and nxt.github_repo == step.github_repo
+                and nxt.github_target
+            ):
+                # A single repository request can be refined later in the sentence.
+                if step.context and not nxt.context:
+                    nxt.context, nxt.container_id = step.context, step.container_id
+                nxt.warnings.extend(step.warnings)
+                continue
             if (
                 step.kind is StepKind.APP_OPEN
                 and self._is_browser_app(step.app)
@@ -422,7 +497,7 @@ class Router:
             return Step(StepKind.APP_FOCUS, app=hits["app"], name=hits["app"])
         if "agent" in hits:
             return Step(StepKind.AGENT_FOCUS, agent=hits["agent"])
-        for name in self.apps.running_names():
+        for name in self._running_names():
             if _norm(name) == key:
                 return Step(StepKind.APP_FOCUS, app=name, name=name)
         return None
@@ -432,6 +507,19 @@ class Router:
     ) -> tuple[list[Step], str]:
         name = ""
         target = p.target
+        if p.action == "side_by_side":
+            if not self.config.input.enabled:
+                return [], "in-app input is disabled in dex.toml"
+            # Resolve the entire pair before launching either app. No fuzzy replacements,
+            # implicit sites or arbitrary repetition. _track_app binds each snap to its window.
+            pair = self._expand_open_list(f"open {target}")
+            apps = [step for _, step in pair if step and step.kind == StepKind.APP_OPEN]
+            if len(pair) != 2 or len(apps) != 2 or apps[0].app.casefold() == apps[1].app.casefold():
+                return [], "name two distinct apps to arrange side by side"
+            return [
+                apps[0], Step(StepKind.WINDOW, action="snap_left"),
+                apps[1], Step(StepKind.WINDOW, action="snap_right"),
+            ], ""
         if target:
             res = self._resolve(target, Intent.FOCUS, False, allow_history=False)
             if res is None or res.kind == "site":
@@ -704,12 +792,17 @@ class Router:
                 hits.setdefault("agent", name)
         return hits
 
+    def _running_names(self) -> list[str]:
+        running = getattr(self.apps, "preview_running_names", None) if self._preview else None
+        names: list[str] = (running or self.apps.running_names)()
+        return names
+
     def _app_pool(self) -> dict[str, str]:
         pool: dict[str, str] = {}
         lister = getattr(self.apps, "cached_apps", None) if self._preview else None
         for info in (lister or self.apps.list_apps)():
             pool[_norm(info.name)] = info.name
-        for name in self.apps.running_names():
+        for name in self._running_names():
             pool.setdefault(_norm(name), name)
         return pool
 
@@ -809,7 +902,7 @@ class Router:
                 return app_res
         else:
             if app_score >= APP_STRONG:
-                running = {_norm(n) for n in self.apps.running_names()}
+                running = {_norm(n) for n in self._running_names()}
                 strong_site = (
                     site is not None and site.source in STRONG_SOURCES and site.score >= STRONG_SITE
                 )
@@ -830,13 +923,17 @@ class Router:
         q = _norm(target)
         pool = self._app_pool()
         app_name, app_score = "", 0.0
+        query_tokens = set(q.split())
+        alternatives: list[str] = []
         for key, display in pool.items():
             score = float(fuzz.WRatio(q, key)) if key else 0.0
-            if key and q and set(q.split()) <= set(key.split()):
+            if score >= 80:
+                alternatives.append(display)
+            if key and q and query_tokens.issubset(key.split()):
                 score = max(score, APP_TOKEN_MATCH)
             if score > app_score:
                 app_name, app_score = display, score
-        app_alts = [d for k, d in pool.items() if d != app_name and fuzz.WRatio(q, k) >= 80]
+        app_alts = [d for d in alternatives if d != app_name]
         cands = self.resolver.resolve(target, allow_history=allow_history, preview=self._preview)
         return app_name, app_score, app_alts[:MAX_ALTERNATIVES], cands
 

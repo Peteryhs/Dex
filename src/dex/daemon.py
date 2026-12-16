@@ -22,6 +22,7 @@ from dex.adapters.system_win import make_system_adapter
 from dex.adapters.ui_win import make_ui_adapter
 from dex.config import Config, platform_config_path
 from dex.engine import DexEngine
+from dex.handsfree import HandsFree
 from dex.logsetup import asyncio_exception_handler, log_path
 from dex.nlp.embeddings import load_embedder
 from dex.storage import zen_discovery
@@ -142,9 +143,11 @@ class Daemon:
         )
         self.hotkeys: HotkeyListener | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
+        self._closing = False
         self._stop: asyncio.Event | None = None
         self._run_lock: asyncio.Lock | None = None
         self._sync_lock = threading.Lock()
+        self._next_sync_probe = 0.0
         self.started_at = time.time()
         self.voice = VoiceSession(
             self.hex,
@@ -153,6 +156,13 @@ class Daemon:
             key_is_down,
             on_state=self._on_voice_state,
             on_result=self._on_voice_result,
+        )
+        self.wake = HandsFree(
+            config.data_dir / "voice",
+            config.voice,
+            self._handsfree_run,
+            self._on_wake_state,
+            self._wake_busy,
         )
         self.bridge.on_connection = self._on_extension_state
 
@@ -170,6 +180,11 @@ class Daemon:
             "history_rows": self.db.history_count(),
             "last_sync": self.db.get_meta("last_sync"),
             "uptime_s": round(time.time() - self.started_at, 1),
+            "wake": {
+                "state": self.wake.status,
+                "error": self.wake.error,
+                "speaker_only": self.config.voice.speaker_only,
+            },
             "hotkeys": {
                 "backend": self.hotkeys.backend if self.hotkeys else "none",
                 "registered": self.hotkeys.registered if self.hotkeys else {},
@@ -316,29 +331,43 @@ class Daemon:
             self._origin = win
 
     def _hide_palette_for_input(self) -> None:
-        if self.palette is not None:
+        if self.palette is not None and self.palette.shown:
             pal = self.palette
             pal.post(pal.hide_for_input)
 
     # ---- sync
     def kick_sync(self, force: bool = False) -> None:
-        if not force and not zen_discovery.is_stale(self.db, self.config):
-            return
         if not self._sync_lock.acquire(blocking=False):
+            return
+        now = time.monotonic()
+        if not force and now < self._next_sync_probe:
+            self._sync_lock.release()
             return
 
         def work() -> None:
             try:
-                zen_discovery.sync(self.db, self.config)
+                cooldown = max(0.0, self.config.history.min_sync_interval_s)
+                # Bound probes even on machines with no browser profile. An explicit
+                # sync always bypasses this short debounce.
+                self._next_sync_probe = now + min(10.0, cooldown)
+                if force or zen_discovery.is_stale(self.db, self.config):
+                    if zen_discovery.sync(self.db, self.config):
+                        self._next_sync_probe = now + cooldown
             except Exception:
                 log.exception("history sync failed")
             finally:
                 self._sync_lock.release()
 
-        threading.Thread(target=work, name="dex-sync", daemon=True).start()
+        try:
+            threading.Thread(target=work, name="dex-sync", daemon=True).start()
+        except Exception:
+            self._sync_lock.release()
+            raise
 
     # ---- lifecycle
     def request_stop(self) -> None:
+        self._closing = True
+        self.wake.stop()
         if self.loop is not None and self._stop is not None and not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self._stop.set)
         if self.palette is not None:
@@ -359,11 +388,17 @@ class Daemon:
         if started:
             started.set()
         self.kick_sync()
+        if self.config.voice.wake_enabled and not self._closing:
+            self.wake.start()
         log.info("dex daemon %s listening on 127.0.0.1:%s", version_string(), self.bridge.port)
         try:
             await self._stop.wait()
         finally:
+            self._closing = True
+            self.wake.stop()
             await self.bridge.stop()
+            if self.wake.thread:
+                await asyncio.to_thread(self.wake.thread.join, 1.5)
 
     def run(self) -> int:
         if self.ui:
@@ -481,6 +516,10 @@ class Daemon:
 
     def _on_palette_hotkey(self) -> None:
         assert self.palette is not None
+        was_awake = self.wake.status == "listening"
+        self.wake.interrupt()
+        if was_awake:
+            return
         if self.voice.listening:
             self.voice.cancel()  # the palette hotkey while listening cancels the dictation
             return
@@ -488,6 +527,7 @@ class Daemon:
         self.palette.post(self._toggle_palette)
 
     def _on_voice_hotkey(self) -> None:
+        self.wake.interrupt()
         if self.voice.state == IDLE:
             self.capture_origin()  # before anything can take the focus
         self.voice.press()
@@ -610,6 +650,64 @@ class Daemon:
     def _palette_cancel_listen(self) -> None:
         self.voice.cancel()
 
+    # ---- opt-in offline listener
+    def _wake_busy(self) -> bool:
+        return (
+            self.voice.state != IDLE
+            or self.recorder.active
+            or bool(self.palette and self.palette.shown)
+        )
+
+    def _on_wake_state(self, state: str) -> None:
+        pal, badge = self.palette, self.badge
+        if self._closing or pal is None or badge is None:
+            return
+
+        def update() -> None:
+            if state == "nothing_to_restore":
+                badge.flash("No recent volume or brightness change to undo", "warn", 2000)
+            elif state == "unrecognized":
+                badge.flash("Try a command like “open browser”", "warn", 1600)
+            else:
+                badge.set_awake(state == "listening")
+            if state == "error":
+                badge.flash(f"Hey Dex unavailable · {self.wake.error}", "fail", 5000)
+            if self.tray:
+                self.tray.refresh()
+
+        pal.post(update)
+
+    def _handsfree_run(self, text: str) -> RunResult | None:
+        """Wait for the previous action before resolving the next foreground window."""
+        loop, pal, epoch = self.loop, self.palette, self.wake.epoch
+        if loop is None or loop.is_closed():
+            return None
+
+        async def execute() -> RunResult | None:
+            assert self._run_lock is not None
+            async with self._run_lock:
+                if self._wake_busy() or self.wake.stop_event.is_set() or self.wake.epoch != epoch:
+                    return None
+                self.capture_origin()
+                result = await self.engine.run(text, origin=self._origin, handsfree=True)
+            self.kick_sync()
+            return result
+
+        try:
+            result = asyncio.run_coroutine_threadsafe(execute(), loop).result()
+        except Exception:
+            log.exception("Hey Dex command failed")
+            if pal is not None and self.badge is not None:
+                pal.post(lambda: self.badge.flash("Command failed", "fail", 2000))
+            return None
+        if result is not None and pal is not None and not self.wake.stop_event.is_set():
+            if result.needs_confirm or result.needs_choice or result.ok:
+                pal.post(lambda: self._voice_finished(text, result))
+            elif self.badge is not None:
+                summary = "  ".join(t for t, _ in format_result(result)) or "Try again"
+                pal.post(lambda: self.badge.flash(summary, "warn", 2400))
+        return result
+
     # ---- voice (hold-to-talk; no palette while listening, so the origin keeps the focus)
     def _voice_vk(self) -> int | None:
         if sys.platform != "win32":
@@ -731,7 +829,8 @@ class Daemon:
             extension_connected=self.bridge.connected,
             listening=self.voice.listening,
             recording=self.recorder.active,
-            startup_enabled=install_win.startup_enabled() if sys.platform == "win32" else False,
+            startup_enabled=install_win.startup_enabled(),
+            wake=self.wake.status,
             palette_hotkey=format_combo(hotkey),
         )
 
@@ -746,9 +845,12 @@ class Daemon:
             else:
                 self._show_palette()
         elif command == "toggle_listening":
-            if self.voice.state == IDLE:
-                self.capture_origin()
-            self.voice.press()
+            self._on_voice_hotkey()
+        elif command == "toggle_wake" and self.config.voice.wake_enabled:
+            if self.wake.status in ("paused", "error"):
+                self.wake.start()
+            else:
+                self.wake.stop()
         elif command == "record_workflow" and pal is not None:
             self.capture_origin()
             self._plain_show()

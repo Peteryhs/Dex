@@ -234,10 +234,11 @@ class Database:
 
     def validate_cache(self) -> None:
         """Drop cached small tables if another process synced since we last looked."""
-        stamp = self._stamp_now()
-        if stamp != self._stamp:
-            self._stamp = stamp
-            self._invalidate()
+        with self._lock:
+            stamp = self._stamp_now()
+            if stamp != self._stamp:
+                self._stamp = stamp
+                self._invalidate()
 
     def _cached(self, key: str, load: Any) -> Any:
         if key not in self._cache:
@@ -357,6 +358,29 @@ class Database:
         if len(rows) > limit:
             rows = self._all(f"{base} ORDER BY bm25(history_fts) LIMIT ?", (*args, limit))
         return [self._hist(r) for r in rows]
+
+    def history_labels(self, limit: int) -> dict[int, str]:
+        """Cache only searchable text and IDs, not thousands of complete history rows."""
+        with self._lock:
+            def load() -> dict[int, str]:
+                rows = self.conn.execute(
+                    "SELECT id,title,CASE WHEN title='' THEN url END FROM history "
+                    "ORDER BY frecency DESC LIMIT ?", (limit,)
+                )
+                return {row[0]: row[1] or url_words(row[2]) for row in rows}
+
+            labels: dict[int, str] = self._cached(f"labels:{limit}", load)
+            return labels
+
+    def history_matches(self, ids: list[int], generation: int) -> list[HistoryRow]:
+        """Never resolve IDs against a different sync than the one we scored."""
+        with self._lock:
+            if not ids or self.generation != generation:
+                return []
+            marks = ",".join("?" * len(ids))
+            rows = self._all(f"SELECT * FROM history WHERE id IN ({marks})", ids)
+            found = {r["id"]: self._hist(r) for r in rows}
+            return [found[i] for i in ids if i in found]
 
     def history_top(self, limit: int = 5000) -> list[HistoryRow]:
         rows = self._all("SELECT * FROM history ORDER BY frecency DESC LIMIT ?", (limit,))

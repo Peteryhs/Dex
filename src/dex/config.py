@@ -67,6 +67,7 @@ class SiteConfig:
     url: str = ""
     aliases: list[str] = field(default_factory=list)
     context: str | None = None
+    links: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -120,6 +121,11 @@ class VoiceConfig:
     max_s: float = 45
     submit_hex_paste: bool = True
     auto_start_hex: bool = True
+    wake_enabled: bool = False
+    continuous: bool = True
+    follow_up_s: float = 12
+    speaker_only: bool = False
+    speaker_threshold: float = 0.55
 
 
 @dataclass
@@ -284,11 +290,18 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
             browser=bool(raw.get("browser", base.browser)),
         )
     for name, raw in data.get("sites", {}).items():
+        links = raw.get("links", {})
+        if not isinstance(links, dict) or any(
+            not key.strip() or not isinstance(url, str) or not url.strip()
+            for key, url in links.items()
+        ):
+            raise ValueError(f"[sites.{name}.links] needs named URL strings")
         cfg.sites[name] = SiteConfig(
             name=name,
             url=str(raw.get("url", "")),
             aliases=_str_list(raw.get("aliases"), [name]),
             context=raw.get("context"),
+            links=dict(links),
         )
     for name, raw in data.get("agents", {}).items():
         base_agent = cfg.agents.get(name) or AgentConfig(name=name, aliases=[name])
@@ -304,7 +317,15 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
         )
     _overlay(cfg.input, data.get("input", {}))
     _overlay(cfg.learning, data.get("learning", {}))
-    _overlay(cfg.voice, data.get("voice", {}))
+    voice = data.get("voice", {})
+    for field_name in ("wake_enabled", "continuous", "speaker_only"):
+        if field_name in voice and not isinstance(voice[field_name], bool):
+            raise ValueError(f"[voice] {field_name} must be true or false")
+    _overlay(cfg.voice, voice)
+    if not 1 <= cfg.voice.follow_up_s <= 120:
+        raise ValueError("[voice] follow_up_s must be between 1 and 120")
+    if not 0 < cfg.voice.speaker_threshold <= 1:
+        raise ValueError("[voice] speaker_threshold must be in (0, 1]")
     for phrase, combo in data.get("keys", {}).items():
         try:
             cfg.keys[" ".join(str(phrase).lower().split())] = normalize_combo(str(combo))

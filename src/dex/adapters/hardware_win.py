@@ -16,9 +16,11 @@ def _audio(
     if device is None:
         return ProcResult(False, "no default playback device")
     endpoint = device.EndpointVolume
+    before = None
     if level is not None or delta:
+        before = round(endpoint.GetMasterVolumeLevelScalar() * 100)
         if level is None:
-            level = round(endpoint.GetMasterVolumeLevelScalar() * 100) + delta
+            level = before + delta
         endpoint.SetMasterVolumeLevelScalar(max(0, min(level, 100)) / 100, None)
     if toggle:
         muted = not endpoint.GetMute()
@@ -26,7 +28,7 @@ def _audio(
         endpoint.SetMute(muted, None)
     percent = round(endpoint.GetMasterVolumeLevelScalar() * 100)
     state = "muted" if endpoint.GetMute() else "unmuted"
-    return ProcResult(True, f"volume {percent}% ({state})")
+    return ProcResult(True, f"volume {percent}% ({state})", previous_level=before)
 
 
 def audio(
@@ -57,6 +59,7 @@ function Read-Panel {
     return $panels[0]
 }
 $panel = Read-Panel
+$before = [int]$panel.CurrentBrightness
 if ($null -ne $target -or $delta -ne 0) {
     if ($null -eq $target) { $target = [int]$panel.CurrentBrightness + $delta }
     $target = [Math]::Max(0, [Math]::Min(100, $target))
@@ -74,6 +77,7 @@ if ($null -ne $target -or $delta -ne 0) {
         throw 'Display rejected brightness change'
     }
     $panel = Read-Panel
+    $before
 }
 $panel.CurrentBrightness
 """
@@ -101,9 +105,11 @@ def brightness(*, level: int | None = None, delta: int = 0) -> ProcResult:
             creationflags=0x08000000,
         )
         if result.returncode == 0:
-            value = int(result.stdout.strip())
-            if 0 <= value <= 100:
-                return ProcResult(True, f"brightness {value}%")
+            # Both readings come from the same PowerShell call.
+            values = [int(line) for line in result.stdout.split()]
+            if len(values) in (1, 2) and all(0 <= n <= 100 for n in values):
+                before = values[0] if len(values) == 2 else None
+                return ProcResult(True, f"brightness {values[-1]}%", previous_level=before)
     except subprocess.TimeoutExpired:
         return ProcResult(False, "display took too long to respond")
     except (OSError, ValueError):

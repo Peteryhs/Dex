@@ -101,4 +101,44 @@ def test_recording_text_survives_transient_states(badge: Badge, tk_root: Any) ->
 def test_the_badge_window_is_a_withdrawn_borderless_topmost_toplevel(badge: Badge) -> None:
     assert badge.window.state() == "withdrawn"
     assert badge.window.overrideredirect() is True
-    assert bool(badge.window.attributes("-topmost"))
+    if badge.window.tk.call("tk", "windowingsystem") != "x11":
+        assert bool(badge.window.attributes("-topmost"))
+    # On X11 Tk reports what the window manager applied, which is always false
+    # for an unmapped window. Verify the actual request separately below.
+
+
+def test_badge_requests_topmost(tk_root: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import tkinter as tk
+
+    requests = []
+    original = tk.Toplevel.attributes
+
+    def spy(window: Any, *args: Any, **kwargs: Any) -> Any:
+        requests.append(args)
+        return original(window, *args, **kwargs)
+
+    monkeypatch.setattr(tk.Toplevel, "attributes", spy)
+    window = Badge(tk_root, "F9")
+    try:
+        assert ("-topmost", True) in requests
+    finally:
+        window.destroy()
+
+
+def test_wake_cue_returns_after_flash_and_hides_on_timeout(badge: Badge) -> None:
+    badge.set_awake(True)
+    assert badge.mode == "awake" and "Hey Dex" in badge.text()
+    badge.flash("Opened", "ok", 10)
+    pump(badge.root, 0.06)
+    assert badge.mode == "awake"
+    badge.set_awake(False)
+    assert not badge.visible
+
+
+def test_short_session_clears_listening_cue_during_result(badge: Badge) -> None:
+    badge.set_awake(True)
+    badge.flash("volume 25%", "ok", 5000)
+    assert "Listening" in badge.dot.cget("text")
+    badge.set_awake(False)
+    assert "Listening" not in badge.dot.cget("text")
+    assert badge.text() == "volume 25%"

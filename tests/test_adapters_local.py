@@ -122,9 +122,15 @@ def test_terminate_takes_children_first() -> None:
         assert res.ok and res.killed >= 2
         parent.wait(timeout=5)
         deadline = time.time() + 5
-        while psutil.pid_exists(grandchild) and time.time() < deadline:
+        # Container PID 1 may not reap an orphan immediately. A zombie has already exited.
+        while psutil.pid_exists(grandchild):
+            try:
+                if psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE:
+                    break
+            except psutil.NoSuchProcess:
+                break
+            assert time.time() < deadline, "grandchild is still alive"
             time.sleep(0.05)
-        assert not psutil.pid_exists(grandchild)
     finally:
         parent.kill()
 

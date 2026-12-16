@@ -404,7 +404,12 @@ refused. One extension connection (newest wins). JSON RPC per
   context was ignored.
 
 Extension RPC: `tabs.open`, `tabs.activate`, `tabs.get`, `page.snapshot`,
-`page.click`, `containers.list`, `ping`.
+`page.click`, `page.follow`, `containers.list`, `ping`.
+
+[Deep links](DEEP_LINKS.md) are planned locally before general file matching. Public
+GitHub file resolution runs at execution time. Extension 0.3.0 adds `page.follow`
+for one visible anchor in a specified tab. The handler checks the source address,
+same-origin destination and resulting tab URL at each hop.
 
 ### Extension (extension/, MV2, persistent, gecko id `dex@local`)
 - `handler.js`: `createHandler(browserApi)` -> `handle(method, params)`. No

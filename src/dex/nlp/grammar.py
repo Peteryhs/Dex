@@ -14,9 +14,9 @@ if TYPE_CHECKING:
     from dex.nlp.embeddings import Embedder
 
 _PHRASES: dict[Intent, tuple[str, ...]] = {
-    Intent.OPEN: ("open", "launch", "start", "run", "bring up", "pull up", "show me"),
+    Intent.OPEN: ("open up", "open", "launch", "start", "run", "bring up", "pull up", "show me"),
     Intent.GOTO: ("go to", "navigate to", "head to", "visit", "take me to", "load"),
-    Intent.FOCUS: ("switch to", "focus on", "focus", "jump to", "go back to"),
+    Intent.FOCUS: ("switch back to", "switch to", "focus on", "focus", "jump to", "go back to"),
     Intent.CLOSE: ("close", "quit", "exit"),
     Intent.KILL: ("force kill", "force quit", "force close", "kill", "terminate", "end task"),
     Intent.RESTART: ("restart", "relaunch", "reboot"),
@@ -77,9 +77,13 @@ DEFAULT_KEY_ALIASES: dict[str, str] = {
     "zoom in": "ctrl+=", "zoom out": "ctrl+-", "fullscreen": "f11", "scroll down": "pagedown",
     "scroll up": "pageup", "scroll to top": "ctrl+home", "scroll to bottom": "ctrl+end",
     "send": "enter", "submit": "enter",
+    "find on page": "ctrl+f", "print": "ctrl+p", "save as": "ctrl+shift+s",
 }  # fmt: skip
 _ALIAS_SUFFIX = re.compile(r"\s+(?:this|it|that)$")
 _ORIGINISH = r"(?:this|it|that|this window|the window|current window|active window|this app)"
+_PAIR = re.compile(
+    r"^(?:put|open|show|arrange|tile) (.+? and .+?) side by side$", re.I
+)
 _WINDOW_CLOSE = re.compile(rf"^close\s+{_ORIGINISH}$", re.I)
 _WINDOW_STATE = re.compile(r"^(minimize|maximize|restore)(?:\s+(?P<t>.+))?$", re.I)
 _WINDOW_SNAP = re.compile(
@@ -134,6 +138,8 @@ def parse_whole_clause(clause: str, aliases: Mapping[str, str] | None = None) ->
     combo = parse_key_alias(clause, DEFAULT_KEY_ALIASES if aliases is None else aliases)
     if combo is not None:
         return Parsed(Intent.KEYS, combo=combo, raw=clause)
+    if pair := _PAIR.fullmatch(clause):
+        return Parsed(Intent.WINDOW, action="side_by_side", target=pair[1], raw=clause)
     op = parse_window_op(clause)
     if op is not None:
         raw = " ".join(clause.lower().split())
@@ -255,9 +261,12 @@ def parse_clause(
         return Parsed(intent, target=rest.strip(), verb=phrase, raw=clause)
     if intent is Intent.TYPE:
         return Parsed(intent, payload=rest.strip(), verb=phrase, raw=clause)
+    target = clean_target(rest)
+    if intent is Intent.CLICK and rest.casefold().endswith(" tab"):
+        target = rest.strip()  # the tab is a control role in "click the second tab"
     return Parsed(
         intent,
-        target=clean_target(rest),
+        target=target,
         force=intent is Intent.KILL and phrase.startswith("force"),
         verb=phrase,
         raw=clause,

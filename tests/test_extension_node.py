@@ -48,7 +48,7 @@ def test_manifest() -> None:
     assert {
         "tabs", "cookies", "contextualIdentities", "<all_urls>", "webNavigation", "downloads",
     } <= set(manifest["permissions"])  # fmt: skip
-    assert manifest["version"] == "0.2.0"
+    assert manifest["version"] == "0.3.0"
     assert manifest["background"]["scripts"] == [
         "handler.js", "recorder.js", "connect.js", "background.js",
     ]  # fmt: skip
@@ -102,6 +102,14 @@ async def test_real_handler_over_live_bridge(config: Config) -> None:
         assert exc.value.code == "unknown_method"
 
         zen = ZenBrowser(config, bridge)
+        start = await zen.open_url("https://guide.test/")
+        assert start.tab_id is not None
+        docs = await zen.follow_link(start.tab_id, "https://guide.test/", "Docs")
+        assert docs == "https://guide.test/docs"
+        assert await zen.follow_link(start.tab_id, docs, "API") == "https://guide.test/docs/api"
+        with pytest.raises(ValueError, match="tab changed"):
+            await zen.follow_link(start.tab_id, docs, "API")
+
         res = await zen.open_url("https://new.test/x", "Work", "2")
         assert res.ok and res.warning == ""
         res = await zen.open_url("https://new.test/y", "Nine", "9")
@@ -134,11 +142,15 @@ def test_schema_covers_the_recording_protocol() -> None:
     assert {"rec.start", "rec.stop"} <= set(handler_methods())
 
 
-def test_extension_package_lists_every_script_the_manifest_loads() -> None:
-    from dex.extension_build import PACKAGE_FILES
+def test_extension_package_lists_every_script_the_manifest_loads(tmp_path: Path) -> None:
+    from dex.extension_build import PACKAGE_FILES, build
+
+    # config.json is generated at build time and never checked in.
+    shutil.copytree(ROOT / "extension", tmp_path / "extension")
+    build(Config(data_dir=tmp_path / "data"), tmp_path)
 
     manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
     assert set(manifest["background"]["scripts"]) <= set(PACKAGE_FILES)
     assert {"rec_content.js", "content.js", "recorder.js"} <= set(PACKAGE_FILES)
     for name in PACKAGE_FILES:
-        assert (ROOT / "extension" / name).is_file(), name
+        assert (tmp_path / "extension" / name).is_file(), name

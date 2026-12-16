@@ -82,6 +82,13 @@
     if (name) return name;
     name = labelledBy(el);
     if (name) return name;
+    // Editable content is never an accessible label for a click.
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "textarea" || el.isContentEditable || (tag === "input" &&
+        !["button", "submit", "reset"].includes(String(el.getAttribute("type")).toLowerCase()))) {
+      const labels = el.labels ? Array.from(el.labels, label => label.textContent) : [];
+      return clean(labels.join(" ")) || fromAttr("title") || fromAttr("placeholder");
+    }
     name = clean(el.textContent);
     if (name) return name;
     name = deepText(el);
@@ -95,7 +102,7 @@
       name = clean(img.getAttribute("alt"));
       if (name) return name;
     }
-    name = clean(el.value) || fromAttr("value");
+    name = tag === "input" ? clean(el.value) || fromAttr("value") : "";
     if (name) return name;
     return fromAttr("placeholder");
   }
@@ -104,6 +111,7 @@
     const nodes = new Map();
 
     function visible(el) {
+      if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") return null;
       const rect = el.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) return null;
       if (win.getComputedStyle) {
@@ -128,7 +136,36 @@
       }
     }
 
-    function snapshot() {
+    // Limit both work and output; do not read editable or hidden content.
+    function contextOf(el, cache) {
+      const container = el.closest && el.closest("tr, li, article, [role=row], [role=listitem], [role=article]");
+      if (!container) return "";
+      if (cache && cache.has(container)) return cache.get(container);
+      const stack = [container], parts = [];
+      let visited = 0, length = 0;
+      while (stack.length && visited++ < 200 && length < MAX_NAME) {
+        const node = stack.pop();
+        if (node.nodeType === 3) {
+          const part = clean(node.data);
+          if (part) { parts.push(part); length += part.length + 1; }
+          continue;
+        }
+        if (node.nodeType !== 1) continue;
+        const tag = String(node.tagName || "").toLowerCase();
+        if (["input", "textarea", "select", "script", "style"].includes(tag) ||
+            node.isContentEditable || node.getAttribute("aria-hidden") === "true" ||
+            node.hasAttribute("hidden")) continue;
+        const style = win.getComputedStyle && win.getComputedStyle(node);
+        if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) continue;
+        const children = node.childNodes || [];
+        for (let i = Math.min(children.length, 200) - 1; i >= 0; i--) stack.push(children[i]);
+      }
+      const result = clean(parts.join(" "));
+      if (cache) cache.set(container, result);
+      return result;
+    }
+
+    function snapshot(withContext = false) {
       const found = [];
       collect(win.document, found);
       const vh = win.innerHeight || 0;
@@ -146,14 +183,18 @@
         if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
         return a.index - b.index;
       });
+      const contextCache = withContext ? new Map() : null;
       nodes.clear();
       const out = rows.slice(0, MAX_NODES).map(function (row, i) {
         const id = "n" + (i + 1);
-        nodes.set(id, row.el);
+        const context = withContext && row.inViewport ? contextOf(row.el, contextCache) : "";
+        nodes.set(id, { el: row.el, name: row.name, role: roleOf(row.el), href: row.el.getAttribute("href"),
+          context: context, inViewport: row.inViewport });
         return {
           id: id,
           role: roleOf(row.el),
           name: row.name,
+          ...(context ? { context } : {}),
           tag: String(row.el.tagName || "").toLowerCase(),
           href: row.el.getAttribute("href") || "",
           inViewport: row.inViewport,
@@ -162,15 +203,83 @@
       return { url: win.location ? String(win.location.href) : "", title: win.document.title || "", nodes: out };
     }
 
+    function hiddenAncestor(el) {
+      for (let n = el; n && n.nodeType !== 9; n = n.parentElement) {
+        if (n.getAttribute &&
+            (n.getAttribute("hidden") !== null || n.getAttribute("aria-hidden") === "true")) return true;
+        const style = win.getComputedStyle && win.getComputedStyle(n);
+        if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return true;
+      }
+      return false;
+    }
+
+    // Return an address only. Never invoke a page's click handler or submit a form.
+    function follow(label, expected) {
+      if (String(win.location.href) !== expected) return { ok: false, error: "stale_page" };
+      const norm = s => clean(s).toLowerCase().replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/g, " ").trim();
+      const wanted = norm(label);
+      if (!wanted) return { ok: false, error: "no_link" };
+      const anchors = [];
+      collect(win.document, anchors);
+      if (anchors.length === MAX_CANDIDATES) return { ok: false, error: "ambiguous_link" };
+      const base = new URL(expected);
+      const urls = new Set();
+      const danger = /(?:^|[^a-z])(delete|remove|log[ -]?out|sign[ -]?out|unsubscribe|destroy|purchase|checkout|pay|submit)(?:[^a-z]|$)/i;
+      for (const el of anchors) {
+        if (String(el.tagName || "").toLowerCase() !== "a" || roleOf(el) !== "link" ||
+            norm(nameOf(el)) !== wanted || !visible(el) || hiddenAncestor(el)) continue;
+        try {
+          const raw = el.getAttribute("href");
+          const u = new URL(raw, win.document.baseURI || expected);
+          if (!raw || el.getAttribute("download") !== null || !["http:", "https:"].includes(u.protocol) ||
+              u.origin !== base.origin || u.username || u.password || u.href === expected ||
+              danger.test(decodeURIComponent(u.pathname + u.search + u.hash)) || danger.test(wanted)) {
+            return { ok: false, error: "unsafe_link" };
+          }
+          urls.add(u.href);
+          if (urls.size > 1) return { ok: false, error: "ambiguous_link" };
+        } catch (_) { return { ok: false, error: "unsafe_link" }; }
+      }
+      if (!urls.size) return { ok: false, error: "no_link" };
+      return { ok: true, url: Array.from(urls)[0] };
+    }
+
     function click(id) {
-      const el = nodes.get(String(id));
-      if (!el || el.isConnected === false) return { ok: false, error: "stale_node" };
+      const saved = nodes.get(String(id));
+      const el = saved && saved.el;
+      if (!el || el.isConnected === false || !visible(el) || nameOf(el) !== saved.name ||
+          roleOf(el) !== saved.role || el.getAttribute("href") !== saved.href ||
+          (saved.context && contextOf(el) !== saved.context)) {
+        return { ok: false, error: "stale_node" };
+      }
+      if (saved.context) {
+        // Reject when repeated controls appeared, disappeared, or changed since ranking.
+        const current = [];
+        collect(win.document, current);
+        const previous = new Map();
+        for (const item of nodes.values()) {
+          if (item.name === saved.name && item.inViewport) previous.set(item.el, item.context);
+        }
+        const seen = new Map();
+        const changed = current.some(candidate => {
+          if (nameOf(candidate) !== saved.name) return false;
+          const rect = visible(candidate);
+          if (!rect || rect.bottom <= 0 || rect.right <= 0 ||
+              rect.top >= win.innerHeight || rect.left >= win.innerWidth) return false;
+          const old = previous.get(candidate);
+          previous.delete(candidate);
+          return old !== contextOf(candidate, seen);
+        });
+        if (changed || previous.size) {
+          return { ok: false, error: "stale_node" };
+        }
+      }
       if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
       el.click();
       return { ok: true };
     }
 
-    return { nodes: nodes, snapshot: snapshot, click: click };
+    return { nodes: nodes, snapshot: snapshot, click: click, follow: follow };
   }
 
   if (typeof module !== "undefined" && module.exports) {

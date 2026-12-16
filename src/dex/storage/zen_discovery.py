@@ -238,12 +238,13 @@ def sync(db: Database, config: Config, profile_dir: Path | None = None) -> bool:
 
 
 def is_stale(db: Database, config: Config, profile_dir: Path | None = None) -> bool:
+    # Skip profile discovery (INI reads and file stats) during the normal cooldown.
+    last = db.get_meta("last_sync")
+    if last is not None and time.time() - float(last) < config.history.min_sync_interval_s:
+        return False
     profile = profile_dir or find_profile_dir(config)
     if profile is None or not places_path(profile).is_file():
         return False
-    last = db.get_meta("last_sync")
     if last is None:
         return True
-    if time.time() - float(last) < config.history.min_sync_interval_s:
-        return False
     return source_mtime(profile) != float(db.get_meta("source_mtime") or 0)

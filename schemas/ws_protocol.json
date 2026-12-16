@@ -67,6 +67,7 @@
     "error_code": {
       "enum": [
         "bad_params", "unknown_method", "no_tab", "no_container", "script_failed", "stale_node",
+        "stale_page", "no_link", "ambiguous_link", "unsafe_link",
         "not_connected", "timeout", "disconnected", "replaced", "unsupported", "internal"
       ]
     },
@@ -151,6 +152,15 @@
       },
       "result": { "type": "object", "required": ["ok"], "properties": { "ok": { "const": true } } },
       "errors": ["bad_params", "no_tab", "script_failed", "stale_node"]
+    },
+    "page.follow": {
+      "direction": "dex->extension",
+      "params": {
+        "type": "object", "required": ["tabId", "url", "label"],
+        "properties": { "tabId": { "type": "integer" }, "url": { "type": "string" }, "label": { "type": "string" } }
+      },
+      "result": { "type": "object", "required": ["ok", "url"], "properties": { "ok": { "const": true }, "url": { "type": "string" } } },
+      "errors": ["bad_params", "script_failed", "stale_page", "no_link", "ambiguous_link", "unsafe_link"]
     },
     "containers.list": {
       "direction": "dex->extension",

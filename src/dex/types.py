@@ -105,6 +105,7 @@ class AxNode(_Dictable):
     role: str = ""
     in_viewport: bool = True
     index: int = 0
+    context: str = ""
 
 
 @dataclass
@@ -126,6 +127,7 @@ class ProcResult(_Dictable):
     ok: bool
     detail: str = ""
     killed: int = 0
+    previous_level: int | None = None
 
 
 @dataclass
@@ -196,12 +198,18 @@ class Step(_Dictable):
     wf_step: int = 0
     slot_key: str = ""
     wf_error: str = ""
+    github_repo: str = ""
+    github_project: str = ""
+    github_target: str = ""
+    web_links: list[str] = field(default_factory=list)
     alternatives: list[Alternative] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         target = (
             self.url
+            or self.github_repo
+            or self.github_project
             or self.path
             or self.app
             or self.name
@@ -250,6 +258,8 @@ class StepResult(_Dictable):
     detail: str = ""
     warning: str = ""
     choice: Choice | None = None
+    previous_level: int | None = None
+    ambiguous_click: bool = False
 
 
 @dataclass

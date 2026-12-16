@@ -96,26 +96,26 @@ class KEYBDINPUT(ctypes.Structure):
     _fields_ = [
         ("wVk", ctypes.c_ushort),
         ("wScan", ctypes.c_ushort),
-        ("dwFlags", ctypes.c_ulong),
-        ("time", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [
-        ("dx", ctypes.c_long),
-        ("dy", ctypes.c_long),
-        ("mouseData", ctypes.c_ulong),
-        ("dwFlags", ctypes.c_ulong),
-        ("time", ctypes.c_ulong),
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
 class HARDWAREINPUT(ctypes.Structure):
     _fields_ = [
-        ("uMsg", ctypes.c_ulong),
+        ("uMsg", ctypes.c_uint32),
         ("wParamL", ctypes.c_ushort),
         ("wParamH", ctypes.c_ushort),
     ]
@@ -127,7 +127,7 @@ class _InputUnion(ctypes.Union):
 
 class INPUT(ctypes.Structure):
     _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _InputUnion)]
+    _fields_ = [("type", ctypes.c_uint32), ("u", _InputUnion)]
 
 
 def _user32() -> Any:
@@ -307,7 +307,7 @@ def _real_click(point: tuple[int, int]) -> bool:
     user32 = _user32()
 
     class POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+        _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
 
     previous = POINT()
     user32.GetCursorPos(ctypes.byref(previous))

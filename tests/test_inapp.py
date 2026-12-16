@@ -129,6 +129,7 @@ def test_key_alias_table_matches_the_spec() -> None:
         "zoom in": "ctrl+=", "zoom out": "ctrl+-", "fullscreen": "f11", "scroll down": "pagedown",
         "scroll up": "pageup", "scroll to top": "ctrl+home", "scroll to bottom": "ctrl+end",
         "send": "enter", "submit": "enter",
+        "find on page": "ctrl+f", "print": "ctrl+p", "save as": "ctrl+shift+s",
     }  # fmt: skip
     assert DEFAULT_KEY_ALIASES == expected
     for combo in expected.values():
@@ -138,6 +139,25 @@ def test_key_alias_table_matches_the_spec() -> None:
         assert (p.intent, p.combo) == (Intent.KEYS, combo), phrase
     assert parse_clause("copy this").combo == "ctrl+c"
     assert parse_clause("Paste it.").combo == "ctrl+v"
+
+
+@pytest.mark.asyncio
+async def test_open_list_exact_targets_execute(config: Config, db: Database) -> None:
+    engine, _, apps, _, browser, _ = make_engine(config, db)
+    result = await engine.run("open both Spotify, Notepad and learn")
+    assert result.ok
+    assert apps.calls == [("launch", "Spotify"), ("launch", "Notepad")]
+    assert browser.current_url == "https://learn.uwaterloo.ca/"
+
+
+def test_open_list_avoids_ambiguous_or_unknown_targets(config: Config, db: Database) -> None:
+    apps = FakeAppAdapter(apps=["Spotify", "Notepad", "Photos and Videos"])
+    engine, _, _, _, _, _ = make_engine(config, db, apps=apps)
+    assert len(engine.plan("open Photos and Videos").steps) == 1
+    assert len(engine.plan("open Spotify and Notepadd").steps) <= 1
+    assert len(engine.plan("search for Spotify and Notepad").steps) == 1
+    plan = engine.plan("open Spotify and example.com")
+    assert [s.kind for s in plan.steps] == [StepKind.APP_OPEN, StepKind.URL_OPEN]
 
 
 def test_aliases_do_not_shadow_existing_behaviour() -> None:
@@ -570,3 +590,46 @@ def test_input_struct_layout_matches_win32() -> None:
 def test_make_ui_adapter_is_lazy_about_comtypes() -> None:
     adapter = ui_win.make_ui_adapter()
     assert "comtypes" not in sys.modules or sys.platform != "win32" or adapter is not None
+
+
+async def test_ui_click_resolves_ordinal_and_rejects_ambiguous(
+    config: Config, synced_db: Database
+) -> None:
+    config.input.click_wait_s = 0.03
+    nodes = [node("u0", "Save"), node("u1", "Save")]
+    ui = FakeUi(snapshots={200: [nodes]})
+    engine, ui, *_ = make_engine(config, synced_db, ui)
+    result = await engine.run("click the second save button", origin=HERMES)
+    assert result.ok and ("click", 200, "u1") in ui.calls
+    ui.calls.clear()
+    result = await engine.run("click save button", origin=HERMES)
+    assert not result.ok and not any(c[0] == "click" for c in ui.calls)
+
+
+async def test_settled_does_not_reuse_a_previous_match(
+    config: Config, synced_db: Database
+) -> None:
+    engine, *_ = make_engine(config, synced_db)
+    snapshots = iter([[node("u0", "Save")], [node("u0", "Save"), node("u1", "Save")]])
+
+    async def snapshot() -> list[AxNode]:
+        return next(snapshots, [node("u0", "Save"), node("u1", "Save")])
+
+    assert await engine._settled(snapshot, "save button", 0.01) is None
+
+
+async def test_side_by_side_resolves_before_launch_and_uses_new_windows(
+    config: Config, db: Database
+) -> None:
+    spotify = WindowRef(500, 50, "spotify", "Spotify Premium")
+    engine, ui, apps, *_ = make_engine(config, db, FakeUi(windows=[NOTEPAD, spotify]))
+    for pair in ("Notepad and unknown", "Spotify and Spotify", "Spotify and learn"):
+        denied = await engine.run(f"put {pair} side by side")
+        assert not denied.ok and not apps.calls and not ui.calls
+    result = await engine.run("could you put Spotify and Notepad side by side", origin=HERMES)
+    assert result.ok
+    assert [c for c in ui.calls if c[0] == "window_op"] == [
+        ("window_op", 500, "snap_left"), ("window_op", 100, "snap_right")
+    ]
+    literal = engine.plan("type put Spotify and Notepad side by side", origin=NOTEPAD)
+    assert kinds(literal) == [StepKind.UI_TYPE]

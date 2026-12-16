@@ -1,9 +1,11 @@
 # Dex
 
-Offline desktop command router. One sentence in, a deterministic plan out, executed through
-OS, browser and agent adapters. No LLM; an optional small embedding model only breaks ties.
+Dex plans desktop commands locally and runs them through OS, browser and agent adapters.
+It uses no generative LLM. An optional small embedding model breaks ties. Public GitHub
+file lookups can access the network when you run a command.
 
 - Setup and daily use: [docs/LOCAL_QUICKSTART.md](docs/LOCAL_QUICKSTART.md)
+- [Go straight to a website section or GitHub file](docs/DEEP_LINKS.md)
 - Design and spec: [docs/DESIGN.md](docs/DESIGN.md)
 - Config reference: [dex.example.toml](dex.example.toml)
 
@@ -22,5 +24,16 @@ uv run dex run "open gemini" --dry-run
 Open Dex from the Start Menu to type immediately. Try **system status**, **how much space
 is left on my C drive?**, **what's my volume?** or **lower brightness by ten percent**.
 See [the palette and desktop commands](docs/LOCAL_QUICKSTART.md#desktop-commands).
+
+Try **Zen Browser GitHub license** to open the license file directly, or
+**github Peteryhs/Dex file src/dex/main.py** for a specific path.
+
+**[Set up Hey Dex](docs/HEY_DEX.md)** for optional offline English voice activation,
+local speaker enrollment and follow-up commands. Try “Hey Dex, lower the brightness
+by ten”, then “another five”. Say “stop listening” to return to standby.
+
+Try **put Spotify and Notepad side by side**, **open Spotify and Calculator**, or
+**click the Edit button next to Budget**. Dex reads accessible control labels on demand.
+See the [tested scenarios and measurements](docs/SCENARIOS.md).
 
 Tests: `uv run pytest -q` and `node --test tests/extension/`.

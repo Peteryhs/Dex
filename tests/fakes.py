@@ -129,12 +129,22 @@ class FakeBrowser:
             self.snapshots_taken = 0
             self._pending_nav = None
 
+    async def follow_link(self, tab_id: int, url: str, label: str) -> str:
+        self.calls.append(("follow", tab_id, url, label))
+        target = self.nav.get(url, {}).get(label)
+        if not target:
+            raise ValueError(f"No unique link matching {label}")
+        self.current_url = target
+        return target
+
     async def tab_info(self, tab_id: int | None) -> TabInfo | None:
         self.calls.append(("tab_info", tab_id))
         self._tick()
         return TabInfo(self._tab or 1, self.current_url)
 
-    async def snapshot(self, tab_id: int | None) -> list[AxNode]:
+    async def snapshot(
+        self, tab_id: int | None, *, context: bool = False
+    ) -> list[AxNode]:
         self.calls.append(("snapshot", tab_id))
         self._tick()
         self.snapshots_taken += 1
