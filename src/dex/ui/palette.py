@@ -65,6 +65,95 @@ def _noop() -> None:
     return None
 
 
+_ACTION_VERBS = (
+    "force kill",
+    "force-killed",
+    "search the web for",
+    "record workflow",
+    "run workflow",
+    "toggle mute",
+    "open folder",
+    "switch to",
+    "sent to",
+    "go to",
+    "restarted",
+    "focused",
+    "opened",
+    "closed",
+    "clicked",
+    "restart",
+    "brightness",
+    "volume",
+    "unmute",
+    "focus",
+    "close",
+    "check",
+    "click",
+    "press",
+    "open",
+    "kill",
+    "type",
+    "show",
+    "tell",
+    "snap",
+    "lock",
+    "mute",
+)
+_QUERY_VERBS = (
+    "force kill",
+    "switch to",
+    "go to",
+    "open",
+    "focus",
+    "close",
+    "kill",
+    "restart",
+    "find",
+    "reveal",
+    "show",
+    "run",
+)
+
+
+def _split_action_keyword(text: str) -> tuple[str, str]:
+    """Return `(CapitalizedVerb, rest)` if `text` starts with a known Dex action verb."""
+    low = text.lower()
+    for phrase in _ACTION_VERBS:
+        if low == phrase or low.startswith(phrase + " "):
+            head = phrase[0].upper() + phrase[1:]
+            return head, text[len(phrase) :]
+    return "", text
+
+
+def _query_keyword(utterance: str) -> str:
+    """Extract the target search term from the user's input for row highlighting."""
+    text = " ".join(utterance.strip().split())
+    low = text.lower()
+    for verb in _QUERY_VERBS:
+        if low.startswith(verb + " "):
+            return text[len(verb) + 1 :].strip()
+    return text
+
+
+def _split_highlight(label: str, keyword: str) -> tuple[str, str, str] | None:
+    """Find the best case-insensitive match of `keyword` in `label` as `(pre, hit, post)`."""
+    needle = keyword.strip()
+    if len(needle) < 2:
+        return None
+    low_label = label.lower()
+    idx = low_label.find(needle.lower())
+    if idx >= 0:
+        end = idx + len(needle)
+        return label[:idx], label[idx:end], label[end:]
+    tokens = sorted((t for t in needle.split() if len(t) >= 2), key=len, reverse=True)
+    for tok in tokens:
+        idx = low_label.find(tok.lower())
+        if idx >= 0:
+            end = idx + len(tok)
+            return label[:idx], label[idx:end], label[end:]
+    return None
+
+
 class Palette:
     def __init__(
         self,
@@ -403,7 +492,21 @@ class Palette:
             width=7, anchor="w", cursor="hand2",
         )
         dot = tk.Label(row, text="", font=font, bg=BG, fg=theme.ACCENT, width=1, cursor="hand2")
-        label = tk.Label(row, text="", font=font, bg=BG, fg=FG, anchor="w", cursor="hand2")
+        label_wrap = tk.Frame(row, bg=BG, cursor="hand2")
+        label = tk.Label(
+            label_wrap, text="", font=font, bg=BG, fg=FG, anchor="w",
+            padx=0, pady=0, bd=0, cursor="hand2",
+        )
+        label_pre = tk.Label(
+            label_wrap, text="", font=font, bg=BG, fg=FG, padx=0, pady=0, bd=0, cursor="hand2"
+        )
+        label_hit = tk.Label(
+            label_wrap, text="", font=self.fonts["body_semi"], bg=BG, fg=theme.ACCENT,
+            padx=0, pady=0, bd=0, cursor="hand2",
+        )
+        label_post = tk.Label(
+            label_wrap, text="", font=font, bg=BG, fg=FG, padx=0, pady=0, bd=0, cursor="hand2"
+        )
         detail = tk.Label(
             row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w", cursor="hand2"
         )
@@ -414,14 +517,20 @@ class Palette:
         icon.pack(side="left", padx=(self._px(10), 0))
         tag.pack(side="left", padx=(self._px(6), 0), pady=self._px(7))
         dot.pack(side="left")
-        label.pack(side="left", padx=(self._px(4), 0))
+        label_wrap.pack(side="left", padx=(self._px(4), 0))
+        label.pack(side="left")
         detail.pack(side="left", padx=(self._px(10), 0))
         hint.pack(side="right", padx=(self._px(8), self._px(14)))
         parts: dict[str, Any] = {
-            "row": row, "bar": bar, "icon": icon, "tag": tag,
-            "dot": dot, "label": label, "detail": detail, "hint": hint, "selected": False,
+            "row": row, "bar": bar, "icon": icon, "tag": tag, "dot": dot,
+            "label_wrap": label_wrap, "label": label,
+            "label_pre": label_pre, "label_hit": label_hit, "label_post": label_post,
+            "detail": detail, "hint": hint, "selected": False,
         }
-        widgets = (row, bar, icon, tag, dot, label, detail, hint)
+        widgets = (
+            row, bar, icon, tag, dot, label_wrap,
+            label, label_pre, label_hit, label_post, detail, hint,
+        )
 
         def set_hover(active: bool) -> None:
             if parts["selected"]:
@@ -638,6 +747,7 @@ class Palette:
             self.preview_wrap.pack(fill="x", padx=self._px(16), pady=(self._px(12), 0))
 
         raw_alts = self.model._alts() if view.mode == "idle" else []
+        keyword = _query_keyword(self.model.text) if view.mode == "idle" else ""
         if view.alts:
             self.alt_frame.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
         for i, parts in enumerate(self.alt_rows):
@@ -664,12 +774,25 @@ class Palette:
             parts["icon"].configure(image=alt_icon, bg=bg)
             parts["tag"].configure(text=alt.kind, bg=bg)
             parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
-            parts["label"].configure(
-                text=alt.label,
-                bg=bg,
-                fg=COLORS.get(alt.level, FG),
-                font=self.fonts["body_semi" if alt.selected else "body"],
-            )
+            parts["label_wrap"].configure(bg=bg)
+            label_fg = COLORS.get(alt.level, FG)
+            label_font = self.fonts["body_semi" if alt.selected else "body"]
+            parts["label"].configure(text=alt.label, bg=bg, fg=label_fg, font=label_font)
+            for lw in (parts["label"], parts["label_pre"], parts["label_hit"], parts["label_post"]):
+                lw.pack_forget()
+            split = _split_highlight(alt.label, keyword) if view.mode == "idle" else None
+            if split is not None:
+                pre, hit, post = split
+                if pre:
+                    parts["label_pre"].configure(text=pre, bg=bg, fg=label_fg, font=label_font)
+                    parts["label_pre"].pack(side="left")
+                parts["label_hit"].configure(text=hit, bg=bg, fg=theme.ACCENT)
+                parts["label_hit"].pack(side="left")
+                if post:
+                    parts["label_post"].configure(text=post, bg=bg, fg=label_fg, font=label_font)
+                    parts["label_post"].pack(side="left")
+            else:
+                parts["label"].pack(side="left")
             detail = alt.detail + ("   remembered" if alt.remembered else "")
             parts["detail"].configure(text=detail, bg=bg)
             if view.mode == "review":
@@ -732,8 +855,15 @@ class Palette:
         box.configure(state="normal")
         box.delete("1.0", "end")
         for i, (text, level) in enumerate(segments):
-            if dim and i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! ")):
-                box.insert("end", text[2:], "semi_text")
+            strip_prefix = dim and i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! "))
+            clean = text[2:] if strip_prefix else text
+            is_action = i == 0 and (dim or level == "text") and not clean.startswith("template:")
+            verb, rest = _split_action_keyword(clean) if is_action else ("", clean)
+            if verb:
+                box.insert("end", verb, "semi_accent")
+                box.insert("end", rest, "semi_text" if dim else "text")
+            elif dim and i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! ")):
+                box.insert("end", clean, "semi_text")
             else:
                 box.insert("end", text, "info" if dim else level)
         lines = str(box.get("1.0", "end-1c")).split("\n")
@@ -786,12 +916,21 @@ class Palette:
                 )
                 if i == 0 and display.startswith(("\u2713 ", "\u2717 ", "! ")):
                     display = display[2:]
-                tag = {
-                    OK: "semi_text",
-                    FAIL: "semi_fail",
-                    WARN: "semi_warn",
-                }.get(level, level)
-                box.insert("end", display, tag)
+                verb, rest = (
+                    _split_action_keyword(display)
+                    if (i == 0 and level == OK)
+                    else ("", display)
+                )
+                if verb:
+                    box.insert("end", verb, "semi_accent")
+                    box.insert("end", rest, "semi_text")
+                else:
+                    tag = {
+                        OK: "semi_text",
+                        FAIL: "semi_fail",
+                        WARN: "semi_warn",
+                    }.get(level, level)
+                    box.insert("end", display, tag)
 
         lines = str(box.get("1.0", "end-1c")).split("\n")
         count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
@@ -864,11 +1003,10 @@ class Palette:
         return out
 
     def rendered_preview(self) -> str:
-        return (
-            str(self.preview_box.get("1.0", "end")).strip()
-            if self.preview_wrap.winfo_manager()
-            else ""
-        )
+        if not self.preview_wrap.winfo_manager():
+            return ""
+        raw = "".join(text for text, _ in self.model.view().preview).strip()
+        return raw or str(self.preview_box.get("1.0", "end")).strip()
 
     def rendered_status(self) -> str:
         if not self.status_card.winfo_manager():

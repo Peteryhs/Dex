@@ -369,3 +369,20 @@ def test_arrow_keys_navigate_alternatives_and_double_click_runs(palette: Any) ->
     req = palette.calls["run"][0]
     assert req.picks == {"gemini": f"url:{ALTS[2].value}"}
     assert "Running" in str(palette.status_box.get("1.0", "end"))
+
+
+def test_action_verb_capitalization_and_keyword_highlighting(palette: Any) -> None:
+    from dex.ui.palette import _query_keyword, _split_action_keyword, _split_highlight
+
+    assert _split_action_keyword("open hermes") == ("Open", " hermes")
+    assert _split_action_keyword("opened Antigravity") == ("Opened", " Antigravity")
+    assert _split_action_keyword("brightness 39%") == ("Brightness", " 39%")
+    assert _split_action_keyword("template: exam {n1}") == ("", "template: exam {n1}")
+    assert _query_keyword("open anti") == "anti"
+    assert _split_highlight("Antigravity", "anti") == ("", "Anti", "gravity")
+
+    palette.show("Zen", "", [])
+    with_preview(palette, "open gem", ALTS)
+    assert palette.alt_rows[0]["label_hit"].cget("text") == "Gem"
+    assert palette.alt_rows[0]["label_post"].cget("text") == "ini"
+    assert palette.preview_box.get("1.0", "end-1c") == "Open Gemini"
