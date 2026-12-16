@@ -355,3 +355,17 @@ def test_material3_motion_curves_and_color_interpolation() -> None:
     assert theme.lerp_color("#000000", "#ffffff", 0.0) == "#000000"
     assert theme.lerp_color("#000000", "#ffffff", 1.0) == "#ffffff"
     assert theme.lerp_color("#102030", "#304050", 0.5) == "#203040"
+
+
+def test_arrow_keys_navigate_alternatives_and_double_click_runs(palette: Any) -> None:
+    palette.show("Zen", "", ["old"])
+    with_preview(palette, "open gemini", ALTS)
+    assert palette.alt_rows[0]["hint"].cget("text") == "\u21b5"
+    assert palette.alt_rows[1]["hint"].cget("text") == "Alt+2"
+    palette._history(1)
+    assert palette.model.selected_alt == 1
+    assert palette.alt_rows[1]["hint"].cget("text") == "\u21b5"
+    palette._alt_double_binder(2)(None)
+    req = palette.calls["run"][0]
+    assert req.picks == {"gemini": f"url:{ALTS[2].value}"}
+    assert "Running" in str(palette.status_box.get("1.0", "end"))

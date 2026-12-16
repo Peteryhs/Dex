@@ -380,6 +380,7 @@ class Daemon:
                     on_resume=self._palette_resume,
                     on_paste=self._palette_paste,
                     workflows=self.db.workflows_all,
+                    apps_lookup=lambda: [(n, aid) for n, aid, _ in self.db.apps_all()],
                     voice_shortcut=lambda: (
                         format_combo(self.hotkeys.registered.get("voice", ""))
                         if self.hotkeys
