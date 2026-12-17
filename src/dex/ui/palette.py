@@ -19,6 +19,7 @@ from dex.storage.db import WorkflowRecord
 from dex.types import Preview, RunResult
 from dex.ui import dismiss, theme
 from dex.ui.app_icons import AppIconCache
+from dex.ui.discovery import DiscoveryCard
 from dex.ui.flight import button, launch_art, stripes
 from dex.ui.format import FAIL, INFO, OK, WARN
 from dex.ui.motion import Motion, animations_enabled
@@ -308,6 +309,23 @@ class Palette:
         self.ctx_right = tk.Label(self.foot, bg=theme.CARD, font=self.fonts["caption"])
         self.ctx_left = tk.Label(self.foot, bg=theme.CARD, anchor="w", font=self.fonts["caption"])
         self.ctx_right.pack(side="right", padx=px(18))
+        self.lucky = tk.Button(
+            self.foot,
+            text="✦  Surprise me",
+            command=self._surprise,
+            bg=theme.CARD,
+            fg=theme.ICE,
+            activeforeground=FG,
+            activebackground=theme.SELECTED,
+            cursor="hand2",
+            bd=0,
+            highlightthickness=0,
+            relief="flat",
+            font=self.fonts["caption"],
+            padx=px(8),
+            pady=px(3),
+        )
+        self.discovery: DiscoveryCard | None = None
         self._stripes = stripes(self.foot, self.scale)
         tk.Label(self.foot, image=self._stripes, bg=theme.CARD, bd=0).pack(
             side="left", padx=(px(18), px(6))
@@ -354,6 +372,7 @@ class Palette:
             scale=self.scale,
         )
         self.fb_saved = tk.Label(self.fb_row, bg=BG, fg=theme.ICE, font=self.fonts["caption"])
+        self.entry.bind("<Control-Shift-L>", self._surprise)
         self.entry.bind("<Control-comma>", self._open_settings)
         self.var.trace_add("write", self._on_var)
         self.entry.bind("<Return>", self._on_enter)
@@ -659,13 +678,24 @@ class Palette:
         hint = ""
         if mode == "review":
             hint = "Tab   Select    /    Del   Remove    /    Esc   Discard"
+        elif view.discovery:
+            hint = "Shift+Tab  Back   /   Tab  Shuffle   /   Ctrl+Shift+C  Copy link"
         elif view.alts:
             hint = "Tab   Next    /    Enter   Select"
         elif key := self.voice_shortcut():
             hint = key
             voice = not view.notice
         # Ordinary keystrokes often leave everything except the entry unchanged.
-        bare = idle and not (view.alts or view.preview or view.status) and view.feedback == "hidden"
+        bare = (
+            idle
+            and not (view.discovery or view.alts or view.preview or view.status)
+            and view.feedback == "hidden"
+        )
+        show_lucky = idle and not self.model.text.strip() and not view.status
+        if show_lucky and not self.lucky.winfo_manager():
+            self.lucky.pack(side="right", before=self.ctx_left)
+        elif not show_lucky and self.lucky.winfo_manager():
+            self.lucky.pack_forget()
         if bare and self._bare_state == (view, hint):
             self._sync_placeholder(mode)
             self._fit_input()
@@ -681,6 +711,8 @@ class Palette:
         }.get(mode, "Run")
         if mode == "review" and self.model.review and self.model.review.confirm_replace:
             action = "Replace"
+        if view.discovery:
+            action = "Open"
         self.run_button.configure(
             text=action if mode == "review" else action + "   ",
             image="" if mode == "review" else self.icons.get("return_sm", ""),
@@ -713,6 +745,18 @@ class Palette:
             self.btn_bad,
         ):
             widget.pack_forget()
+        if self.discovery and not view.discovery:
+            self.discovery.pack_forget()
+        if view.discovery and self.model.preview:
+            if not self.discovery:
+                self.discovery = DiscoveryCard(
+                    self.frame, self.scale, self.fonts, self._choose_topic, self._surprise
+                )
+            self.discovery.display(
+                view.discovery, self.model.selected_alt, len(self.model.preview.alternatives)
+            )
+            self.divider.pack(fill="x", padx=px(20))
+            self.discovery.pack(after=self.divider, fill="x", padx=px(18), pady=px(12))
         preview = view.preview if not view.status or mode == "review" else []
         if preview or view.alts or view.status or view.feedback != "hidden" or mode == "review":
             self.divider.pack(fill="x", padx=px(20))
@@ -1207,6 +1251,33 @@ class Palette:
             self._schedule_preview(seq)
         return "break"
 
+    def _choose_topic(self, topic: str) -> None:
+        if self.model.mode == "idle":
+            # A filter click is a complete query. Skip the typing debounce.
+            self._cancel_hide()
+            self._cancel_debounce()
+            text = "surprise me" if topic == "all" else f"surprise me {topic}"
+            self._set_entry(text)
+            seq = self.model.on_text(text)
+            if self.discovery and self.discovery.winfo_manager():
+                # Keep the card's space during the asynchronous filter change.
+                # Hide its previous destination until the matching preview arrives.
+                self.discovery.pending()
+            else:
+                self.render()
+            self._fire_preview(seq)
+            self.entry.focus_set()
+
+    def _surprise(self, _event: object = None) -> str:
+        if self.model.mode != "idle":
+            return "break"
+        if self.discovery and self.discovery.winfo_manager():
+            self.entry.focus_set()
+            return self._move_alt(1)
+        if not self.model.text.strip():
+            self._choose_topic("all")
+        return "break"
+
     def _move_alt(self, delta: int) -> str:
         self.model.move_alt(delta)
         self._selection_changed()
@@ -1220,7 +1291,9 @@ class Palette:
         return "break"
 
     def _copy(self) -> str:
-        if self.copy_btn.winfo_manager():
+        if self.discovery and self.discovery.winfo_manager():
+            self.discovery.copy_link()
+        elif self.copy_btn.winfo_manager():
             self._activity()
             self.root.clipboard_clear()
             self.root.clipboard_append(self.rendered_status())

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from dex.discovery import PICK_KEY, PLACES, Place
 from dex.types import Alternative, Choice, Preview, RunResult, StepKind, WindowRef
 from dex.ui.format import FAIL, INFO, OK, WARN, format_result, preview_segments
 from dex.workflows.compile import WorkflowDraft, describe_wf_step
@@ -104,6 +105,7 @@ class PaletteView:
     feedback: str  # "hidden" | "buttons" | "saved:good" | "saved:bad"
     hint: str
     mode: str
+    discovery: Place | None = None
 
 
 @dataclass
@@ -231,6 +233,8 @@ class PaletteModel:
     def _alts(self) -> list[Alternative]:
         if self.preview is None or self.preview_text != self.text:
             return []
+        if self.preview.alt_key == PICK_KEY:
+            return self.preview.alternatives
         alts = self.preview.alternatives[:MAX_ALT_ROWS]
         return list(alts) if len(alts) > 1 else []
 
@@ -370,7 +374,7 @@ class PaletteModel:
         if not alts or self.preview is None or not self.preview.alt_key:
             return {}
         default = next((i for i, a in enumerate(alts) if a.chosen), 0)
-        if self.selected_alt == default:
+        if self.selected_alt == default and self.preview.alt_key != PICK_KEY:
             return {}
         return {self.preview.alt_key: alts[self.selected_alt].pick}
 
@@ -435,6 +439,9 @@ class PaletteModel:
         if not utterance or self.needs_workflow_name():
             return None
         picks = self._picks()
+        if PICK_KEY in picks:
+            # A second invocation should get a fresh pick, not reuse a stale card.
+            self.preview = None
         self._pending = (utterance, picks)
         self.history = [utterance, *[h for h in self.history if h != utterance]]
         self.history_pos = -1
@@ -644,6 +651,12 @@ class PaletteModel:
             preview = [("Add a name, then press Enter to start recording.", INFO)]
         elif self.preview is not None and self.preview_text == self.text:
             preview = preview_segments(self.preview)
+        discovery = None
+        if alts and self.preview and self.preview.alt_key == PICK_KEY:
+            if not status:
+                discovery = PLACES[alts[self.selected_alt].value]
+            alts = []
+            preview = []
         feedback = "hidden"
         run = self.last_run
         if run is not None and run.log_id > 0:
@@ -678,4 +691,5 @@ class PaletteModel:
             feedback=feedback,
             hint=hint,
             mode=self.mode,
+            discovery=discovery,
         )

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from dex.adapters.hex_bridge import HexError
 from dex.config import VoiceConfig
+from dex.discovery import PLACES, spoken_discovery
 from dex.nlp.grammar import parse_app_request, parse_whole_clause, starts_with_verb
 from dex.nlp.itn import normalize, number_fold
 from dex.nlp.splitter import split
@@ -84,6 +85,8 @@ def _spoken_apps(text: str) -> str:
 
 def _command_clauses(command: str) -> list[str]:
     """Clauses of `command` when every one is a command, otherwise an empty list."""
+    if spoken_discovery(command):
+        return [command]
     clauses = split(command, lambda t: parse_whole_clause(t) is not None)
     if clauses and all(
         starts_with_verb(c) or parse_whole_clause(c) or workflow_words(c) for c in clauses
@@ -93,7 +96,12 @@ def _command_clauses(command: str) -> list[str]:
 
 
 def follow_up(text: str, last: Step | None) -> str:
-    """Bind short corrections to just the last volume or brightness command."""
+    """Resolve follow-ups only when the previous action supports them."""
+    if last and last.action == "discover" and last.url in PLACES:
+        if text in {"another one", "one more", "show me another", "surprise me again"}:
+            return "surprise me" if last.query == "all" else f"surprise me {last.query}"
+        if text in {"more like this", "another like this"}:
+            return f"surprise me {PLACES[last.url].topic}"
     if not last or last.kind != StepKind.SYSTEM:
         return text
     level, _, operation = last.action.partition("_")

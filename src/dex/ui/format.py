@@ -43,6 +43,8 @@ def describe(step: Step) -> str:
     if k is StepKind.REC_CANCEL:
         return "cancel recording"
     if k is StepKind.URL_OPEN:
+        if step.action == "discover":
+            return f"open {step.name} · {urlsplit(step.url).hostname}"
         if step.github_repo or step.github_project:
             project = step.github_repo or step.github_project
             target = step.github_target.removeprefix("file:")
@@ -146,6 +148,8 @@ def preview_segments(preview: Preview) -> list[tuple[str, str]]:
 def _describe(step: Step, detail: str) -> str:
     k = step.kind
     if k is StepKind.URL_OPEN:
+        if step.action == "discover":
+            return f"opened {step.name}"
         if step.action == "navigate":
             return "opened " + url_text(step.url, 100)
         host = urlsplit(step.url).hostname or step.url

@@ -31,6 +31,13 @@ Open Dex from the Start Menu to type immediately. Try **system status**, **how m
 is left on my C drive?**, **what's my volume?** or **lower brightness by ten percent**.
 See [the palette and desktop commands](docs/LOCAL_QUICKSTART.md#desktop-commands).
 
+Click **✦ Surprise me** in the empty launcher or type **I’m feeling lucky**. Dex
+suggests one of 35 interactive sites, from a synth lab to a 3D tour of the solar system.
+Press **Tab** to shuffle, **Shift+Tab** to go back or **Enter** to open the card.
+[Explore by topic or voice](docs/LOCAL_QUICKSTART.md#surprise-me).
+
+![Surprise me in the Dex launcher](docs/design/discovery.png)
+
 Try **Zen Browser GitHub license** to open the license file directly, or
 **github Peteryhs/Dex file src/dex/main.py** for a specific path.
 

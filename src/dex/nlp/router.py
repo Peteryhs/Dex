@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from rapidfuzz import fuzz
 
+from dex import discovery
 from dex.adapters.null import NullFiles
 from dex.config import Config
 from dex.files import DIR_KIND, query_tokens
@@ -154,6 +155,10 @@ class Router:
         session = session or Session()
         normalized = normalize(utterance)
         plan = Plan(utterance=utterance, normalized=normalized)
+        if (topic := discovery.topic_for(normalized)) is not None:
+            pick = (picks or {}).get(discovery.PICK_KEY)
+            discovery.plan_discovery(plan, topic, self.db, pick, preview)
+            return plan
         self._origin = origin
         self._picks = picks or {}
         self._preview = preview

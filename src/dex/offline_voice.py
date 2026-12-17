@@ -156,6 +156,7 @@ def _detect(spotter: Any, pcm: bytes) -> bool:
 
 def _after_wake_name(text: str) -> str | None:
     """Only remove a recognizable address. Never skip an intervening negation."""
+    from dex.discovery import spoken_discovery
     from dex.nlp.grammar import parse_whole_clause, starts_with_verb
     from dex.workflows.words import workflow_words
 
@@ -164,7 +165,10 @@ def _after_wake_name(text: str) -> str | None:
     )
     if address:
         rest = text[address.end() :]
-        if rest and (starts_with_verb(rest) or parse_whole_clause(rest) or workflow_words(rest)):
+        if rest and (
+            starts_with_verb(rest) or parse_whole_clause(rest) or workflow_words(rest)
+            or spoken_discovery(rest)
+        ):
             return rest
     return None
 

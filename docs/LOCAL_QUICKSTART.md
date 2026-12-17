@@ -201,6 +201,27 @@ Use **Ctrl+L** to clear the input. Type to see the plan before you press **Enter
 - **Up** / **Down** step through your recent commands. **Esc** hides the palette (and cancels
   dictation if you were speaking). **Ctrl+G** / **Ctrl+B** rate the last run.
 
+## Surprise me
+
+Click **✦ Surprise me** or press **Ctrl+Shift+L** with an empty command bar.
+You can also type **I'm feeling lucky**, **surprise me with a design tool** or
+**lucky space**. Pick a topic to narrow the results. The seven topics are
+Space, Tools, Design, Code, Music, Maps and Learn.
+
+- **Tab** or **Shuffle** shows another card. **Shift+Tab** returns to the previous one.
+- **Enter** opens the displayed destination. Click its domain or press **Ctrl+Shift+C**
+  to copy the link without opening it. **Esc** dismisses the launcher.
+- Say **“Hey Dex, surprise me with some music”** to open a destination directly.
+  During a follow-up window, **“another one”** keeps your filter. If you started
+  with all topics, **“more like this”** narrows the next pick to the current topic.
+- The CLI also opens a destination directly. Try `uv run dex run "surprise me tools" --dry-run`
+  to inspect a sample without opening the browser.
+
+Dex chooses from a [built-in list](../src/dex/discovery.py). Browsing cards works offline.
+Opening one visits the displayed site. Dex keeps a local list of successful picks so
+unopened sites come first, followed by the least recently opened. Skipping or copying a
+card does not mark it as opened.
+
 ## Workflows
 
 Teach Dex a routine in the browser, then replay it with a different value:

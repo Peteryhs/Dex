@@ -22,6 +22,14 @@ The panorama shares a 76 px row with the command field. A clean diagonal cut sep
 
 The window opens in 155 ms, results expand in 125 ms, and the selection marker moves in 110 ms. Input and selection update immediately. Motion stops when the launcher closes and follows **Animation effects** in Windows accessibility settings.
 
+## Surprise me
+
+![Discovery card](discovery.png)
+
+A scan-lined planet marks each topic with a different tilt and color. The card
+shows the domain, title and one thing to try. Its position stays fixed while
+you shuffle. The launcher only creates these controls when you open a card.
+
 ## Color system
 
 | Role | sRGB | Use |

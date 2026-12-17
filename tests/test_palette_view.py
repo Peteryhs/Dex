@@ -469,3 +469,49 @@ def test_rows_are_reused_and_navigation_keeps_preview(
     lines.assert_not_called()
     assert [row[3] for row in palette.rendered_alts()] == [False, False, True]
     assert palette.rendered_preview() == "open Gemini"
+
+
+def test_surprise_card_filters_shuffles_copies_and_opens(
+    palette: Any, config: Any, db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dex.discovery import PICK_KEY, PLACES
+    from tests.test_round3 import make_engine
+
+    engine, _, _, browser, _ = make_engine(config, db)
+    palette.show("Zen", "", [])
+    assert palette.lucky.winfo_manager()
+    palette.lucky.invoke()
+    text, seq = palette.calls["preview"][-1]
+    palette.on_preview_result(seq, engine.preview(text))
+    card = palette.discovery
+    assert card.winfo_manager() and card.destination.url in PLACES
+    initial = card.destination
+    card.shuffle.invoke()
+    assert card.destination != initial
+    palette._move_alt(-1)
+    assert card.destination == initial
+    card.topics["tools"].invoke()
+    assert not card.title["text"] and card.winfo_manager()
+    palette.on_preview_result(seq, engine.preview(text))  # stale worker result
+    text, seq = palette.calls["preview"][-1]
+    palette.on_preview_result(seq, engine.preview(text))
+    assert card.destination.topic == "tools"
+    copied: list[str] = []
+    monkeypatch.setattr(card, "clipboard_clear", lambda: None)
+    monkeypatch.setattr(card, "clipboard_append", copied.append)
+    palette._copy()
+    assert copied == [card.destination.url]
+    assert not browser.calls and not palette.calls["run"]
+    palette.submit()
+    assert palette.calls["run"] == [
+        RunRequest(text, picks={PICK_KEY: "url:" + card.destination.url})
+    ]
+    assert not card.winfo_manager()
+
+
+def test_surprise_shortcut_keeps_drafts_intact(palette: Any) -> None:
+    palette.show("Zen", "", [])
+    palette.set_text("open project")
+    palette._surprise()
+    assert palette.get_text() == "open project"
+    assert not palette.lucky.winfo_manager() and not palette.calls["run"]

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
+from dex import discovery
 from dex.adapters.base import (
     AgentAdapter,
     AppAdapter,
@@ -164,7 +165,10 @@ class DexEngine:
         )
         for index, step in enumerate(plan.steps):
             if len(step.alternatives) > 1:
-                out.alternatives = step.alternatives[:MAX_PREVIEW_ALTERNATIVES]
+                out.alternatives = (
+                    step.alternatives if step.action == "discover"
+                    else step.alternatives[:MAX_PREVIEW_ALTERNATIVES]
+                )
                 out.alt_clause = index
                 out.alt_key = step.alt_key
                 break
@@ -382,6 +386,8 @@ class DexEngine:
             return StepResult(False, str(exc))
         if res.ok:
             step.tentative = False
+            if step.action == "discover":
+                discovery.remember(self.db, step.url)
             self.session.last_tab_id = res.tab_id
             self.session.last_host = res.host or _host(step.url)
             self._last_context = (step.context, step.container_id)
