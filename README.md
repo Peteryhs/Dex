@@ -28,10 +28,14 @@ See [the palette and desktop commands](docs/LOCAL_QUICKSTART.md#desktop-commands
 Try **Zen Browser GitHub license** to open the license file directly, or
 **github Peteryhs/Dex file src/dex/main.py** for a specific path.
 
-**[Set up Hey Dex](docs/HEY_DEX.md)** for local Whisper transcription, optional
+Say **open the Spotify app** to prefer an installed desktop app or **open the Spotify
+web app** to use the browser. **Open the GitHub app** can find GitHub Desktop.
+
+**[Set up Hey Dex](docs/HEY_DEX.md)** for local Hex or Whisper transcription, optional
 voice activation, speaker enrollment and follow-up commands. On Windows ARM64 use
 native Python 3.12. Rerun `uv run dex voice setup` when upgrading from Zipformer. Try “Hey Dex, lower the brightness
-by ten”, then “another five”. Say “stop listening” to return to standby.
+by ten”, then “another five”. Dex shows what it heard and returns to standby after
+five quiet seconds or a click outside the pill on Windows.
 
 Try **put Spotify and Notepad side by side**, **open Spotify and Calculator**, or
 **click the Edit button next to Budget**. Dex reads accessible control labels on demand.

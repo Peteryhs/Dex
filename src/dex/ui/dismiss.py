@@ -37,6 +37,9 @@ class Watcher:
         import ctypes
         from ctypes import wintypes
 
+        from dex.adapters import ui_win
+
+        self._injected_clicks = ui_win.injected_clicks
         self._ctypes, self._types = ctypes, wintypes
         user32: Any = ctypes.WinDLL("user32")  # private handle: argtypes stay local
         user32.GetForegroundWindow.restype = wintypes.HWND
@@ -44,6 +47,7 @@ class Watcher:
         user32.GetAsyncKeyState.restype = ctypes.c_short
         self._user32 = user32
         self.hwnd = hwnd
+        self._down: set[int] = set()
         self._clicked()  # forget clicks from before the bar opened
         self.rule = DismissRule(hwnd, self._foreground())
 
@@ -52,14 +56,24 @@ class Watcher:
 
     def _clicked(self) -> bool:
         # left, right, middle; the low bit catches a click that began and ended between ticks
-        states = [self._user32.GetAsyncKeyState(vk) for vk in (0x01, 0x02, 0x04)]
-        return any(state & 0x8001 for state in states)
+        states = {vk: self._user32.GetAsyncKeyState(vk) for vk in (0x01, 0x02, 0x04)}
+        pressed = any(v & 0x8001 and k not in self._down for k, v in states.items())
+        self._down = {k for k, v in states.items() if v & 0x8000}
+        return pressed
 
     def _pointer_outside(self) -> bool:
         point, rect = self._types.POINT(), self._types.RECT()
         self._user32.GetCursorPos(self._ctypes.byref(point))
         self._user32.GetWindowRect(self.hwnd, self._ctypes.byref(rect))
         return not (rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom)
+
+    def clicked_outside(self) -> bool:
+        from dex.adapters import ui_win
+
+        clicked = self._clicked()
+        injected = self._injected_clicks != ui_win.injected_clicks
+        self._injected_clicks = ui_win.injected_clicks
+        return clicked and not injected and self._pointer_outside()
 
     def should_close(self) -> bool:
         clicked = self._clicked() and self._pointer_outside()

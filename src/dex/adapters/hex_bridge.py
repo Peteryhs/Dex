@@ -106,6 +106,19 @@ class HexBridge:
         """Abort a dictation in progress without transcribing it."""
         self._check(self._run(["dictation", "cancel"], START_TIMEOUT_S))
 
+    def active_model(self, pid: int) -> tuple[str, str] | None:
+        """A first-run Hex service may not have written its default selection yet."""
+        try:
+            result = self._run(["status", "--json"], 2)
+            if result.returncode == 0:
+                data = json.loads(result.stdout)
+                model = data["model"]
+                if data["pid"] == pid and model["installed"] is True:
+                    return model["id"], model["language"]
+        except (HexError, KeyError, ValueError, TypeError):
+            pass
+        return None
+
     def status_line(self) -> str:
         res = self._run(["status"], START_TIMEOUT_S)
         lines = (res.stdout or res.stderr).strip().splitlines()

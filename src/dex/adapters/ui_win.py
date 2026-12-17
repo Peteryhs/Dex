@@ -303,7 +303,13 @@ class _Uia:
         return _real_click(center)
 
 
+# Windows reports SendInput clicks to GetAsyncKeyState just like a mouse press.
+# Let the voice pill ignore each click Dex injected itself.
+injected_clicks = 0
+
+
 def _real_click(point: tuple[int, int]) -> bool:
+    global injected_clicks
     user32 = _user32()
 
     class POINT(ctypes.Structure):
@@ -321,6 +327,7 @@ def _real_click(point: tuple[int, int]) -> bool:
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(nx, ny, 0, flags | extra, 0, 0)
         events.append(item)
+    injected_clicks += 1
     ok = _send(events)
     user32.SetCursorPos(previous.x, previous.y)
     return ok

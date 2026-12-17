@@ -88,6 +88,9 @@ class VoiceSession:
         self.released_at: float | None = None
         self.started_at = 0.0
         self._cancelled = False
+        self._heard_speech = False
+        self._generation = 0
+        self._cancelling = False
 
     @property
     def holds(self) -> bool:
@@ -106,17 +109,21 @@ class VoiceSession:
     def press(self) -> str:
         """The voice hotkey went down. Returns what it did (for logging)."""
         with self._lock:
-            if self.state == IDLE:
+            if self.state == IDLE and not self._cancelling:
                 self.pressed_at = self.clock()
                 self.released_at = None
+                self._generation += 1
                 self._cancelled = False
+                self._heard_speech = False
                 self._set(STARTING)
                 self.spawn(self._do_start)
-                self.spawn(self._watch)
+                generation = self._generation
+                self.spawn(lambda: self._watch(generation))
                 return "start"
             if self.state == LOCKED:
                 self._set(TRANSCRIBING)
-                self.spawn(self._do_stop)
+                generation = self._generation
+                self.spawn(lambda: self._do_stop(generation))
                 return "stop"
             return "ignored"
 
@@ -126,7 +133,10 @@ class VoiceSession:
             if self.state == STARTING:
                 self._cancelled = True
                 return True
-            if self.state in (HOLD, LOCKED):
+            if self.state in (HOLD, LOCKED, TRANSCRIBING):
+                self._cancelled = True
+                self._generation += 1
+                self._cancelling = True
                 self._set(IDLE)
                 self.spawn(self._do_cancel)
                 return True
@@ -147,15 +157,19 @@ class VoiceSession:
             log.warning("voice: couldn't start dictation: %s", exc)
             with self._lock:
                 self._set(IDLE)
-            self.on_result(None, str(exc))
+                if not self._cancelled:
+                    self.on_result(None, str(exc))
             return
         with self._lock:
             if self._cancelled or self.state != STARTING:
+                self._cancelling = True
                 cancelled = True
             else:
                 cancelled = False
                 self.started_at = self.clock()
                 self._set(HOLD if self.holds else LOCKED)
+                if not self.holds:
+                    self._begin_locked()
         if cancelled:
             if self.state != IDLE:
                 with self._lock:
@@ -170,6 +184,9 @@ class VoiceSession:
             self.hex.cancel()
         except HexError as exc:
             log.warning("voice: couldn't cancel dictation: %s", exc)
+        finally:
+            with self._lock:
+                self._cancelling = False
 
     def _on_release(self) -> None:
         with self._lock:
@@ -177,48 +194,90 @@ class VoiceSession:
                 return
             held_ms = (self.released_at - self.pressed_at) * 1000.0
             if held_ms >= self.config.hold_ms:
+                generation = self._generation
                 self._set(TRANSCRIBING)
                 run = True
             else:
                 self._set(LOCKED)
+                self._begin_locked()
                 run = False
         if run:
-            self._do_stop()
+            self._do_stop(generation)
 
-    def _do_stop(self) -> None:
+    def _begin_locked(self) -> None:
+        lock_recording = getattr(self.hex, "lock_recording", None)
+        if lock_recording is not None:
+            lock_recording(self._voice_activity)
+
+    def _voice_activity(self, activity: str) -> None:
+        # Called on the microphone thread; do not stop or join it here.
+        if activity == "speech":
+            self._heard_speech = True
+            self._wake.set()
+        elif activity == "stop":
+            generation = self._generation
+            self.spawn(lambda: self._stop_and_run(generation))
+
+    def _do_stop(self, generation: int) -> None:
         with self._lock:
-            self.state = TRANSCRIBING
+            if self.state != TRANSCRIBING or generation != self._generation:
+                return
         try:
             text = self.hex.stop()
         except HexError as exc:
             log.warning("voice: transcription failed: %s", exc)
             with self._lock:
+                if self.state != TRANSCRIBING or self._cancelled or generation != self._generation:
+                    return
                 self._set(IDLE)
-            self.on_result(None, str(exc))
+                self.on_result(None, str(exc))
             return
         with self._lock:
-            self._set(IDLE)
-        self.on_result(text, None)
-
-    def _stop_and_run(self) -> None:
-        with self._lock:
-            if self.state not in (HOLD, LOCKED):
+            if self.state != TRANSCRIBING or self._cancelled or generation != self._generation:
                 return
-            log.info("voice: %ss limit reached; stopping", self.config.max_s)
-            self._set(TRANSCRIBING)
-        self._do_stop()
+            self._set(IDLE)
+            self.on_result(text, None)
 
-    def _watch(self) -> None:
+    def _stop_and_run(self, generation: int) -> None:
+        with self._lock:
+            if self.state not in (HOLD, LOCKED) or generation != self._generation:
+                return
+            self._set(TRANSCRIBING)
+        self._do_stop(generation)
+
+    def _watch(self, generation: int) -> None:
         """Alive only while a dictation is active."""
         while True:
             with self._lock:
+                if generation != self._generation:
+                    return
                 state = self.state
             if state in (IDLE, TRANSCRIBING):
                 return
             if state == LOCKED:
-                remaining = self.config.max_s - (self.clock() - self.started_at)
+                elapsed = self.clock() - self.started_at
+                idle_s = self.config.idle_s
+                if not self._heard_speech and elapsed >= idle_s:
+                    # The legacy CLI owns the mic and exposes no VAD events. Ask
+                    # it for the result instead of discarding a spoken command.
+                    if hasattr(self.hex, "lock_recording"):
+                        with self._lock:
+                            if (
+                                self.state == LOCKED
+                                and generation == self._generation
+                                and not self._heard_speech
+                            ):
+                                self.cancel()
+                            elif self._heard_speech:
+                                continue
+                    else:
+                        self._stop_and_run(generation)
+                    return
+                remaining = self.config.max_s - elapsed
+                if not self._heard_speech:
+                    remaining = min(remaining, idle_s - elapsed)
                 if remaining <= 0:
-                    self._stop_and_run()
+                    self._stop_and_run(generation)
                     return
                 self._wake.wait(remaining)
                 self._wake.clear()
@@ -231,7 +290,7 @@ class VoiceSession:
                         self._on_release()
                     continue
             if state == HOLD and self.clock() - self.started_at > self.config.max_s:
-                self._stop_and_run()
+                self._stop_and_run(generation)
                 return
             self._wake.wait(POLL_S)
             self._wake.clear()

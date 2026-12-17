@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from dex.adapters.hex_bridge import HexError
+from dex.adapters.hex_speech import HexSpeech
 from dex.config import VoiceConfig
 
 RATE = 16_000
@@ -28,10 +30,50 @@ def whisper_installed(root: Path) -> bool:
     return all((root / name).is_file() for name in WHISPER_FILES)
 
 
-def uses_whisper(root: Path, config: VoiceConfig) -> bool:
-    return config.dictation == "whisper" or (
-        config.dictation == "auto" and (config.wake_enabled or whisper_installed(root))
+def dex_capture(root: Path, config: VoiceConfig) -> bool:
+    """Keep the original Hex CLI shortcut for installations without Dex audio support."""
+    return (
+        config.wake_enabled or config.dictation == "whisper" or (root / "silero_vad.onnx").is_file()
     )
+
+
+def selected_hex(config: VoiceConfig) -> HexSpeech | None:
+    if config.dictation != "whisper":
+        server = HexSpeech.discover()
+        if server and server.ready():
+            return server
+    return None
+
+
+def speech_label(root: Path, config: VoiceConfig) -> str:
+    if not dex_capture(root, config):
+        return "Hex CLI"
+    if server := selected_hex(config):
+        return f"Hex · {server.model} ({server.language})"
+    if config.dictation == "hex" or (config.dictation == "auto" and not whisper_installed(root)):
+        return "Hex unavailable · start Hex and select a downloaded model"
+    return "Whisper base.en"
+
+
+class Transcriber:
+    """Re-read the active Hex selection each turn. Only cache a local fallback while awake."""
+
+    def __init__(self, root: Path, config: VoiceConfig):
+        self.root = root
+        self.config = config
+        self.whisper: Whisper | None = None
+
+    def transcribe(self, pcm: bytes) -> str:
+        if server := selected_hex(self.config):
+            self.whisper = None
+            return server.transcribe(pcm)
+        if self.config.dictation == "hex" or (
+            self.config.dictation == "auto" and not whisper_installed(self.root)
+        ):
+            raise HexError("Start Hex and select a downloaded model, then try again.")
+        if self.whisper is None:
+            self.whisper = Whisper(self.root)
+        return self.whisper.transcribe(pcm)
 
 
 class Whisper:
@@ -264,16 +306,20 @@ class Speaker:
 
 
 class OfflineVoice:
-    def __init__(self, root: Path, speaker_only: bool, threshold: float) -> None:
-        if not whisper_installed(root):
+    def __init__(
+        self, root: Path, speaker_only: bool, threshold: float, config: VoiceConfig | None = None
+    ) -> None:
+        self.config = config or VoiceConfig()
+        if self.config.dictation == "whisper" and not whisper_installed(root):
             raise ValueError("Missing Whisper base.en. Run dex voice setup, then restart Dex.")
         self.root = root
         self.speaker = Speaker(root) if speaker_only else None
         self.center = self.speaker.load() if self.speaker else None
         self.threshold = threshold
         self.kws = _spotter(root, self.speaker.wake_paths if self.speaker else 4)
-        self.asr: Whisper | None = None
+        self.asr: Transcriber | None = None
         self.diagnostic = ""
+        self.transcript = ""
 
     def _wake(self, pcm: bytes) -> bool:
         stream = self.wake_stream()
@@ -295,6 +341,7 @@ class OfflineVoice:
     ) -> str | None:
         """None = ignore, empty = wake only, otherwise a verified command."""
         self.diagnostic = ""
+        self.transcript = ""
         if not awake and not keyword:
             self.last_token_s = None
             if not self._wake(pcm):
@@ -320,14 +367,15 @@ class OfflineVoice:
         tail = len(pcm) / (2 * RATE) - last_token_s if last_token_s is not None else None
         # The endpoint includes 480 ms of silence and Silero's 100 ms hangover.
         # Require at least one voiced frame after the final token timestamp.
-        # Hits in trailing silence and turns with extra speech still need Whisper.
+        # Hits in trailing silence and turns with extra speech still need transcription.
         if not awake and tail is not None and 0.61 <= tail <= 0.84:
             return ""
         if self.asr is None:
-            self.asr = Whisper(self.root)
-        text = self.asr.transcribe(pcm).casefold().replace("’", "'").strip()
+            self.asr = Transcriber(self.root, self.config)
+        self.transcript = self.asr.transcribe(pcm).strip()
+        text = self.transcript.casefold().replace("’", "'").strip()
         if not text:
-            self.diagnostic = "No clear speech from Whisper. Please repeat."
+            self.diagnostic = "No clear speech. Please repeat."
             return None
         if match := _PREFIX.match(text):
             rest = text[match.end() :]
@@ -335,7 +383,9 @@ class OfflineVoice:
                 # A verified address with more voiced audio, but the decoder only
                 # returned the address. Retry once on the command alone.
                 start = int((last_token_s + 0.12) * RATE) * 2
-                rest = self.asr.transcribe(pcm[start:]).strip().casefold()
+                retry = self.asr.transcribe(pcm[start:]).strip()
+                self.transcript = f"{self.transcript} {retry}".strip()
+                rest = retry.casefold()
             if not rest.startswith("of "):
                 return rest
         elif awake:
@@ -343,8 +393,9 @@ class OfflineVoice:
             return text
         elif trimmed := _after_wake_name(text):
             return trimmed
-        self.diagnostic = "Keyword detected, but Whisper couldn't verify Hey Dex."
+        self.diagnostic = "Keyword detected, but couldn't verify Hey Dex."
         return None
 
     def release(self) -> None:
         self.asr = None
+        self.transcript = ""

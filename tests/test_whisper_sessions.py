@@ -178,3 +178,53 @@ def test_retry_omitted_command_only_after_verified_address() -> None:
 def test_hit_in_trailing_silence_still_checks_whisper() -> None:
     voice = stub("Hey desk.")
     assert voice.recognize(bytes(RATE * 3), False, keyword=True, last_token_s=0.92) is None
+
+
+def test_hex_failure_rearms_for_next_wake(tmp_path: Path) -> None:
+    from dex.adapters.hex_bridge import HexError
+
+    run = Mock(return_value=None)
+    states: list[str] = []
+    listener = HandsFree(tmp_path, VoiceConfig(), run, states.append, lambda: False)
+    model: Any = SimpleNamespace(
+        wake_stream=lambda: Mock(feed=Mock(return_value=True)),
+        recognize=Mock(side_effect=[HexError("Hex is restarting"), "open browser"]),
+        release=Mock(),
+    )
+    listener.consume(model, lambda frame: frame == VOICE, iter([CLIP, CLIP]))
+    assert states == ["armed", "listening", "armed", "transcription_error", "listening", "armed"]
+    assert listener.error == ""
+    run.assert_called_once_with("open browser")
+
+
+def test_idle_caps_existing_follow_up_without_cutting_shorter_windows() -> None:
+    now = [0.0]
+    config = parse_config({"voice": {"follow_up_s": 12}}).voice
+    session = Conversation(config, Mock(), Mock(), lambda: now[0])
+    session.accept("")
+    now[0] = 4.9
+    session.accept("just a conversation")
+    session.expire()
+    assert session.awake
+    now[0] = 5.0
+    session.expire()
+    assert not session.awake
+    for invalid in (
+        {"idle_s": 0},
+        {"idle_s": True},
+        {"idle_s": 121},
+        {"dismiss_on_click": 1},
+        {"show_transcript": "yes"},
+    ):
+        with pytest.raises(ValueError):
+            parse_config({"voice": invalid})
+
+
+def test_transcript_keeps_case_and_punctuation_and_clears() -> None:
+    voice = stub("Hey Dex, open the Spotify app.", "Another five.")
+    assert voice.recognize(VOICE, False, keyword=True) == "open the spotify app."
+    assert voice.transcript == "Hey Dex, open the Spotify app."
+    assert voice.recognize(VOICE, True) == "another five."
+    assert voice.transcript == "Another five."
+    voice.release()
+    assert voice.transcript == ""

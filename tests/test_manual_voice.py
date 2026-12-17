@@ -60,3 +60,21 @@ def test_own_capture_closes_on_cancel(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert entered.wait(1)
     voice.cancel()
     assert closed.is_set()
+
+
+def test_tap_includes_speech_before_release_and_stops_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    frame = b"s" * manual_voice.FRAME_BYTES
+    silence = bytes(len(frame))
+    monkeypatch.setattr(manual_voice, "make_vad", lambda root: lambda data: data == frame)
+    events: list[str] = []
+    voice = manual_voice.ManualVoice(tmp_path, 10, lambda: True, lambda _: "Open my calendar.")
+    voice.start()
+    voice.feed(frame * 3, False)
+    voice.lock_recording(events.append)
+    voice.feed(silence * 39, False)
+    assert events == ["speech"]
+    voice.feed(silence * 20, False)
+    assert events == ["speech", "stop"]
+    assert voice.stop() == "Open my calendar."

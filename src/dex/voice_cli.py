@@ -11,7 +11,15 @@ from pathlib import Path
 
 from dex.config import Config, load_config
 from dex.handsfree import FRAME_BYTES, Segmenter, microphone
-from dex.offline_voice import PROFILE, RATE, OfflineVoice, Speaker, calibrate_wake
+from dex.offline_voice import (
+    PROFILE,
+    RATE,
+    OfflineVoice,
+    Speaker,
+    calibrate_wake,
+    selected_hex,
+    speech_label,
+)
 
 PROMPTS = (
     "Hey Dex, what is my battery level?",
@@ -62,8 +70,13 @@ def _enroll(root: Path) -> None:
 def _test(config: Config, root: Path, rounds: int) -> None:
     if not 1 <= rounds <= 20:
         raise ValueError("--rounds must be between 1 and 20")
-    model = OfflineVoice(root, config.voice.speaker_only, config.voice.speaker_threshold)
-    print(f"{platform.system()} {platform.machine()} · local Whisper base.en · no actions will run")
+    model = OfflineVoice(
+        root, config.voice.speaker_only, config.voice.speaker_threshold, config.voice
+    )
+    print(
+        f"{platform.system()} {platform.machine()} · {speech_label(root, config.voice)}"
+        " · no actions will run"
+    )
     hits = 0
     for attempt in range(1, rounds + 1):
         print(f"[{attempt}/{rounds}] Say “Hey Dex” with a command.", flush=True)
@@ -101,10 +114,18 @@ def main(args: argparse.Namespace) -> int:
         if action == "setup":
             from dex.voice_models import install_models
 
-            print(
-                "Downloading and verifying Whisper base.en, Silero and Hey Dex models…", flush=True
+            use_hex = (
+                args.hex
+                or config.voice.dictation == "hex"
+                or selected_hex(config.voice) is not None
             )
-            install_models(root, args.speaker)
+            if args.hex and config.voice.dictation == "whisper":
+                raise ValueError('Change [voice] dictation to "hex" or "auto" before using --hex.')
+            models = "Silero and Hey Dex" if use_hex else "Whisper base.en, Silero and Hey Dex"
+            print(f"Downloading and verifying {models} models…", flush=True)
+            install_models(root, args.speaker, whisper=not use_hex)
+            if use_hex:
+                print("Skipped Whisper. Keep Hex running with a downloaded model selected.")
             print(f"Installed in {root}. Run dex voice test before enabling wake_enabled.")
         elif action == "forget":
             (root / PROFILE).unlink(missing_ok=True)

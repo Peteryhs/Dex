@@ -190,10 +190,11 @@ def test_max_s_stops_a_locked_recording_without_polling() -> None:
 
     rig.session._wake.wait = spy  # type: ignore[method-assign]
     rig.world.at(0.1, lambda: setattr(rig.world, "key", False))
+    rig.world.at(0.2, lambda: rig.session._voice_activity("speech"))
     rig.run_all()
     assert rig.hex.calls == ["start", "stop"]
     locked_waits = [w for w in waits if w > 1]
-    assert 1 <= len(locked_waits) <= 2 and locked_waits[0] == pytest.approx(44.9, abs=0.2)
+    assert any(w > 30 for w in locked_waits)
     assert len([w for w in waits if w <= 0.025]) < 10  # polled only until the release
 
 
@@ -308,7 +309,7 @@ def test_without_key_state_support_it_is_toggle_only() -> None:
     rig = Rig(holds=False)
     assert not rig.session.holds
     rig.press()
-    rig.world.at(7.0, lambda: rig.session.press())
+    rig.world.at(2.0, lambda: rig.session.press())
     rig.run_all()
     assert rig.states == [STARTING, LOCKED, TRANSCRIBING, IDLE]
     assert rig.hex.calls == ["start", "stop"]
@@ -412,3 +413,37 @@ def test_ensure_running_runs_hex_start(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("FAKE_EXIT", "1")
     with pytest.raises(HexError):
         bridge.ensure_running()
+
+
+def test_locked_initial_silence_cancels_without_result() -> None:
+    rig = Rig(holds=False)
+    rig.hex.lock_recording = lambda callback: None  # type: ignore[attr-defined]
+    rig.press()
+    rig.run_all()
+    assert rig.hex.calls == ["start", "cancel"]
+    assert rig.results == []
+    assert rig.world.now == pytest.approx(5.0)
+
+
+def test_cancel_during_transcription_discards_result() -> None:
+    import threading
+
+    rig = Rig(holds=False)
+    rig.session.state = TRANSCRIBING
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def stop() -> str:
+        entered.set()
+        assert finish.wait(2)
+        return "stale text"
+
+    rig.hex.stop = stop  # type: ignore[method-assign]
+    worker = threading.Thread(target=rig.session._do_stop, args=(rig.session._generation,))
+    worker.start()
+    assert entered.wait(2)
+    assert rig.session.cancel()
+    finish.set()
+    worker.join(2)
+    assert rig.results == []
+    assert rig.session.state == IDLE

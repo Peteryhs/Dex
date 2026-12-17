@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
+from collections.abc import Callable
 from typing import Any
 
-from dex.ui import theme
+from dex.ui import dismiss, theme
 from dex.ui.format import FAIL, INFO, OK, WARN
 from dex.ui.theme import COLORS, FG, SURFACE
 
@@ -38,6 +39,9 @@ class Badge:
         self.mode = "idle"  # idle | listening | transcribing | flash | recording
         self.visible = False
         self._awake = False
+        self.on_dismiss: Callable[[], None] | None = None
+        self._watch: dismiss.Watcher | None = None
+        self._click_job: str | None = None
         self._phase = ""
         self._recording: tuple[str, int] | None = None
         self._job: str | None = None
@@ -54,8 +58,18 @@ class Badge:
         self.dot = tk.Label(
             self.window, text="\u25cf", bg=SURFACE, fg=COLORS[FAIL], font=(family, 11)
         )
+        lines = tk.Frame(self.window, bg=SURFACE)
+        self.heard = tk.Label(
+            lines,
+            text="",
+            bg=SURFACE,
+            fg=theme.MUTED,
+            font=(family, 9),
+            wraplength=min(px(540), self.window.winfo_screenwidth() - px(60)),
+            justify="left",
+        )
         self.label = tk.Label(
-            self.window,
+            lines,
             text="",
             bg=SURFACE,
             fg=FG,
@@ -64,7 +78,36 @@ class Badge:
             justify="left",
         )
         self.dot.pack(side="left", padx=(px(14), px(6)), pady=px(8))
-        self.label.pack(side="left", padx=(0, px(16)), pady=px(8))
+        lines.pack(side="left", padx=(0, px(16)), pady=px(8))
+        self.label.pack(anchor="w")
+
+    def show_transcript(self, text: str) -> None:
+        if self.mode == "flash" and text.strip():
+            self.heard.configure(text=f"“{truncate(text, 115)}”")
+            self.heard.pack(anchor="w")
+            self._place()
+
+    def _sync_clicks(self) -> None:
+        # Focus often changes as a result of the command itself. Only dismiss on a click.
+        active = self._awake or self.mode in ("listening", "transcribing")
+        if active and self.on_dismiss and self._watch is None and sys.platform == "win32":
+            from dex.adapters.winutil import tk_toplevel_hwnd
+
+            self._watch = dismiss.watcher(tk_toplevel_hwnd(self.window.winfo_id()))
+            if self._watch:
+                self._click_job = self.window.after(35, self._check_click)
+        elif not active and self._click_job:
+            self.window.after_cancel(self._click_job)
+            self._click_job = self._watch = None
+
+    def _check_click(self) -> None:
+        if self._watch and self.on_dismiss and self._watch.clicked_outside():
+            self._click_job = self._watch = None
+            self._awake = False
+            self._restore()
+            self.on_dismiss()
+        elif self._watch:
+            self._click_job = self.window.after(35, self._check_click)
 
     def _px(self, value: int) -> int:
         return round(value * self.scale)
@@ -83,6 +126,7 @@ class Badge:
         self.dot.configure(text=dot, fg=COLORS.get(level, FG))
         self.label.configure(text=text)
         self._present()
+        self._sync_clicks()
 
     def set_awake(self, awake: bool, phase: str = "") -> None:
         """Keep the current result until it expires, then restore the live cue."""
@@ -98,6 +142,7 @@ class Badge:
         elif self.mode == "flash":
             self.dot.configure(text="●  Listening  ·" if awake else "●")
             self._place()
+        self._sync_clicks()
 
     def set_listening(self, locked: bool) -> None:
         self._apply("listening", LISTENING_LOCKED if locked else LISTENING_HOLD, FAIL)
@@ -155,6 +200,7 @@ class Badge:
         if self._recording is not None:
             self.mode = "idle"
             self.update(*self._recording)
+            self._sync_clicks()
             self._present()
         elif self._awake:
             self.mode = "idle"
@@ -164,6 +210,8 @@ class Badge:
             self._withdraw()
 
     def _cancel_job(self) -> None:
+        self.heard.pack_forget()
+        self.heard.configure(text="")
         self._generation += 1
         if self._job is not None:
             try:
@@ -192,6 +240,7 @@ class Badge:
     def _withdraw(self) -> None:
         self.visible = False
         self.window.withdraw()
+        self._sync_clicks()
 
     def _no_focus(self) -> None:
         if sys.platform != "win32":
@@ -210,6 +259,8 @@ class Badge:
 
     def destroy(self) -> None:
         self._cancel_job()
+        if self._click_job:
+            self.window.after_cancel(self._click_job)
         try:
             self.window.destroy()
         except tk.TclError:

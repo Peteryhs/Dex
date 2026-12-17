@@ -196,6 +196,36 @@ def clean_target(text: str) -> str:
     return text.strip()
 
 
+def parse_app_request(clause: str) -> Parsed | None:
+    """Capture explicit app intent before normal target cleanup loses the qualifier."""
+    if "app" not in clause.casefold():
+        return None
+    hit = match_verb(clause)
+    verb, intent, raw = hit or ("", Intent.OPEN, clause)
+    if intent not in (Intent.OPEN, Intent.FOCUS, Intent.GOTO):
+        return None
+    match = re.fullmatch(r"(.+?)\s+(?:(desktop|web)\s+)?app(?:lication)?", raw, re.I)
+    if match:
+        name, kind = match.groups()
+    else:
+        match = re.fullmatch(
+            r"(?:the |my )?(?:(desktop|web) )?app(?:lication)? (?:called |named )?(.+)",
+            raw, re.I,
+        )
+        if not match:
+            return None
+        kind, name = match.groups()
+    if re.search(r"\b(?:web|website|site|online|and)\b", name, re.I):
+        return None
+    target = clean_target(name)
+    if not target or target.casefold() in ORIGIN_WORDS | PRONOUNS or literal_url(target):
+        return None
+    return Parsed(
+        intent, target=target, verb=verb, implicit=not hit, raw=clause,
+        action=(kind or "desktop").casefold(),
+    )
+
+
 def _split_agent(rest: str, aliases: Iterable[str]) -> tuple[str, str]:
     for alias in sorted(aliases, key=len, reverse=True):
         m = re.match(rf"{re.escape(alias)}\b", rest, re.I)

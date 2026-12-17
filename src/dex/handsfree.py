@@ -10,8 +10,9 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+from dex.adapters.hex_bridge import HexError
 from dex.config import VoiceConfig
-from dex.nlp.grammar import parse_whole_clause, starts_with_verb
+from dex.nlp.grammar import parse_app_request, parse_whole_clause, starts_with_verb
 from dex.nlp.itn import normalize, number_fold
 from dex.nlp.splitter import split
 from dex.offline_voice import RATE, OfflineVoice, _after_wake_name
@@ -155,11 +156,14 @@ class Conversation:
     def awake(self) -> bool:
         return bool(self.deadline)
 
+    def _renew(self) -> None:
+        self.deadline = self.clock() + min(self.config.follow_up_s, self.config.idle_s)
+
     def wake(self) -> None:
         """The keyword spotter matched mid-sentence: show listening before the command ends."""
         if not self.awake:
             self.provisional = True
-            self.deadline = self.clock() + self.config.follow_up_s
+            self._renew()
             self.state("listening")
 
     def sleep(self) -> None:
@@ -180,12 +184,14 @@ class Conversation:
         if text in _END:
             self.sleep()
             return
+        if not text and transcript.strip():
+            return
         if not text:
             # The user gets the entire follow-up window *after* verification. A new
             # wake also renews an existing session, without hiding and reopening it.
             announce = not self.awake
             self.provisional = False
-            self.deadline = self.clock() + self.config.follow_up_s
+            self._renew()
             if announce:
                 self.state("listening")
             return
@@ -207,6 +213,16 @@ class Conversation:
         command = self.restore if restoring and self.restore else follow_up(text, self.last)
         # Ambient conversation must not become an implicit app launch or web search.
         clauses = _command_clauses(command)
+        if not clauses and self.awake and not self.last and not self.provisional:
+            # Immediately after a verified wake, "Spotify app" has an explicit
+            # destination. The router accepts only exact implicit desktop matches.
+            app = parse_app_request(command)
+            if (
+                app and app.implicit and app.action == "desktop"
+                and re.fullmatch(r"[\w .'-]+", command)
+                and not re.search(r"\b(?:then|next|also|after)\b", command)
+            ):
+                clauses = [command]
         if not clauses and self.provisional and not restoring:
             if candidate := _after_wake_name(command):
                 command = normalize(candidate)
@@ -222,7 +238,7 @@ class Conversation:
         self.provisional = False
         # An incidental “hey decks of cards” must not enable subsequent ambient commands.
         if not self.awake:
-            self.deadline = self.clock() + self.config.follow_up_s
+            self._renew()
             self.state("listening")
         result = self.run(command)
         if (
@@ -234,7 +250,7 @@ class Conversation:
         ):
             # Require a new explicit click. Never replay a prefix or hold stale element IDs.
             self.restore = self.last = None
-            self.deadline = self.clock() + self.config.follow_up_s
+            self._renew()
             return
         if (
             result is None
@@ -270,7 +286,7 @@ class Conversation:
                 before = result.results[0].previous_level
                 if before is not None and 0 <= before <= 100:
                     self.restore = f"set {level} to {before}"
-        self.deadline = self.clock() + self.config.follow_up_s
+        self._renew()
 
 
 class Segmenter:
@@ -327,6 +343,7 @@ class HandsFree:
         self.capturing = False
         self.phase = ""
         self.valid_until = 0.0
+        self.transcript = ""
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -350,13 +367,17 @@ class HandsFree:
         if status not in ("unrecognized", "nothing_to_restore"):
             if self.status == status:
                 return
+            if status != "listening":
+                self.transcript = ""
             self.status = status
             self.phase = ""
         self.notify(status)
 
     def _listen(self) -> None:
         try:
-            model = OfflineVoice(self.root, self.config.speaker_only, self.config.speaker_threshold)
+            model = OfflineVoice(
+                self.root, self.config.speaker_only, self.config.speaker_threshold, self.config
+            )
             for attempt in range(3):
                 try:
                     self.consume(model, make_vad(self.root), microphone(self.stop_event))
@@ -463,14 +484,25 @@ class HandsFree:
                         self._phase("checking")
                     elif not session.provisional or len(pcm) > 4 * RATE:
                         self._phase("processing")
-                    command = model.recognize(
-                        pcm,
-                        not session.provisional,
-                        keyword=session.provisional,
-                        last_token_s=last_token_s,
-                    )
-                else:
-                    command = model.recognize(pcm, session.awake)
+                try:
+                    if session.awake and isinstance(model, OfflineVoice):
+                        command = model.recognize(
+                            pcm,
+                            not session.provisional,
+                            keyword=session.provisional,
+                            last_token_s=last_token_s,
+                        )
+                    else:
+                        command = model.recognize(pcm, session.awake)
+                except HexError as exc:
+                    # A restart or a model switch in Hex must not kill wake detection.
+                    session.sleep()
+                    model.release()
+                    if epoch == self.epoch and not self.stop_event.is_set():
+                        self.error = str(exc)
+                        self.notify("transcription_error")
+                    break
+                self.error = ""
                 if self.stop_event.is_set() or self.busy() or epoch != self.epoch:
                     session.sleep()
                     break
@@ -485,10 +517,11 @@ class HandsFree:
                     elif rejected_wake:
                         self.notify("wake_rejected")
                 else:
-                    # An address verified by Whisper can safely outlive a misheard
+                    # A verified address can safely outlive a misheard
                     # command. Bare words still cannot launch an app or search.
                     if session.provisional and isinstance(model, OfflineVoice):
                         session.accept("")
+                    self.transcript = getattr(model, "transcript", "") or command
                     session.accept(command)
                 self._phase("")
                 self.valid_until = time.monotonic() + 5

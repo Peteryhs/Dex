@@ -50,6 +50,11 @@ class Pal:
 
 
 class FakeBadge:
+    transcript = ""
+
+    def show_transcript(self, text: str) -> None:
+        self.transcript = text
+
     mode = "idle"
 
     def __init__(self) -> None:
@@ -111,7 +116,8 @@ def test_a_clean_run_shows_the_result_on_the_badge_and_never_the_palette(running
     daemon._on_voice_result("open spotify", None)
     settle(lambda: badge.calls)
     assert ran == [("open spotify", origin)]  # run with the origin captured on the key press
-    assert badge.calls == [("flash", "\u2713 opened Spotify", "ok", 1800)]
+    assert badge.calls == [("flash", "\u2713 opened Spotify", "ok", 2500)]
+    assert badge.transcript == "open spotify"
     assert pal.calls == [("record_result", True)]  # still rate-able from the next summon
 
 
@@ -334,3 +340,14 @@ def test_stalled_worker_and_late_ui_events_cannot_revive_wake(
     watchdog()
     callbacks.pop()()
     assert daemon.wake.status == "armed" and badge.calls[-1] == ("awake", False)
+
+
+def test_followup_shows_actual_words_and_respects_privacy(running_daemon: Any) -> None:
+    cfg, daemon, _thread = running_daemon
+    _, badge = wire(daemon, [], result())
+    daemon._voice_finished("volume down 5", result(), "Another five.")
+    assert badge.transcript == "Another five."
+    cfg.voice.show_transcript = False
+    badge.transcript = ""
+    daemon._voice_finished("open spotify", result())
+    assert badge.transcript == ""

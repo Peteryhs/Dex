@@ -426,7 +426,13 @@ same-origin destination and resulting tab URL at each hop.
   click, valid for the latest snapshot only.
 - `dex extension build` writes `extension/config.json` and zips `dist/dex.xpi`.
 
-### Hex (adapters/hex_bridge.py)
+### Hex
+
+After voice setup, `adapters/hex_speech.py` reads the running application's local
+API discovery file and selected transcription settings. Dex sends PCM audio wrapped
+as WAV to the authenticated loopback service. See [voice setup](HEY_DEX.md).
+
+The legacy `adapters/hex_bridge.py` shortcut works without Dex microphone support.
 `start()` -> `hex dictation start`; `stop()` -> `hex dictation stop --print`; `cancel()`;
 `ensure_running()` -> `hex start` (20 s timeout); `last_dictation()` -> `hex history --limit 1
 --json` parsed to `(final_text, age_s)` for a newest entry of `kind: "dictation"`, else None
@@ -446,8 +452,9 @@ daemon only wires it.
    has no hold support, toggle only). Released after `voice.hold_ms` (350) or more: stop,
    transcribe, run. Released earlier (a tap, judged by when the key went up, not when Hex
    finished starting): the recording stays locked and the next press stops, transcribes and runs.
-   In locked mode the watcher sleeps on an Event with the `voice.max_s` (45) timeout instead of
-   polling; the limit auto-stops and runs in both modes. Esc in the palette or the palette hotkey
+   With Dex audio capture, a tap ends on trailing silence or cancels after
+   `voice.idle_s` seconds without speech. A hold still runs on release. The hard
+   cap is `voice.max_s`. See [Hey Dex](HEY_DEX.md) for Hex API v2 and Whisper selection. Esc in the palette or the palette hotkey
    while listening cancels (`hex dictation cancel`). If `start()` fails with "Hex isn't running"
    and `voice.auto_start_hex`, `hex start` runs once and the start is retried once; other errors
    show on the badge. Presses while starting or transcribing are ignored.
@@ -458,7 +465,7 @@ daemon only wires it.
    result flashes, and the workflow-recording text.
 3. **After the transcript** it runs straight away with the captured origin, without showing the
    palette. On success the badge wraps up to 240 characters and stays visible for
-   5 s for system commands or 1.8 s otherwise. The next summon offers rating buttons. Needs
+   5 s for system commands or 2.5 s otherwise. A second line can show the transcript. The next summon offers rating buttons. Needs
    confirmation, a workflow question, a failure or "didn't understand": the palette opens
    focused with the transcript in the entry and the result or prompt shown. No speech: the badge
    says "no speech heard" for 1.2 s. Badge timers are one-shot `after` calls.

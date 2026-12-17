@@ -662,6 +662,9 @@ def build_parser() -> argparse.ArgumentParser:
     voice.set_defaults(func=_cmd_voice)
     voice_sub = voice.add_subparsers(dest="voice_command", required=True)
     setup = voice_sub.add_parser("setup", help="download verified English speech models")
+    setup.add_argument(
+        "--hex", action="store_true", help="use running Hex and skip the Whisper download"
+    )
     setup.add_argument("--speaker", action="store_true", help="also install speaker verification")
     voice_sub.add_parser("enroll", help="create or replace a speaker profile")
     voice_sub.add_parser("forget", help="delete the local speaker profile")

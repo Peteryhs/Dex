@@ -93,13 +93,15 @@ def _extract(archive: Path, prefix: str, dest: Path) -> None:
         raise ValueError(f"Missing model files: {sorted(wanted - found)}")
 
 
-def install_models(root: Path, speaker: bool = False) -> None:
+def install_models(root: Path, speaker: bool = False, *, whisper: bool = True) -> None:
     """Download and verify pinned assets, then install the required files in root."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".voice-setup-", dir=root) as temp:
         staging = Path(temp)
         for asset, prefix in ((_KWS, "kws"), (_WHISPER, "whisper")):
+            if prefix == "whisper" and not whisper:
+                continue
             archive = staging / asset[1]
             _download(asset, archive)
             _extract(archive, prefix, staging)

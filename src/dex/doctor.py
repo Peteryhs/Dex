@@ -119,16 +119,22 @@ def run_doctor(config: Config) -> tuple[list[str], int]:
             f"{pkg}: {'importable' if found else 'missing (install the ml extra)'}",
         )
 
-    from dex.offline_voice import uses_whisper, whisper_installed
+    from dex.adapters.hex_speech import model_dirs
+    from dex.offline_voice import dex_capture, speech_label, whisper_installed
 
-    local = uses_whisper(config.data_dir / "voice", config.voice)
+    local = dex_capture(config.data_dir / "voice", config.voice)
     if local or config.voice.wake_enabled:
         root = config.data_dir / "voice"
-        ready = whisper_installed(root) and (root / "silero_vad.onnx").is_file()
-        add(
-            OK if ready else FAIL,
-            "Whisper base.en and Silero installed" if ready else "Run dex voice setup and restart",
-        )
+        label = speech_label(root, config.voice)
+        ready = not label.startswith("Hex unavailable")
+        add(OK if ready else FAIL, f"Transcription · {label}")
+        if config.voice.dictation != "whisper":
+            for path in model_dirs():
+                add(OK, f"Hex models · {path}")
+        if not (root / "silero_vad.onnx").is_file() or (
+            label.startswith("Whisper") and not whisper_installed(root)
+        ):
+            add(FAIL, "Run dex voice setup and restart")
         for name in ("sounddevice", "sherpa_onnx"):
             if importlib.util.find_spec(name) is None:
                 add(FAIL, f"Missing {name}. Run uv sync --extra handsfree --inexact")
@@ -140,11 +146,9 @@ def run_doctor(config: Config) -> tuple[list[str], int]:
             add(level, f"Hey Dex: {state} {wake.get('error', '')}".rstrip())
 
     hex_exe = find_hex()
-    if local:
-        add(OK, "Push-to-talk uses local Whisper")
-    elif hex_exe is None:
+    if not local and hex_exe is None:
         add(WARN, "hex: binary not found on PATH or %APPDATA%\\hex\\bin")
-    else:
+    elif not local and hex_exe is not None:
         try:
             add(OK, f"hex: {hex_exe}; status: {HexBridge([hex_exe]).status_line()}")
         except HexError as exc:

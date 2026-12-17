@@ -32,15 +32,18 @@ idle_unload_s = 120
 [voice]
 # Opt in after running dex voice setup and dex voice test. See docs/HEY_DEX.md.
 wake_enabled = false       # use the default microphone while the daemon runs
-dictation = "auto"         # Ctrl+Alt+D uses Whisper after voice setup. Also "whisper" or "hex".
+dictation = "auto"         # prefer running Hex, then installed Whisper. Force "hex" or "whisper".
 continuous = true          # follow-ups without repeating “Hey Dex”
-follow_up_s = 12           # silence timeout, 1–120 seconds
+idle_s = 5                 # wait for speech after wake, action or tap (1–120 seconds)
+follow_up_s = 12           # extra upper limit on the wake window (1–120 seconds)
+show_transcript = true     # briefly show the words heard below the result
+dismiss_on_click = true    # Windows only, click outside the voice pill to cancel
 speaker_only = false       # requires dex voice setup --speaker and dex voice enroll
 speaker_threshold = 0.55   # cosine similarity, higher is stricter
 # hold_ms = 350             # held at least this long = push-to-talk; a shorter tap locks it
 # max_s = 45                # a recording stops and runs by itself after this long
 # submit_hex_paste = true   # submit text Hex pasted into the palette from its own shortcut
-# auto_start_hex = true     # run `hex start` once if dictation fails because Hex is not running
+# auto_start_hex = true     # legacy Hex shortcut only, try starting Hex once
 
 # Apps: aliases are matched exactly (case-insensitive) before any fuzzy matching.
 [apps.zen]

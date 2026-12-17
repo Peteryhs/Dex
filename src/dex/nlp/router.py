@@ -24,6 +24,7 @@ from dex.nlp.grammar import (
     Parsed,
     key_aliases,
     literal_url,
+    parse_app_request,
     parse_clause,
     parse_whole_clause,
 )
@@ -174,7 +175,8 @@ class Router:
             expanded.extend(self._expand_open_list(clause))
         for clause, exact_step in expanded:
             self._detail = {}
-            if exact_step is None:
+            app_request = parse_app_request(clause) if exact_step is None else None
+            if exact_step is None and app_request is None:
                 active_url = active.name if active and active.kind == "site" else ""
                 try:
                     exact_step = navigation(clause, self.resolver, active_url, in_span)
@@ -194,15 +196,18 @@ class Router:
                         "repository": exact_step.github_repo or exact_step.github_project,
                         "destination": exact_step.github_target,
                     }
-            parsed = (
-                Parsed(Intent.OPEN, target=clause, raw=clause)
-                if exact_step is not None else
-                parse_clause(
+            if app_request is not None:
+                parsed = app_request
+            elif exact_step is not None:
+                parsed = Parsed(Intent.OPEN, target=clause, raw=clause)
+            else:
+                parsed = parse_clause(
                     clause, agent_aliases, None if preview else self.embedder, self._key_aliases
                 )
-            )
             if exact_step is not None:
                 steps, error = [exact_step], ""
+            elif app_request is not None:
+                steps, error = self._plan_app_request(app_request, active, in_span)
             else:
                 steps, error = self._plan_clause(parsed, active, in_span, span_host, surface_known)
             plan.trace.append(self._trace_entry(clause, parsed, steps, error))
@@ -217,6 +222,52 @@ class Router:
         plan.steps = self._collapse(plan.steps)
         return plan
 
+    def _desktop_match(
+        self, target: str, *, exact: bool, pool: dict[str, str] | None = None
+    ) -> str:
+        key = _norm(target)
+        if alias := self._alias_hits(key).get("app"):
+            return alias
+        if pool is None:
+            pool = self._app_pool()
+        if key in pool:
+            return pool[key]
+        # Some products include the qualifier in their actual Start menu name.
+        for suffix in (" app", " desktop"):
+            if key + suffix in pool:
+                return pool[key + suffix]
+        if not key or exact:
+            return ""
+        variants = {key + " browser", key + " music", key + " for windows"}
+        matches = [
+            display for name, display in pool.items()
+            if name in variants
+            or fuzz.WRatio(key, name) >= APP_STRONG
+        ]
+        return matches[0] if len(matches) == 1 else ""
+
+    def _plan_app_request(
+        self, p: Parsed, active: ActiveTarget | None, in_span: bool
+    ) -> tuple[list[Step], str]:
+        if p.action == "web":
+            candidates = self.resolver.resolve(
+                p.target, allow_history=not p.implicit, preview=self._preview
+            )
+            if candidates:
+                site = _Resolved("site", "", candidates[0])
+                if not p.implicit or self._strict_ok(site):
+                    self._detail["rule"] = "web-app"
+                    self._opts = None
+                    return [self._build_step(site, p.intent)], ""
+            return [], f"didn't find a web app for '{p.target}'"
+        if name := self._desktop_match(p.target, exact=p.implicit):
+            self._detail["rule"] = "desktop-app"
+            kind = StepKind.APP_FOCUS if p.intent is Intent.FOCUS else StepKind.APP_OPEN
+            return [Step(kind, app=name, name=name, alt_key=_norm(p.target))], ""
+        if p.implicit:
+            return [], f"no desktop app matching '{p.target}'"
+        return self._plan_target(p, active, in_span)
+
     def _expand_open_list(self, clause: str) -> list[tuple[str, Step | None]]:
         original: list[tuple[str, Step | None]] = [(clause, None)]
         parsed = open_targets(clause)
@@ -226,6 +277,10 @@ class Router:
         pool = self._app_pool()
 
         def exact(target: str) -> Step | None:
+            request = parse_app_request(target)
+            if request and request.action == "desktop":
+                if name := self._desktop_match(request.target, exact=True, pool=pool):
+                    return Step(StepKind.APP_OPEN, app=name, name=name)
             key = _norm(target)
             hits = self._alias_hits(key)
             if "app" in hits:

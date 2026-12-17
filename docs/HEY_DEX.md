@@ -1,14 +1,14 @@
 # Hey Dex
 
 Say **“Hey Dex, turn the volume down by ten percent.”** Pause briefly between turns.
-Try **“another five”**, **“make that forty”**, then **“stop listening.”** Only the
+Try **“another five”** and **“make that forty”**, then pause for five seconds. Only the
 first command needs the wake phrase. You can also say **“Hey Dex”** on its own,
 wait for the listening badge, then speak.
 
 ## Install or upgrade on Windows, including ARM64
 
-Dex uses local **Whisper base.en** for English commands and push-to-talk after voice
-setup. Wake detection remains opt-in. The speech dependencies have prebuilt wheels
+After voice setup, Dex uses the model selected in **Hex** when available. It can
+also run **Whisper base.en** locally. Wake detection remains opt-in. The speech dependencies have prebuilt wheels
 for native Windows ARM64 Python 3.12, including the PortAudio microphone library.
 The previous WebRTC VAD fork and C++ build step are no longer needed.
 
@@ -22,8 +22,10 @@ uv run dex voice setup
 uv run dex voice test --rounds 5
 ```
 
-Run setup once even if you used an earlier release. It verifies the downloaded files
-and preserves your enrolled profile. Each test round prints what Dex heard and the
+If you already have the Silero and Hey Dex models, restart Dex to pick up this
+update. Setup verifies downloads and preserves your enrolled profile. With Hex
+running and a model selected, setup skips Whisper. Use `uv run dex voice setup --hex`
+to skip the Whisper download even if Hex is closed. Each test round prints what Dex heard and the
 time spent verifying and transcribing it after capture. **No actions run.** Try a
 single sentence, then “Hey Dex” on its own and a command after the listening prompt.
 The final count measures recognized turns. Compare the displayed text to the words
@@ -64,6 +66,9 @@ Open the config from the tray or use `uv run dex init` to locate it. Edit the ex
 wake_enabled = true
 dictation = "auto"
 continuous = true
+idle_s = 5
+show_transcript = true
+dismiss_on_click = true
 follow_up_s = 12
 speaker_only = false
 speaker_threshold = 0.55
@@ -73,12 +78,38 @@ Run `uv run dex restart`, then `uv run dex doctor`. The tray tooltip and doctor 
 whether Hey Dex is armed, listening, paused or unavailable. A missing model, microphone
 or required profile leaves the listener unavailable. The palette still works.
 
-`dictation` selects the manual **Ctrl+Alt+D** shortcut. The default `"auto"` uses
-Whisper when the models are installed or Hey Dex is enabled. Other installations
-retain Hex. Set `"whisper"` to explicitly require local transcription, or `"hex"` to
-keep using an existing Hex installation. Hands-free commands always use Whisper.
-Push-to-talk shares the active microphone when possible. It still works with wake
-detection off and does not apply the optional speaker filter.
+## Use the model already running in Hex
+
+Start Hex, select an installed English-capable model and try dictating in Hex.
+Use `uv run dex doctor` to see the detected model and language. The setting
+`dictation` controls both Hey Dex and **Ctrl+Alt+D** after voice setup.
+
+- `"auto"` uses a running Hex with local API v2. If it is unavailable before
+  transcription starts, Dex uses its installed Whisper base.en if present.
+- `"hex"` requires Hex and never loads Dex's Whisper. Use this to avoid a second
+  transcription model even if you close Hex. Start Hex again to resume.
+- `"whisper"` always uses Dex's own model. Run `uv run dex voice setup` with
+  this setting to install it. Existing Whisper files can stay on disk.
+
+Dex checks the selection each turn. It sends in-memory WAV audio over authenticated
+loopback to [Hex's local service](https://github.com/anomalyco/hex/blob/HEAD/docs/specs/local-transcription-service.md).
+It splits long recordings near pauses into segments of at most 30 seconds so Hex
+can reuse its dictation model. A failed transcription ends the turn. No audio is
+written to a temporary file or passed through the clipboard by this integration.
+Dex still needs its small keyword and silence detectors and any enrolled speaker model.
+
+On Windows, Hex normally stores models in `%LOCALAPPDATA%\hex\models`. Older
+installs may use `%APPDATA%\hex\models`. Run `hex model list --json` for
+imported models too. Dex reads Hex's `local-api.json` and `settings.json` in
+`%APPDATA%\hex` (or `HEX_APPLICATION_SUPPORT_DIR` when set). Keep the discovery
+file private. If the default selection hasn't been saved yet, Dex asks
+`hex status --json` for the live model. Make sure the Hex CLI is installed in that case.
+On macOS the support folder is `~/Library/Application Support/hex`. On Linux it is
+`$XDG_DATA_HOME/hex` or `~/.local/share/hex`.
+
+Push-to-talk shares the microphone when possible and works with wake detection
+off. The optional speaker filter only applies to hands-free commands. Installations
+without Dex voice setup can still use the original Hex CLI shortcut.
 
 If you update an existing installation, run `uv run dex extension build` and reinstall the
 local extension to pick up the page targeting changes.
@@ -88,15 +119,28 @@ local extension to pick up the page targeting changes.
 - An armed listener has the microphone open. During an active conversation, the
   pill shows a listening cue when the keyword detector matches. A standalone wake
   gets the full follow-up window after verification. A longer request can show
-  “Transcribing…” while Whisper works. An unclear wake or failed speaker check gets
+  “Transcribing…” during decoding. An unclear wake or failed speaker check gets
   brief feedback. A result can remain visible after listening ends. The listening
   indicator clears when Dex returns to standby.
 - If microphone callbacks stop, Dex clears the listening state and attempts to reopen
   the microphone. The tray offers “Retry Hey Dex” if the listener becomes unavailable.
   Dropped audio is discarded to prevent an incomplete command from being replayed.
-- Pause between utterances. Each successful action renews the window for
-  `follow_up_s` seconds (1–120). Set `continuous = false` for one action per wake.
-  Use explicit commands such as “open Spotify”. Bare names are ignored.
+- Pause between utterances. After a wake or successful action, Dex waits five
+  seconds for speech. Set `idle_s` to change that delay (1–120 seconds). The
+  shorter of `idle_s` and `follow_up_s` applies to Hey Dex. A command already
+  in progress can finish. Set `continuous = false` for one action per wake.
+  Say “open the Spotify app” to prefer an installed app or “open the Spotify web app”
+  for the browser. Immediately after waking, “Spotify app” works for an exact
+  desktop match. A bare “Spotify” is ignored.
+- On Windows, **click outside the pill** to end follow-ups or discard a pending
+  recording or transcript. Set `dismiss_on_click = false` to disable this.
+  The pill briefly shows the transcription below the result. For example,
+  “another five” can appear below a new volume level. Set `show_transcript = false`
+  to hide that line. This setting does not disable ordinary command history.
+- Tap **Ctrl+Alt+D** and speak. Dex stops after about 1.2 seconds of quiet after
+  speech or cancels if no speech starts within `idle_s`. Hold and release for
+  manual timing. Without Dex voice setup the legacy Hex CLI shortcut cannot
+  detect silence and submits a tapped recording after `idle_s`.
 - **“Stop listening”**, **“go to sleep”**, **“cancel”** or the palette hotkey during
   a conversation returns to wake detection. A confirmation or failed action normally
   ends the conversation. If a single click matches several visible controls, Dex
@@ -163,7 +207,7 @@ rules. Individual actions can still go online.
   enabled, enroll again or explicitly turn that setting off before restarting.
 - Silero filters silence. The lightweight keyword spotter checks the start of speech.
   A clear standalone wake uses keyword timing and any configured speaker check.
-  Whisper loads on demand for commands and for uncertain wake phrases.
+  When selected, Whisper loads on demand for commands and uncertain wakes.
   The first turn can take longer. The listener releases the transcriber between sessions.
   Sustained noise can keep speech detection busy. Very long speech or dropped frames can
   cause a command to be discarded. Always-on capture uses power. Pause it on battery if

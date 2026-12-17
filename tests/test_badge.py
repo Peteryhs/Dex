@@ -142,3 +142,55 @@ def test_short_session_clears_listening_cue_during_result(badge: Badge) -> None:
     badge.set_awake(False)
     assert "Listening" not in badge.dot.cget("text")
     assert badge.text() == "volume 25%"
+
+
+def test_transcript_disappears_when_cue_returns(badge: Badge, tk_root: Any) -> None:
+    badge.set_awake(True)
+    badge.flash("Volume down 5%", ms=30)
+    badge.show_transcript("Another  five.")
+    assert badge.heard.cget("text") == "“Another five.”"
+    pump(tk_root, 0.1)
+    assert badge.heard.cget("text") == ""
+    assert badge.mode == "awake"
+
+
+@pytest.mark.parametrize("mode", ["awake", "manual", "transcribing", "flash"])
+def test_outside_click_ends_current_session(badge: Badge, mode: str) -> None:
+    from unittest.mock import Mock
+
+    if mode == "manual":
+        badge.set_listening(True)
+    elif mode == "transcribing":
+        badge.set_transcribing()
+    else:
+        badge.set_awake(True)
+        if mode == "flash":
+            badge.flash("Opened browser")
+            badge.show_transcript("Hey Dex, open the browser.")
+    badge.on_dismiss = cancel = Mock()
+    badge._watch = Mock(clicked_outside=Mock(return_value=True))
+    badge._check_click()
+    cancel.assert_called_once()
+    assert not badge.visible and badge.mode == "idle" and badge.heard.cget("text") == ""
+    assert badge._click_job is None and badge._job is None
+
+
+def test_held_and_injected_clicks_do_not_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from dex.adapters import ui_win
+    from dex.ui.dismiss import Watcher
+
+    watcher = Watcher.__new__(Watcher)
+    watcher._down = set()
+    watcher._injected_clicks = ui_win.injected_clicks
+    watcher._user32 = Mock()
+    monkeypatch.setattr(watcher, "_pointer_outside", lambda: True)
+    left = iter([0x8001, 0x8000, 0, 1, 0x8001])
+    watcher._user32.GetAsyncKeyState.side_effect = lambda vk: next(left) if vk == 1 else 0
+    watcher._clicked()  # The button was already down when the pill appeared.
+    assert not watcher.clicked_outside()
+    assert not watcher.clicked_outside()
+    monkeypatch.setattr(ui_win, "injected_clicks", ui_win.injected_clicks + 1)
+    assert not watcher.clicked_outside()
+    assert watcher.clicked_outside()

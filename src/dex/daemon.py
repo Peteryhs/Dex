@@ -26,7 +26,7 @@ from dex.handsfree import HandsFree
 from dex.logsetup import asyncio_exception_handler, log_path
 from dex.manual_voice import ManualVoice
 from dex.nlp.embeddings import load_embedder
-from dex.offline_voice import uses_whisper
+from dex.offline_voice import Transcriber, dex_capture
 from dex.storage import zen_discovery
 from dex.storage.db import Database
 from dex.types import Preview, RunResult, StepKind, WindowRef
@@ -160,8 +160,13 @@ class Daemon:
         )
         self._wake_job: str | None = None
         self._voice_revision = 0
-        self.local_dictation = uses_whisper(self.wake.root, config.voice)
-        manual = ManualVoice(self.wake.root, config.voice.max_s, lambda: self.wake.capturing)
+        self.local_dictation = dex_capture(self.wake.root, config.voice)
+        manual = ManualVoice(
+            self.wake.root,
+            config.voice.max_s,
+            lambda: self.wake.capturing,
+            lambda pcm: Transcriber(self.wake.root, config.voice).transcribe(pcm),
+        )
         if self.local_dictation:
             self.wake.feed_manual = manual.feed
         self.voice = VoiceSession(
@@ -192,7 +197,7 @@ class Daemon:
                 "state": self.wake.status,
                 "error": self.wake.error,
                 "speaker_only": self.config.voice.speaker_only,
-                "dictation": "whisper" if self.local_dictation else "hex",
+                "dictation": self.config.voice.dictation if self.local_dictation else "hex",
             },
             "hotkeys": {
                 "backend": self.hotkeys.backend if self.hotkeys else "none",
@@ -433,6 +438,8 @@ class Daemon:
                 )
                 hotkey = format_combo(self.config.hotkeys.palette or default_hotkeys()["palette"])
                 self.badge = Badge(self.palette.root, hotkey)
+                if self.config.voice.dismiss_on_click:
+                    self.badge.on_dismiss = self._dismiss_voice
             except Exception as exc:
                 log.warning("UI unavailable (%s); running without it", exc)
                 self.ui = False
@@ -660,6 +667,14 @@ class Daemon:
         self.voice.cancel()
 
     # ---- opt-in offline listener
+    def _dismiss_voice(self) -> None:
+        self.wake.interrupt()
+        self.voice.cancel()
+
+    def _show_transcript(self, text: str) -> None:
+        if self.config.voice.show_transcript and self.badge and text:
+            self.badge.show_transcript(text)
+
     def _wake_busy(self) -> bool:
         return (
             self.voice.state != IDLE
@@ -674,6 +689,7 @@ class Daemon:
             return
 
         epoch = self.wake.epoch
+        transcript, error = self.wake.transcript, self.wake.error
 
         def watchdog() -> None:
             self._wake_job = None
@@ -704,8 +720,12 @@ class Daemon:
                 return
             if state == "nothing_to_restore" and awake:
                 badge.flash("No recent volume or brightness change to undo", "warn", 2000)
+                self._show_transcript(transcript)
             elif state == "unrecognized" and awake:
-                badge.flash("Try a command like “open browser”", "warn", 1600)
+                badge.flash("Try a command like “open browser”", "warn", 2400)
+                self._show_transcript(transcript)
+            elif state == "transcription_error" and not awake and not self._wake_busy():
+                badge.flash(error, "warn", 3200)
             elif state == "wake_rejected" and not awake and not self._wake_busy():
                 badge.flash("Wake phrase unclear · try “Hey Dex” again", "warn", 1500)
             elif state == "speaker_rejected" and not self._wake_busy():
@@ -720,6 +740,7 @@ class Daemon:
     def _handsfree_run(self, text: str) -> RunResult | None:
         """Wait for the previous action before resolving the next foreground window."""
         loop, pal, epoch = self.loop, self.palette, self.wake.epoch
+        transcript = self.wake.transcript or text
         if loop is None or loop.is_closed():
             return None
 
@@ -746,7 +767,7 @@ class Daemon:
                 pal.post(lambda: self.badge.flash("Command failed", "fail", 2000))
             return None
         if result is None:
-            log.info("wake run %r skipped (busy or interrupted)", text)
+            log.info("wake run skipped (busy or interrupted)")
             return None
         log.info("wake run ok=%s %.0fms", result.ok, result.ms)
 
@@ -754,10 +775,11 @@ class Daemon:
             if self._closing or self.wake.stop_event.is_set() or self.wake.epoch != epoch:
                 return
             if result.needs_confirm or result.needs_choice or result.ok:
-                self._voice_finished(text, result)
+                self._voice_finished(text, result, transcript)
             elif self.badge is not None:
                 summary = "  ".join(t for t, _ in format_result(result)) or "Try again"
                 self.badge.flash(summary, "warn", 2400)
+                self._show_transcript(transcript)
 
         if pal is not None:
             pal.post(finish)
@@ -809,7 +831,7 @@ class Daemon:
             if pal is not None and badge is not None:
                 pal.post(lambda: badge.flash("no speech heard", "warn", 1200))
             return
-        log.info("voice: heard %r", text)
+        log.info("voice: speech recognized")
         self._run_voice(text)
 
     def _run_voice(self, text: str) -> None:
@@ -835,7 +857,7 @@ class Daemon:
 
         fut.add_done_callback(done)
 
-    def _voice_finished(self, text: str, result: RunResult) -> None:
+    def _voice_finished(self, text: str, result: RunResult, transcript: str | None = None) -> None:
         pal, badge = self.palette, self.badge
         assert pal is not None
         clean = (
@@ -849,7 +871,8 @@ class Daemon:
             summary = "  ".join(t for t, _ in format_result(result)) or "done"
             # Leave answers up long enough to read, without taking focus.
             reading = any(step.kind is StepKind.SYSTEM for step in result.plan.steps)
-            badge.flash(summary, "ok", 5000 if reading else 1800)
+            badge.flash(summary, "ok", 5000 if reading else 2500)
+            self._show_transcript(transcript or text)
             return
         self._voice_open_palette(text, result, "")
 

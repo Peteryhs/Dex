@@ -125,6 +125,9 @@ class VoiceConfig:
     wake_enabled: bool = False
     continuous: bool = True
     follow_up_s: float = 12
+    idle_s: float = 5.0
+    show_transcript: bool = True
+    dismiss_on_click: bool = True
     speaker_only: bool = False
     speaker_threshold: float = 0.55
 
@@ -319,14 +322,24 @@ def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> 
     _overlay(cfg.input, data.get("input", {}))
     _overlay(cfg.learning, data.get("learning", {}))
     voice = data.get("voice", {})
-    for field_name in ("wake_enabled", "continuous", "speaker_only"):
+    for field_name in (
+        "wake_enabled",
+        "continuous",
+        "speaker_only",
+        "show_transcript",
+        "dismiss_on_click",
+    ):
         if field_name in voice and not isinstance(voice[field_name], bool):
             raise ValueError(f"[voice] {field_name} must be true or false")
+    if "idle_s" in voice and type(voice["idle_s"]) not in (float, int):
+        raise ValueError("[voice] idle_s must be a number")
     _overlay(cfg.voice, voice)
     if cfg.voice.dictation not in ("auto", "whisper", "hex"):
         raise ValueError("[voice] dictation must be auto, whisper or hex")
     if not 1 <= cfg.voice.max_s <= 300:
         raise ValueError("[voice] max_s must be between 1 and 300")
+    if not 1 <= cfg.voice.idle_s <= 120:
+        raise ValueError("[voice] idle_s must be between 1 and 120")
     if not 1 <= cfg.voice.follow_up_s <= 120:
         raise ValueError("[voice] follow_up_s must be between 1 and 120")
     if not 0 < cfg.voice.speaker_threshold <= 1:
