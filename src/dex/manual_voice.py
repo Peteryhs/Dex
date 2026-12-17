@@ -23,6 +23,7 @@ class ManualVoice:
         self.limit = max(FRAME_BYTES, int(max_s * RATE * 2))
         self.shared = shared or (lambda: False)
         self.transcribe = transcribe
+        self.on_audio: Callable[[bytes], None] | None = None
         self._vad: Callable[[bytes], bool] | None = None
         self._locked_callback: Callable[[str], None] | None = None
         self._pending = bytearray()
@@ -88,6 +89,8 @@ class ManualVoice:
             self._error = "Voice recording exceeded its time limit"
             return
         self._audio.extend(chunk)
+        if chunk and not gap and self.on_audio:
+            self.on_audio(chunk)
         if self._locked_callback is not None and self._vad is not None:
             self._pending.extend(chunk)
             while len(self._pending) >= FRAME_BYTES:

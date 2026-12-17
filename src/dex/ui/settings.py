@@ -15,7 +15,7 @@ from PIL import Image, ImageTk
 from dex.config import Config
 from dex.settings_store import SettingsStore
 from dex.ui import theme as t
-from dex.ui.flight import ASSETS, Panorama, button
+from dex.ui.flight import ASSETS, Panorama, button, stripes
 from dex.ui.format import FAIL
 from dex.ui.settings_panel import SECTIONS, SettingsPanel
 from dex.version import version_string
@@ -32,7 +32,7 @@ class SettingsWindow:
         self.on_restart = on_restart
         self.shown = self.dirty = False
         self.section = ""
-        win = self.window = tk.Toplevel(root, bg=t.BG)
+        win = self.window = tk.Toplevel(root, bg=t.BG, bd=0, highlightthickness=0)
         win.withdraw()
         win.title("Dex  /  Settings")
         win.protocol("WM_DELETE_WINDOW", self.close)
@@ -61,8 +61,10 @@ class SettingsWindow:
         main.pack(side="left", fill="both", expand=True)
         self.banner = Panorama(main, px(129))
         self.banner.pack(fill="x")
+        self._stripes = stripes(self.banner, self.scale)
+        self.banner.create_image(px(30), px(39), anchor="w", image=self._stripes)
         self.eyebrow = self.banner.create_text(
-            px(30), px(39), anchor="w", fill=t.ICE, font=(self.mono, -px(11), "bold")
+            px(62), px(39), anchor="w", fill=t.ICE, font=(self.mono, -px(11), "bold")
         )
         self.title = self.banner.create_text(
             px(29), px(76), anchor="w", fill=t.FG, font=(self.face, -px(30), "bold")
@@ -367,6 +369,7 @@ class SettingsWindow:
             self._reload()
         self.navigate(section)
         self.shown = True
+        t.style_window(self.window, caption=True)
         self.window.deiconify()
         self.window.lift()
         self.window.focus_force()

@@ -63,3 +63,59 @@ def test_processing_cue_survives_result_timer_and_cancel(tk_root: Any) -> None:
         assert not badge.visible and badge.mode == "idle"
     finally:
         badge.destroy()
+
+
+def test_spectrum_only_runs_while_listening(tk_root: Any) -> None:
+    from dex.voice_spectrum import VoiceSpectrum
+
+    badge = Badge(tk_root, "F9", spectrum=VoiceSpectrum())
+    wave = badge.wave
+    assert wave is not None
+    try:
+        badge.set_awake(True)
+        assert wave._job and wave.winfo_manager()
+        badge.flash("First command")
+        assert wave._job and badge.live["text"] == "LISTENING"
+        badge.set_awake(True, "processing")
+        assert not wave._job and not wave.winfo_manager()
+        assert "Transcribing" in badge.text()
+        badge.set_awake(True)
+        assert wave._job
+        badge.set_awake(False)
+        assert not wave._job and not badge.visible
+        badge.set_listening(False)
+        assert wave._job
+        badge.set_transcribing()
+        assert not wave._job
+        badge.set_listening(True)
+        assert wave._job
+    finally:
+        badge.destroy()
+    assert not wave._job
+
+
+def test_reduced_motion_updates_bars_without_lingering_peaks(tk_root: Any) -> None:
+    from unittest.mock import patch
+
+    from dex.voice_spectrum import BANDS, SILENCE, VoiceSpectrum
+
+    source = VoiceSpectrum()
+    badge = Badge(tk_root, "F9", spectrum=source)
+    wave = badge.wave
+    assert wave is not None
+    try:
+        with (
+            patch("dex.ui.spectrum.animations_enabled", return_value=False),
+            patch.object(source, "read", side_effect=[(0.7,) * BANDS, SILENCE]),
+            patch.object(wave, "after", return_value="frame") as schedule,
+            patch.object(wave, "after_cancel"),
+        ):
+            badge.set_listening(True)
+            assert wave._drawn == [(7, 0)] * BANDS
+            assert schedule.call_args.args[0] == 100
+            schedule.call_args.args[1]()
+            assert wave._drawn == [(0, 0)] * BANDS
+            badge.hide()
+            assert wave._job is None
+    finally:
+        badge.destroy()

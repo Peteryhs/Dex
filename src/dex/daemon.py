@@ -164,16 +164,16 @@ class Daemon:
         self._wake_job: str | None = None
         self._voice_revision = 0
         self.local_dictation = dex_capture(self.wake.root, config.voice)
-        manual = ManualVoice(
+        self.manual = ManualVoice(
             self.wake.root,
             config.voice.max_s,
             lambda: self.wake.capturing,
             lambda pcm: Transcriber(self.wake.root, config.voice).transcribe(pcm),
         )
         if self.local_dictation:
-            self.wake.feed_manual = manual.feed
+            self.wake.feed_manual = self.manual.feed
         self.voice = VoiceSession(
-            manual if self.local_dictation else self.hex,
+            self.manual if self.local_dictation else self.hex,
             config.voice,
             self._voice_vk(),
             key_is_down,
@@ -427,6 +427,7 @@ class Daemon:
             try:
                 from dex.ui.badge import Badge
                 from dex.ui.palette import Palette
+                from dex.voice_spectrum import VoiceSpectrum
 
                 self.palette = Palette(
                     self._palette_run,
@@ -446,7 +447,10 @@ class Daemon:
                     ),
                 )
                 hotkey = format_combo(self.config.hotkeys.palette or default_hotkeys()["palette"])
-                self.badge = Badge(self.palette.root, hotkey)
+                spectrum = VoiceSpectrum() if self.local_dictation else None
+                self.badge = Badge(self.palette.root, hotkey, spectrum=spectrum)
+                if spectrum:
+                    self.manual.on_audio = self.wake.on_audio = spectrum.feed
                 if self.config.voice.dismiss_on_click:
                     self.badge.on_dismiss = self._dismiss_voice
             except Exception as exc:
@@ -503,6 +507,8 @@ class Daemon:
         thread.join(5)
         if self.settings is not None:
             self.settings.destroy()
+        if self.badge is not None:
+            self.badge.destroy()
         self.palette.destroy()
         log.info("dex daemon stopped")
         return 0

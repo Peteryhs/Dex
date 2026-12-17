@@ -174,7 +174,10 @@ def test_early_wake_shows_listening_before_the_command_is_recognized(tmp_path: P
     model: Any = SimpleNamespace(
         recognize=recognize, release=lambda: None, wake_stream=lambda: Spotter()
     )
-    listener.consume(model, lambda frame: frame == VOICE, iter([UTTERANCE]))
+    metered: list[bytes] = []
+    listener.on_audio = metered.append
+    listener.consume(model, lambda frame: frame == VOICE, iter([UTTERANCE, (SILENCE, False)]))
+    assert metered == [SILENCE]  # no microphone data before wake
     assert states == ["armed", "listening"]
     assert heard == [("what time is it", True)]
     assert ran == ["what time is it"]

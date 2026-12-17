@@ -51,3 +51,30 @@ def test_motion_has_no_timer_when_disabled_or_finished(monkeypatch: pytest.Monke
     assert frames == [1.0, 0.0, 1.0]
     assert not transitions.jobs
     root.after.assert_called_once()
+
+
+def test_windows_disables_system_accent_border(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("tkinter")
+    from dex.adapters import winutil
+    from dex.ui import theme
+
+    attrs: dict[int, int] = {}
+
+    def apply(hwnd: Any, key: int, data: Any, size: int) -> int:
+        assert hwnd.value == 123 and size == 4
+        attrs[key] = ctypes.cast(data, ctypes.POINTER(ctypes.c_uint32))[0]
+        return 0
+
+    monkeypatch.setattr(winutil, "tk_toplevel_hwnd", lambda _: 123)
+    monkeypatch.setattr(theme, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(dwmapi=SimpleNamespace(DwmSetWindowAttribute=apply)),
+        raising=False,
+    )
+    theme.style_window(Mock(), rounded=True)
+    assert attrs == {34: 0xFFFFFFFE, 33: 2}
+    attrs.clear()
+    theme.style_window(Mock(), caption=True)
+    assert attrs == {34: 0xFFFFFFFE, 20: 1, 35: 0x20110A}

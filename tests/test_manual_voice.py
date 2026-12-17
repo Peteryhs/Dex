@@ -23,9 +23,13 @@ def test_shared_transcribes_original_audio(monkeypatch: pytest.MonkeyPatch, tmp_
 
     monkeypatch.setattr(dex.offline_voice, "Whisper", Whisper, raising=False)
     voice = manual_voice.ManualVoice(tmp_path, 10, shared=lambda: True)
+    metered: list[bytes] = []
+    voice.on_audio = metered.append
     voice.start()
     voice.feed(frame, False)
     assert voice.stop() == "Hello, world!"
+    voice.feed(frame, False)
+    assert metered == [frame]
 
 
 def test_silence_gap_and_cancel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

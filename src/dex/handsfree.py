@@ -339,6 +339,7 @@ class HandsFree:
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
         self.epoch = 0
+        self.on_audio: Callable[[bytes], None] | None = None
         self.feed_manual: Callable[[bytes, bool], None] | None = None
         self.capturing = False
         self.phase = ""
@@ -437,6 +438,8 @@ class HandsFree:
                     segments.dropping = True
                 model.release()
                 continue
+            if session.awake and self.on_audio:
+                self.on_audio(chunk)
             for offset in range(0, len(chunk), FRAME_BYTES):
                 if self.stop_event.is_set() or epoch != self.epoch:
                     break

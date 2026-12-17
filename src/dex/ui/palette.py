@@ -19,7 +19,7 @@ from dex.storage.db import WorkflowRecord
 from dex.types import Preview, RunResult
 from dex.ui import dismiss, theme
 from dex.ui.app_icons import AppIconCache
-from dex.ui.flight import button, launch_art
+from dex.ui.flight import button, launch_art, stripes
 from dex.ui.format import FAIL, INFO, OK, WARN
 from dex.ui.motion import Motion, animations_enabled
 from dex.ui.palette_model import (
@@ -49,9 +49,6 @@ POST_MS = 40  # Windows: Tk-thread drain interval for cross-thread posts
 
 log = logging.getLogger("dex.ui.palette")
 CHARS_PER_LINE = 74
-DWMWA_BORDER_COLOR = 34
-DWMWA_WINDOW_CORNER_PREFERENCE = 33
-DWMWCP_ROUND = 2
 
 # tk.Variable.__del__ talks to Tcl, which blocks when the collector runs on a thread that is not
 # the Tk thread; entry variables are therefore kept alive for the life of the process.
@@ -199,7 +196,7 @@ class Palette:
         else:
             self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.configure(bg=BG)
+        self.root.configure(bg=BG, bd=0, highlightthickness=0)
         if sys.platform == "win32":  # set before first shown: changing it later hides the window
             self.root.attributes("-toolwindow", True)  # not in Alt+Tab
         self._wake: tuple[socket.socket, socket.socket] | None = None
@@ -251,9 +248,7 @@ class Palette:
         }
         self.icons = theme.load_icons(self.root, self.scale)
         self._app_icons = AppIconCache(apps_lookup or list, size=px(18))
-        self.frame = tk.Frame(
-            self.root, bg=BG, highlightthickness=1, highlightbackground=theme.BORDER
-        )
+        self.frame = tk.Frame(self.root, bg=BG, bd=0, highlightthickness=0)
         self.frame.pack(fill="both", expand=True)
         self.sky = tk.Canvas(
             self.frame, height=px(BAR_HEIGHT), width=1, bg=BG, bd=0, highlightthickness=0
@@ -307,12 +302,17 @@ class Palette:
         self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
         self.sky.tag_bind(self._cut, "<Button-1>", lambda _: self.entry.focus_set())
         self.search.bind("<Button-1>", lambda _: self.entry.focus_set())
-        self.foot = tk.Frame(self.frame, bg=theme.CARD)
+        self.foot = tk.Frame(self.frame, bg=theme.CARD, height=px(34))
+        self.foot.pack_propagate(False)
         self.foot.pack(side="bottom", fill="x")
         self.ctx_right = tk.Label(self.foot, bg=theme.CARD, font=self.fonts["caption"])
         self.ctx_left = tk.Label(self.foot, bg=theme.CARD, anchor="w", font=self.fonts["caption"])
-        self.ctx_right.pack(side="right", padx=px(18), pady=px(5))
-        self.ctx_left.pack(side="left", fill="x", expand=True, padx=(px(18), 0))
+        self.ctx_right.pack(side="right", padx=px(18))
+        self._stripes = stripes(self.foot, self.scale)
+        tk.Label(self.foot, image=self._stripes, bg=theme.CARD, bd=0).pack(
+            side="left", padx=(px(18), px(6))
+        )
+        self.ctx_left.pack(side="left", fill="x", expand=True)
         self.tail = tk.Frame(self.frame, height=px(10), bg=BG)
         self.divider = tk.Frame(self.frame, height=1, bg=theme.BORDER_SUBTLE)
         self.preview_wrap, self.preview_box, self.preview_icon = self._readout()
@@ -512,7 +512,9 @@ class Palette:
             return item
 
         label("icon").pack(side="left", padx=(px(10), px(12)))
-        label("hint", "micro").pack(side="right", padx=px(12), pady=px(10))
+        hint = label("hint", "micro")
+        hint.configure(anchor="center", width=5, padx=px(4), pady=px(2), highlightthickness=1)
+        hint.pack(side="right", padx=px(12), pady=px(7))
         label("dot", "body", theme.ICE).pack(side="right")
         label("detail").pack(side="right", padx=px(9))
         parts["title"] = tk.Frame(row, bg=BG)
@@ -653,13 +655,15 @@ class Palette:
         px = self._px
         mode = view.mode
         idle = mode == "idle"
+        voice = False
         hint = ""
         if mode == "review":
             hint = "Tab   Select    /    Del   Remove    /    Esc   Discard"
         elif view.alts:
             hint = "Tab   Next    /    Enter   Select"
         elif key := self.voice_shortcut():
-            hint = "   " + key
+            hint = key
+            voice = not view.notice
         # Ordinary keystrokes often leave everything except the entry unchanged.
         bare = idle and not (view.alts or view.preview or view.status) and view.feedback == "hidden"
         if bare and self._bare_state == (view, hint):
@@ -683,11 +687,15 @@ class Palette:
             state="disabled" if mode in ("listening", "running") else "normal",
         )
         self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, theme.MUTED))
-        voice = bool(hint and hint.startswith("   ") and not view.notice)
         self.ctx_right.configure(
             text=view.notice or hint,
             fg=COLORS.get(view.notice_level, theme.MUTED) if view.notice else theme.MUTED,
             compound="left",
+            bg=theme.SURFACE if voice else theme.CARD,
+            bd=0,
+            padx=px(7) if voice else 0,
+            highlightthickness=1 if voice else 0,
+            highlightbackground=theme.BORDER,
             image=self.icons.get("voice_sm", "") if voice else "",
             font=self.fonts["caption" if view.notice else "micro"],
         )
@@ -746,8 +754,9 @@ class Palette:
             if isinstance(widget, (tk.Frame, tk.Label)):
                 widget.configure(bg=bg)
         parts["hint"].configure(
-            text="↵" if selected else f"Alt+{index + 1}" if index < 9 else "",
+            text="Enter" if selected else f"Alt+{index + 1}" if index < 9 else "",
             fg=theme.ICE if selected else theme.MUTED,
+            highlightbackground=theme.ACCENT if selected else theme.BORDER if index < 9 else BG,
         )
 
     def _selection_changed(self) -> None:
@@ -972,10 +981,10 @@ class Palette:
             )
 
         self.motion.run("visibility", ENTER_MS if start_alpha < 1 else 0, enter)
+        self._style_window()
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
-        self._style_window()
         foreground = 0
         if sys.platform == "win32":
             try:
@@ -995,28 +1004,9 @@ class Palette:
         self.root.geometry(f"{self.width}x{self._current_h}+{self._current_x}+{y}")
 
     def _style_window(self) -> None:
-        """Windows 11 rounded corners and matching border; older Windows ignores both."""
-        if self._styled or sys.platform != "win32":
-            return
-        self._styled = True
-        try:
-            import ctypes
-
-            from dex.adapters import winutil
-
-            hwnd = winutil.tk_toplevel_hwnd(self.root.winfo_id())
-            pref = ctypes.c_int(DWMWCP_ROUND)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
-            )
-            rgb = theme.BORDER.lstrip("#")
-            border = ctypes.c_int(int(rgb[4:] + rgb[2:4] + rgb[:2], 16))  # COLORREF is BGR
-            if not ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, DWMWA_BORDER_COLOR, ctypes.byref(border), ctypes.sizeof(border)
-            ):
-                self.frame.configure(highlightthickness=0)  # DWM draws it, following the curve
-        except Exception:
-            pass
+        if not self._styled:
+            theme.style_window(self.root, rounded=True)
+            self._styled = True
 
     def _grab_focus(self) -> None:
         if sys.platform == "win32":

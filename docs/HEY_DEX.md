@@ -122,6 +122,10 @@ local extension to pick up the page targeting changes.
   “Transcribing…” during decoding. An unclear wake or failed speaker check gets
   brief feedback. A result can remain visible after listening ends. The listening
   indicator clears when Dex returns to standby.
+- The 24-band display reacts to sound during Hey Dex and push-to-talk commands.
+  It uses the same microphone stream as transcription and disappears while Dex
+  processes the command. The legacy Hex CLI shortcut only shows recording status
+  because Hex controls the microphone directly.
 - If microphone callbacks stop, Dex clears the listening state and attempts to reopen
   the microphone. The tray offers “Retry Hey Dex” if the listener becomes unavailable.
   Dropped audio is discarded to prevent an incomplete command from being replayed.

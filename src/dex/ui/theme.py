@@ -159,6 +159,34 @@ def load_icons(root: tk.Misc, display_scale: float) -> dict[str, tk.PhotoImage]:
         return {}
 
 
+def style_window(window: tk.Misc, *, caption: bool = False, rounded: bool = False) -> None:
+    """Keep the desktop accent out of the window frame on Windows 11."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        from dex.adapters.winutil import tk_toplevel_hwnd
+
+        hwnd = ctypes.c_void_p(tk_toplevel_hwnd(window.winfo_id()))
+
+        def set_attribute(key: int, value: int) -> None:
+            pref = ctypes.c_uint32(value)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, key, ctypes.byref(pref), ctypes.sizeof(pref)
+            )
+
+        set_attribute(34, 0xFFFFFFFE)  # DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE
+        if rounded:
+            set_attribute(33, 2)  # DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
+        if caption:
+            set_attribute(20, 1)  # DWMWA_USE_IMMERSIVE_DARK_MODE
+            rgb = BG.lstrip("#")
+            set_attribute(35, int(rgb[4:] + rgb[2:4] + rgb[:2], 16))  # caption COLORREF
+    except (AttributeError, OSError, tk.TclError):
+        pass  # DWM styling is optional on older Windows.
+
+
 def enable_dpi_awareness() -> None:
     """Render at native resolution on scaled displays. Must run before the first Tk window."""
     if sys.platform != "win32":

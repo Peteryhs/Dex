@@ -360,11 +360,11 @@ def test_material3_motion_curves_and_color_interpolation() -> None:
 def test_arrow_keys_navigate_alternatives_and_double_click_runs(palette: Any) -> None:
     palette.show("Zen", "", ["old"])
     with_preview(palette, "open gemini", ALTS)
-    assert palette.alt_rows[0]["hint"].cget("text") == "\u21b5"
+    assert palette.alt_rows[0]["hint"].cget("text") == "Enter"
     assert palette.alt_rows[1]["hint"].cget("text") == "Alt+2"
     palette._history(1)
     assert palette.model.selected_alt == 1
-    assert palette.alt_rows[1]["hint"].cget("text") == "\u21b5"
+    assert palette.alt_rows[1]["hint"].cget("text") == "Enter"
     palette._alt_double_binder(2)(None)
     req = palette.calls["run"][0]
     assert req.picks == {"gemini": f"url:{ALTS[2].value}"}

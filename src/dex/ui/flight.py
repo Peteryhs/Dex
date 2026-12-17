@@ -7,11 +7,21 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 from dex.ui import theme as t
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
+
+
+def stripes(parent: tk.Misc, scale: float) -> ImageTk.PhotoImage:
+    """Repeat the launcher's diagonal cut beside small navigation labels."""
+    art = Image.new("RGBA", (96, 48))
+    draw = ImageDraw.Draw(art)
+    for x, color in zip((2, 28, 54), (t.SELECTED, t.ACCENT, t.ICE), strict=True):
+        draw.polygon([(x, 43), (x + 17, 3), (x + 35, 3), (x + 18, 43)], fill=color)
+    size = round(24 * scale), round(12 * scale)
+    return ImageTk.PhotoImage(art.resize(size, Image.Resampling.LANCZOS), master=parent)
 
 
 def launch_art(size: tuple[int, int]) -> Image.Image:

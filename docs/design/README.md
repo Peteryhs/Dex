@@ -16,6 +16,8 @@ A low blue horizon with layered alpine silhouettes, a cold sun, and fine orbital
 
 ![Compact command bar](compact.png)
 
+Three small stripes repeat the angle of the cut in the context bar and Settings. Outlined key labels identify the voice shortcut and the key that opens each result.
+
 The panorama shares a 76 px row with the command field. A clean diagonal cut separates the landscape from the text. The artwork slides away as a command approaches the Run button. It returns once there is room to spare, so a single backspace near the boundary won't keep moving the field.
 
 The window opens in 155 ms, results expand in 125 ms, and the selection marker moves in 110 ms. Input and selection update immediately. Motion stops when the launcher closes and follows **Animation effects** in Windows accessibility settings.
@@ -48,7 +50,9 @@ Every interactive element needs a distinct hover, focus and active state. Use sh
 
 ![Listening](listening.png)  ![Result with transcript](heard.png)
 
-The waveform keeps its shape while the message changes. When the next command can be spoken, a listening label stays visible beside the result.
+The 24 columns show low frequencies on the left and high frequencies on the right. Each column has ten segments and a white peak marker. Disabling Windows animation effects removes the trailing peaks and slows the display to ten updates per second.
+
+The meter shares the existing capture stream. It runs only while the pill is listening and clears during transcription. During follow-ups, the result and transcript stay beside the meter. **Done** means listening has ended. The legacy Hex shortcut provides no audio samples, so its pill uses text alone.
 
 ## Assets
 

@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from dex.ui import theme
 from dex.ui.badge import (
     LISTENING_HOLD,
     LISTENING_LOCKED,
@@ -21,6 +22,7 @@ def badge(tk_root: Any, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-unt
 
     def fake_present(self: Badge) -> None:
         self.visible = True  # never deiconify: nothing may appear on the real desktop
+        self._place()
         shown.append(True)
 
     monkeypatch.setattr(Badge, "_present", fake_present)
@@ -42,9 +44,9 @@ def test_texts() -> None:
         'recording "exam 115" \u00b7 3 steps \u00b7 Ctrl+Alt+Space to finish'
     )
     assert "1 step \u00b7" in recording_text("x", 1, "F9")
-    assert LISTENING_HOLD == "Listening... release to run"
-    assert LISTENING_LOCKED == "Listening... pauses automatically"
-    assert TRANSCRIBING == "Transcribing..."
+    assert LISTENING_HOLD == "Release to run"
+    assert LISTENING_LOCKED == "Auto stop"
+    assert TRANSCRIBING == "Transcribing…"
     assert truncate("a  b\nc") == "a b c"
     assert len(truncate("x" * 200)) == 90 and truncate("x" * 200).endswith("\u2026")
 
@@ -52,12 +54,12 @@ def test_texts() -> None:
 def test_listening_states(badge: Badge) -> None:
     badge.set_listening(locked=False)
     assert (badge.mode, badge.text()) == ("listening", LISTENING_HOLD)
-    assert badge.dot_color() == badge.colors["fail"] and badge.dot.cget("text") == "\u25cf"
+    assert badge.live["fg"] == theme.ICE and badge.live["text"] == "LISTENING"
     badge.set_listening(locked=True)
     assert badge.text() == LISTENING_LOCKED
     badge.set_transcribing()
     assert (badge.mode, badge.text()) == ("transcribing", TRANSCRIBING)
-    assert badge.dot_color() == badge.colors["info"]
+    assert badge.live["fg"] == theme.ACCENT and badge.live["text"] == "VOICE"
     assert len(badge.presented) == 3  # type: ignore[attr-defined]
     badge.stop_transient()
     assert badge.mode == "idle" and badge.visible is False
@@ -66,13 +68,13 @@ def test_listening_states(badge: Badge) -> None:
 def test_flash_is_one_shot_and_disappears(badge: Badge, tk_root: Any) -> None:
     badge.flash("\u2713 opened learn.uwaterloo.ca [School]", "ok", ms=40)
     assert badge.mode == "flash" and badge.text().startswith("\u2713 opened")
-    assert badge.dot_color() == badge.colors["ok"]
+    assert badge.live["fg"] == theme.COLORS["ok"]
     pump(tk_root, 0.2)
     assert badge.mode == "idle" and badge.visible is False
     badge.flash("x " * 100, "fail", ms=10_000)
-    assert len(badge.text()) == 90 and badge.dot_color() == badge.colors["fail"]
+    assert len(badge.text()) == 90 and badge.live["fg"] == theme.COLORS["fail"]
     badge.flash("no speech heard", "warn", ms=10_000)  # replaces the pending timer
-    assert badge.text() == "no speech heard" and badge.dot_color() == badge.colors["warn"]
+    assert badge.text() == "no speech heard" and badge.live["fg"] == theme.COLORS["warn"]
     badge.hide()
     assert badge._job is None and badge.visible is False
 
@@ -138,9 +140,9 @@ def test_wake_cue_returns_after_flash_and_hides_on_timeout(badge: Badge) -> None
 def test_short_session_clears_listening_cue_during_result(badge: Badge) -> None:
     badge.set_awake(True)
     badge.flash("volume 25%", "ok", 5000)
-    assert "Listening" in badge.dot.cget("text")
+    assert badge.live["text"] == "LISTENING"
     badge.set_awake(False)
-    assert "Listening" not in badge.dot.cget("text")
+    assert badge.live["text"] == "DONE"
     assert badge.text() == "volume 25%"
 
 
