@@ -133,9 +133,7 @@ def lerp_color(c1: str, c2: str, t: float) -> str:
 
 def load_icons(root: tk.Misc, display_scale: float) -> dict[str, tk.PhotoImage]:
     """Slice the theme sprite sheet into named Tk PhotoImages (empty dict if unavailable)."""
-    import io
-
-    from PIL import Image
+    from PIL import Image, ImageTk
 
     size = 48 if display_scale >= 1.35 else 32
     path = Path(__file__).resolve().parents[1] / "assets" / f"palette-{size}.png"
@@ -149,9 +147,7 @@ def load_icons(root: tk.Misc, display_scale: float) -> dict[str, tk.PhotoImage]:
             raster = sheet.convert("RGBA").resize(
                 (side * len(ICON_NAMES), side), Image.Resampling.LANCZOS
             )
-            buffer = io.BytesIO()
-            raster.save(buffer, format="PNG")
-        source = tk.PhotoImage(master=root, data=buffer.getvalue(), format="png")
+        source = ImageTk.PhotoImage(raster, master=root)
         for i, name in enumerate(ICON_NAMES):
             icon = tk.PhotoImage(master=root, width=side, height=side)
             icon.tk.call(str(icon), "copy", str(source), "-from", i * side, 0, (i + 1) * side, side)
@@ -187,12 +183,13 @@ def _first_installed(root: tk.Misc, candidates: tuple[str, ...], fallback: str) 
 
 
 def family(root: tk.Misc) -> str:
-    default = str(tkfont.nametofont("TkDefaultFont", root=root).actual("family"))
-    return _first_installed(root, TEXT_FAMILIES, default)
+    return _first_installed(root, TEXT_FAMILIES, "") or str(
+        tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+    )
 
 
 def display_family(root: tk.Misc) -> str:
-    return _first_installed(root, DISPLAY_FAMILIES, family(root))
+    return _first_installed(root, DISPLAY_FAMILIES, "") or family(root)
 
 
 def font_semibold(root: tk.Misc, size: int) -> tuple[str, ...]:

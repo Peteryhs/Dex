@@ -23,7 +23,6 @@ from dex.ui.flight import button, launch_art
 from dex.ui.format import FAIL, INFO, OK, WARN
 from dex.ui.motion import Motion, animations_enabled
 from dex.ui.palette_model import (
-    MAX_STEP_ROWS,
     FeedbackRequest,
     NoteRequest,
     PaletteModel,
@@ -319,7 +318,9 @@ class Palette:
         self.preview_wrap, self.preview_box, self.preview_icon = self._readout()
         self.status_card, self.status_box, self.status_icon = self._readout()
         self.alt_frame = tk.Frame(self.frame, bg=BG)
-        self.alt_rows = [self._choice(i) for i in range(MAX_STEP_ROWS)]
+        self.alt_rows: list[dict[str, Any]] = []
+        self._visible_rows = 0
+        self._bare_state: tuple[PaletteView, str] | None = None
         self.marker = tk.Frame(self.alt_frame, bg=theme.ICE, width=px(3), height=px(20))
         self.edit_bar = tk.Frame(self.frame, bg=BG)
         self.position = tk.Label(self.edit_bar, bg=BG, fg=theme.MUTED, font=self.fonts["caption"])
@@ -652,6 +653,20 @@ class Palette:
         px = self._px
         mode = view.mode
         idle = mode == "idle"
+        hint = ""
+        if mode == "review":
+            hint = "Tab   Select    /    Del   Remove    /    Esc   Discard"
+        elif view.alts:
+            hint = "Tab   Next    /    Enter   Select"
+        elif key := self.voice_shortcut():
+            hint = "   " + key
+        # Ordinary keystrokes often leave everything except the entry unchanged.
+        bare = idle and not (view.alts or view.preview or view.status) and view.feedback == "hidden"
+        if bare and self._bare_state == (view, hint):
+            self._sync_placeholder(mode)
+            self._fit_input()
+            return view
+        self._bare_state = (view, hint) if bare else None
         action = {
             "note": "Save note",
             "confirm": "Confirm",
@@ -668,13 +683,6 @@ class Palette:
             state="disabled" if mode in ("listening", "running") else "normal",
         )
         self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, theme.MUTED))
-        hint = ""
-        if mode == "review":
-            hint = "Tab   Select    /    Del   Remove    /    Esc   Discard"
-        elif view.alts:
-            hint = "Tab   Next    /    Enter   Select"
-        elif key := self.voice_shortcut():
-            hint = "   " + key
         voice = bool(hint and hint.startswith("   ") and not view.notice)
         self.ctx_right.configure(
             text=view.notice or hint,
@@ -730,20 +738,48 @@ class Palette:
         self._move_marker(view)
         return view
 
+    def _paint_selection(self, index: int, selected: bool) -> None:
+        parts = self.alt_rows[index]
+        parts["selected"] = selected
+        bg = theme.SELECTED if selected else BG
+        for widget in parts.values():
+            if isinstance(widget, (tk.Frame, tk.Label)):
+                widget.configure(bg=bg)
+        parts["hint"].configure(
+            text="↵" if selected else f"Alt+{index + 1}" if index < 9 else "",
+            fg=theme.ICE if selected else theme.MUTED,
+        )
+
+    def _selection_changed(self) -> None:
+        # Only idle alternatives have fixed contents as the selection moves.
+        # Workflow navigation can also scroll the rows or change a prompt.
+        if self.model.mode != "idle" or not self._visible_rows:
+            self.render()
+            return
+        view = self.model.view()
+        for i, alt in enumerate(view.alts):
+            if self.alt_rows[i]["selected"] != alt.selected:
+                self._paint_selection(i, alt.selected)
+        self._move_marker(view)
+
     def _show_choices(self, view: PaletteView) -> None:
+        count = len(view.alts)
+        for parts in self.alt_rows[count : self._visible_rows]:
+            parts["row"].pack_forget()
+        self._visible_rows = count
+        if not count:
+            return
+        # Build each row once, only if that many results are actually displayed.
+        if count > len(self.alt_rows):
+            for i in range(len(self.alt_rows), count):
+                self.alt_rows.append(self._choice(i))
+            self.marker.lift()
         raw = self.model._alts() if view.mode == "idle" else []
         keyword = _query_keyword(self.model.text) if raw else ""
-        for i, parts in enumerate(self.alt_rows):
+        for i, alt in enumerate(view.alts):
+            parts = self.alt_rows[i]
             row = parts["row"]
-            if i >= len(view.alts):
-                row.pack_forget()
-                continue
-            alt = view.alts[i]
-            bg = theme.SELECTED if alt.selected else BG
-            parts["selected"] = alt.selected
-            for widget in parts.values():
-                if isinstance(widget, (tk.Frame, tk.Label)):
-                    widget.configure(bg=bg)
+            self._paint_selection(i, alt.selected)
             row.pack(fill="x", pady=1)
             glyph = self.icons.get(alt.kind + "_sm", self.icons.get("app_sm"))
             if i < len(raw):
@@ -755,10 +791,6 @@ class Palette:
             parts["icon"].configure(image=glyph or "")
             parts["dot"].configure(text="•" if alt.chosen else "")
             parts["kind"] = alt.kind
-            parts["hint"].configure(
-                text="↵" if alt.selected else f"Alt+{i + 1}" if i < 9 else "",
-                fg=theme.ICE if alt.selected else theme.MUTED,
-            )
             detail = alt.detail + ("   remembered" if alt.remembered else "")
             parts["detail"].configure(text=detail if len(detail) <= 38 else detail[:35] + "…")
             parts["label"].configure(text=alt.label, fg=COLORS.get(alt.level, FG))
@@ -1187,7 +1219,7 @@ class Palette:
 
     def _move_alt(self, delta: int) -> str:
         self.model.move_alt(delta)
-        self.render()
+        self._selection_changed()
         return "break"
 
     def _clear(self) -> str:
@@ -1221,7 +1253,7 @@ class Palette:
 
     def _pick(self, index: int) -> None:
         self.model.pick_alt(index)
-        self.render()
+        self._selection_changed()
 
     def _on_enter(self, _event: object = None) -> str:
         req = self.model.submit()

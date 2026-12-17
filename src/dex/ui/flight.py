@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageOps, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 from dex.ui import theme as t
 
@@ -15,24 +15,9 @@ ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 
 def launch_art(size: tuple[int, int]) -> Image.Image:
-    """One antialiased diagonal cut. The input area stays solid at every size."""
-    w, h = (n * 3 for n in size)
-    with Image.open(ASSETS / "flight.jpg") as source:
-        scene = ImageOps.fit(source, (w, h), Image.Resampling.LANCZOS, centering=(0.56, 0.42))
-    # Shade the mountains only under the wordmark.
-    mask = Image.new("L", (w, 1))
-    mask.putdata([round(158 * min(1, max(0, (0.7 - x / w) / 0.22))) for x in range(w)])
-    scene.paste(t.BG, (0, 0, w, h), mask.resize((w, h)))
-    with Image.open(ASSETS / "wordmark.png") as wordmark:
-        logo = wordmark.resize(
-            (round(w * 0.49), round(w * 0.49 * 86 / 293)), Image.Resampling.LANCZOS
-        )
-    scene.paste(logo, (round(w * 0.10), (h - logo.height) // 2), logo)
-    draw = ImageDraw.Draw(scene)
-    inset = round(h * 0.42)
-    draw.polygon([(w, 0), (w, h), (w - inset, h)], fill=t.BG)
-    draw.line([(w - 2, 0), (w - inset - 2, h)], fill=t.ICE, width=round(h * 0.018))
-    return scene.resize(size, Image.Resampling.LANCZOS)
+    """Only decode the small, precomposed cutout at startup."""
+    with Image.open(ASSETS / "launcher.png") as image:
+        return image.resize(size, Image.Resampling.LANCZOS)
 
 
 def artwork(size: tuple[int, int]) -> Image.Image:

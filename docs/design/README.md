@@ -16,7 +16,7 @@ A low blue horizon with layered alpine silhouettes, a cold sun, and fine orbital
 
 ![Compact command bar](compact.png)
 
-The panorama shares a 76 px row with the command field. A diagonal mint edge separates the landscape from the text. The artwork slides away as a command approaches the Run button. It returns once there is room to spare, so a single backspace near the boundary won't keep moving the field.
+The panorama shares a 76 px row with the command field. A clean diagonal cut separates the landscape from the text. The artwork slides away as a command approaches the Run button. It returns once there is room to spare, so a single backspace near the boundary won't keep moving the field.
 
 The window opens in 155 ms, results expand in 125 ms, and the selection marker moves in 110 ms. Input and selection update immediately. Motion stops when the launcher closes and follows **Animation effects** in Windows accessibility settings.
 
@@ -56,7 +56,7 @@ The waveform keeps its shape while the message changes. When the next command ca
 - [33 vector icons](../../scripts/palette.svg) in the order used by [the native theme](../../src/dex/ui/theme.py)
 - [Shared header and control rendering](../../src/dex/ui/flight.py)
 
-Export from the repository root. The tray builder uses the leftmost 330 pixels of the wordmark for the symbol.
+Export from the repository root. The asset builder creates the [launcher cutout](../../src/dex/assets/launcher.png) at 3× scale and uses the leftmost 330 pixels of the wordmark for the tray symbol.
 
 ```sh
 inkscape docs/design/dex.svg -w 879 -o src/dex/assets/wordmark.png

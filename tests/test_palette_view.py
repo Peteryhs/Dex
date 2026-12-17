@@ -424,3 +424,48 @@ def test_interrupted_art_and_selection_transitions(palette: Any) -> None:
     palette._move_alt(-1)
     palette.hide(immediate=True)
     assert not palette.motion.jobs
+
+
+def test_typing_skips_relayout_but_refreshes_changed_hints(
+    palette: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    palette.show("Editor", "", [])
+    resize = Mock(wraps=palette._resize)
+    monkeypatch.setattr(palette, "_resize", resize)
+    palette.entry.insert("end", "o")
+    resize.reset_mock()
+    for ch in "pen zen":
+        palette.entry.insert("end", ch)
+    resize.assert_not_called()
+    assert palette.get_text() == "open zen"
+    palette.voice_shortcut = lambda: "Ctrl+D"
+    palette.render()
+    assert palette.ctx_right["text"].strip() == "Ctrl+D"
+    palette.model.notice = "offline"
+    palette.render()
+    assert palette.ctx_right["text"] == "offline"
+
+
+def test_rows_are_reused_and_navigation_keeps_preview(
+    palette: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    palette.show("Editor", "", [])
+    assert not palette.alt_rows
+    with_preview(palette, "open gem", ALTS[:2])
+    assert len(palette.alt_rows) == 2
+    first = palette.alt_rows[0]["row"]
+    with_preview(palette, "open gem", ALTS)
+    with_preview(palette, "open gem", ALTS[:3])
+    assert palette.alt_rows[0]["row"] is first
+    assert len(palette.rendered_alts()) == 3
+    lines = Mock(wraps=palette._show_lines)
+    monkeypatch.setattr(palette, "_show_lines", lines)
+    palette._move_alt(1)
+    palette._pick(2)
+    lines.assert_not_called()
+    assert [row[3] for row in palette.rendered_alts()] == [False, False, True]
+    assert palette.rendered_preview() == "open Gemini"
