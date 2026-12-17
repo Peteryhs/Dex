@@ -812,10 +812,10 @@ repairs, whether the embedder was used, the resulting step labels and any error.
 what was already computed (no extra resolver calls) and is stored in `log.trace_json`.
 - The [Flight design kit](design/README.md) defines the colors, wordmark, icons and typography.
   The pure state machine in `ui/palette_model.py` supplies the view rendered by `ui/palette.py`.
-  The launcher opens at 720 logical pixels wide, capped to fit the display. The panoramic header
-  holds the brand, settings and dismiss controls. A focused command field and Run button lead
-  into a plan preview, ranked alternatives, results and feedback as needed. The footer shows
-  the origin window with contextual keyboard hints or notices.
+  The launcher opens at 720 logical pixels wide, capped to fit the display. A single row combines
+  the diagonal panorama, command field, Run button, settings and dismiss controls. The artwork
+  slides out for long commands. A plan preview, ranked alternatives, results and feedback appear
+  as needed. The footer shows the origin window with contextual keyboard hints or notices.
 - **Settings** opens with Ctrl+, in the launcher or via the tray and `dex settings`.
   The daemon posts requests to the Tk thread. A single window holds an editable draft across
   pages. `settings_store.py` validates it, applies changes to the current TOML, and replaces the

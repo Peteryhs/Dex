@@ -4,13 +4,21 @@ A desktop instrument from the turn of the millennium. The look draws from Gen X 
 
 ![Flight color, type, controls and icons](flight-kit.png)
 
-[Launcher](launcher.png) · [Settings](settings.png) · [About](about.png)
+[Command bar](compact.png) · [Launcher](launcher.png) · [Settings](settings.png) · [About](about.png)
 
 The screenshots show native Tk windows on Linux with sample launcher results and the example configuration. System fonts, window borders, version and paths depend on the machine.
 
 ## Art direction
 
 A low blue horizon with layered alpine silhouettes, a cold sun, and fine orbital paths sets the scale. Pair this landscape with a white forward-leaning wordmark and a tilted orbital symbol. Use the landscape once per view. Keep form fields and results on solid ink. A small four-point light marks the focal point of an orbit.
+
+## Command bar
+
+![Compact command bar](compact.png)
+
+The panorama shares a 76 px row with the command field. A diagonal mint edge separates the landscape from the text. The artwork slides away as a command approaches the Run button. It returns once there is room to spare, so a single backspace near the boundary won't keep moving the field.
+
+The window opens in 155 ms, results expand in 125 ms, and the selection marker moves in 110 ms. Input and selection update immediately. Motion stops when the launcher closes and follows **Animation effects** in Windows accessibility settings.
 
 ## Color system
 
@@ -35,7 +43,6 @@ Use Segoe UI Variable, Segoe UI, or a neutral sans. Set titles in medium or regu
 ## Interaction
 
 Every interactive element needs a distinct hover, focus and active state. Use shape or text alongside color. Keep the keyboard route as short as the pointer route. No looping animation. Leave desktop focus alone while listening. Respect display scaling.
-
 
 ## Voice feedback
 

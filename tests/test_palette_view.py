@@ -386,3 +386,41 @@ def test_action_verb_capitalization_and_keyword_highlighting(palette: Any) -> No
     assert palette.alt_rows[0]["label_hit"].cget("text") == "Gem"
     assert palette.alt_rows[0]["label_post"].cget("text") == "ini"
     assert palette.preview_box.get("1.0", "end-1c") == "Open Gemini"
+
+
+def test_art_shares_the_command_row_and_yields_to_long_input(palette: Any) -> None:
+    from dex.ui.palette import ART_WIDTH, BAR_HEIGHT
+
+    palette.show("Zen", "", [])
+    palette.root.update_idletasks()
+    assert palette.search.master is palette.sky
+    assert palette.sky.winfo_reqheight() == palette._px(BAR_HEIGHT)
+    assert palette.root.winfo_reqheight() <= palette._px(128)
+    assert palette._edge == palette._px(ART_WIDTH)
+    query = "open the license file for Zen Browser on GitHub"
+    palette.var.set(query)
+    assert palette._edge == 0
+    assert palette.entry.get() == query
+    palette.var.set("")
+    assert palette._edge == palette._px(ART_WIDTH)
+    assert not palette.motion.jobs
+
+
+def test_interrupted_art_and_selection_transitions(palette: Any) -> None:
+    palette.show("Zen", "", [])
+    palette.motion.enabled = True
+    palette.var.set("very long query " * 5)
+    assert "art" in palette.motion.jobs
+    palette.var.set("")
+    with_preview(palette, "open gem", ALTS)
+    palette._move_alt(1)
+    palette._move_alt(1)
+    assert palette.model.selected_alt == 2
+    assert "marker" in palette.motion.jobs
+    pump(palette.root, 0.24)
+    assert palette._marker_y == palette._marker_target
+    assert palette._edge == palette._art.width()
+    assert not palette.motion.jobs
+    palette._move_alt(-1)
+    palette.hide(immediate=True)
+    assert not palette.motion.jobs

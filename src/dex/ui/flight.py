@@ -7,46 +7,55 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 from dex.ui import theme as t
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 
-def artwork(size: tuple[int, int], *, logo: int = 0, fade_right: bool = False) -> Image.Image:
-    """Compose once per window size, outside the keyboard and audio paths."""
+def launch_art(size: tuple[int, int]) -> Image.Image:
+    """One antialiased diagonal cut. The input area stays solid at every size."""
+    w, h = (n * 3 for n in size)
+    with Image.open(ASSETS / "flight.jpg") as source:
+        scene = ImageOps.fit(source, (w, h), Image.Resampling.LANCZOS, centering=(0.56, 0.42))
+    # Shade the mountains only under the wordmark.
+    mask = Image.new("L", (w, 1))
+    mask.putdata([round(158 * min(1, max(0, (0.7 - x / w) / 0.22))) for x in range(w)])
+    scene.paste(t.BG, (0, 0, w, h), mask.resize((w, h)))
+    with Image.open(ASSETS / "wordmark.png") as wordmark:
+        logo = wordmark.resize(
+            (round(w * 0.49), round(w * 0.49 * 86 / 293)), Image.Resampling.LANCZOS
+        )
+    scene.paste(logo, (round(w * 0.10), (h - logo.height) // 2), logo)
+    draw = ImageDraw.Draw(scene)
+    inset = round(h * 0.42)
+    draw.polygon([(w, 0), (w, h), (w - inset, h)], fill=t.BG)
+    draw.line([(w - 2, 0), (w - inset - 2, h)], fill=t.ICE, width=round(h * 0.018))
+    return scene.resize(size, Image.Resampling.LANCZOS)
+
+
+def artwork(size: tuple[int, int]) -> Image.Image:
+    """Compose the settings panorama once per window size."""
     w, h = size
     with Image.open(ASSETS / "flight.jpg") as source:
         original: Image.Image = source
-        # A wide crop keeps the mountain skyline visible on compact launchers.
         if w / h > 4.4:
             original = original.crop((0, 138, original.width, 550))
         scene = ImageOps.fit(original, size, Image.Resampling.LANCZOS, centering=(0.68, 0.45))
-    if not logo:
-        # Preserve contrast behind page titles on narrow monitors.
-        mask = Image.new("L", (w, 1))
-        fade_end = 0.69 if w / h < 5 else 0.61
-        mask.putdata([round(203 * max(0, min(1, (fade_end - x / w) / 0.29))) for x in range(w)])
-        scene.paste(t.BG, (0, 0, w, h), mask.resize(size))
-    if fade_right:
-        mask = Image.new("L", (w, 1))
-        mask.putdata([round(215 * max(0, (x / w - 0.82) / 0.18)) for x in range(w)])
-        scene.paste(t.BG, (0, 0, w, h), mask.resize(size))
-    if logo:
-        with Image.open(ASSETS / "wordmark.png") as wordmark:
-            stamp = wordmark.resize((logo, round(logo * 86 / 293)), Image.Resampling.LANCZOS)
-        scene.paste(stamp, (round(logo * 0.19), (h - stamp.height) // 2), stamp)
+    # Preserve contrast behind page titles on narrow monitors.
+    mask = Image.new("L", (w, 1))
+    fade_end = 0.69 if w / h < 5 else 0.61
+    mask.putdata([round(203 * max(0, min(1, (fade_end - x / w) / 0.29))) for x in range(w)])
+    scene.paste(t.BG, (0, 0, w, h), mask.resize(size))
     return scene
 
 
 class Panorama(tk.Canvas):
-    def __init__(self, parent: tk.Misc, height: int, logo: int, fade: bool = False) -> None:
+    def __init__(self, parent: tk.Misc, height: int) -> None:
         super().__init__(parent, bg=t.BG, height=height, width=1, bd=0, highlightthickness=0)
         self._image: ImageTk.PhotoImage | None = None
         self._size = (0, 0)
-        self._logo = logo
-        self._fade = fade
         self._item = self.create_image(0, 0, anchor="nw")
         self._job: str | None = None
         self.bind("<Configure>", self._changed)
@@ -70,7 +79,7 @@ class Panorama(tk.Canvas):
     def paint(self, size: tuple[int, int]) -> None:
         self._job = None
         self._size = size
-        art = artwork(size, logo=self._logo, fade_right=self._fade)
+        art = artwork(size)
         self._image = ImageTk.PhotoImage(art, master=self)
         self.itemconfigure(self._item, image=self._image)
         self.tag_lower(self._item)

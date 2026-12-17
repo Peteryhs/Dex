@@ -9,17 +9,19 @@ import logging
 import queue
 import socket
 import sys
-import time
 import tkinter as tk
 from collections.abc import Callable
 from typing import Any
+
+from PIL import ImageTk
 
 from dex.storage.db import WorkflowRecord
 from dex.types import Preview, RunResult
 from dex.ui import dismiss, theme
 from dex.ui.app_icons import AppIconCache
-from dex.ui.flight import Panorama, button
+from dex.ui.flight import button, launch_art
 from dex.ui.format import FAIL, INFO, OK, WARN
+from dex.ui.motion import Motion, animations_enabled
 from dex.ui.palette_model import (
     MAX_STEP_ROWS,
     FeedbackRequest,
@@ -34,15 +36,16 @@ from dex.voice import is_paste_like
 from dex.workflows.compile import WorkflowDraft
 
 BG, FG, COLORS = theme.BG, theme.FG, theme.COLORS
+BAR_HEIGHT = 76
+ART_WIDTH = 162
 WIDTH = 720  # design pixels at 100% scaling
 PLACEHOLDER = "Type a command or search"
 WATCH_MS = 60
 DEBOUNCE_MS = 60
 BLUR_CHECK_MS = 100  # lets focus settle (only used where there is no Windows watcher)
-ENTER_MS = 180
-MORPH_MS = 150
-EXIT_MS = 95
-ANIM_TICK_MS = 16
+ENTER_MS = 155
+MORPH_MS = 125
+EXIT_MS = 90
 POST_MS = 40  # Windows: Tk-thread drain interval for cross-thread posts
 
 log = logging.getLogger("dex.ui.palette")
@@ -222,9 +225,11 @@ class Palette:
         self._debounce_job: str | None = None
         self._blur_job: str | None = None
         self._watch_job: str | None = None
-        self._enter_job: str | None = None
-        self._morph_job: str | None = None
-        self._exit_job: str | None = None
+        self.motion = Motion(self.root, self._owns_root and animations_enabled())
+        self._opacity = 0.0
+        self._height_target = 0
+        self._marker_y: int | None = None
+        self._marker_target: int | None = None
         self._programmatic = False
         self._hidden_for_input = False
         self._styled = False
@@ -251,15 +256,17 @@ class Palette:
             self.root, bg=BG, highlightthickness=1, highlightbackground=theme.BORDER
         )
         self.frame.pack(fill="both", expand=True)
-        self.sky = Panorama(self.frame, px(86), px(112), fade=True)
+        self.sky = tk.Canvas(
+            self.frame, height=px(BAR_HEIGHT), width=1, bg=BG, bd=0, highlightthickness=0
+        )
         self.sky.pack(fill="x")
-        self.sky.paint((self.width - 2, px(86)))
+        self._art = ImageTk.PhotoImage(launch_art((px(ART_WIDTH), px(BAR_HEIGHT))), master=self.sky)
+        self._cut = self.sky.create_image(0, 0, anchor="nw", image=self._art)
         self.gear = self._sky_button("settings", self._open_settings, 59)
         self._sky_button("close", self._on_escape, 24)
-        self.search = tk.Frame(self.frame, bg=BG)
-        self.search.pack(fill="x", padx=px(20), pady=px(15))
-        self.search_icon = tk.Label(self.search, bg=BG, image=self.icons.get("search_sm", ""))
-        self.search_icon.pack(side="left", padx=(0, px(12)))
+        self.search = tk.Frame(self.sky, bg=BG)
+        self._art_target = px(ART_WIDTH)
+        self._position_input(self._art_target)
         self.run_button = button(
             self.search,
             "Run   ",
@@ -267,6 +274,7 @@ class Palette:
             primary=True,
             icon=self.icons.get("return_sm", ""),
             scale=self.scale,
+            compact=True,
         )
         self.run_button.pack(side="right", padx=(px(12), 0))
         self.var = tk.StringVar(self.root)
@@ -298,19 +306,21 @@ class Palette:
             bd=0,
         )
         self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
-        self.search_icon.bind("<Button-1>", lambda e: self.entry.focus_set())
+        self.sky.tag_bind(self._cut, "<Button-1>", lambda _: self.entry.focus_set())
+        self.search.bind("<Button-1>", lambda _: self.entry.focus_set())
         self.foot = tk.Frame(self.frame, bg=theme.CARD)
         self.foot.pack(side="bottom", fill="x")
         self.ctx_right = tk.Label(self.foot, bg=theme.CARD, font=self.fonts["caption"])
         self.ctx_left = tk.Label(self.foot, bg=theme.CARD, anchor="w", font=self.fonts["caption"])
-        self.ctx_right.pack(side="right", padx=px(18), pady=px(8))
+        self.ctx_right.pack(side="right", padx=px(18), pady=px(5))
         self.ctx_left.pack(side="left", fill="x", expand=True, padx=(px(18), 0))
-        self.tail = tk.Frame(self.frame, height=px(13), bg=BG)
+        self.tail = tk.Frame(self.frame, height=px(10), bg=BG)
         self.divider = tk.Frame(self.frame, height=1, bg=theme.BORDER_SUBTLE)
         self.preview_wrap, self.preview_box, self.preview_icon = self._readout()
         self.status_card, self.status_box, self.status_icon = self._readout()
         self.alt_frame = tk.Frame(self.frame, bg=BG)
         self.alt_rows = [self._choice(i) for i in range(MAX_STEP_ROWS)]
+        self.marker = tk.Frame(self.alt_frame, bg=theme.ICE, width=px(3), height=px(20))
         self.edit_bar = tk.Frame(self.frame, bg=BG)
         self.position = tk.Label(self.edit_bar, bg=BG, fg=theme.MUTED, font=self.fonts["caption"])
         self.position.pack(side="left")
@@ -386,6 +396,54 @@ class Palette:
     def _px(self, value: int) -> int:
         return round(value * self.scale)
 
+    def _position_input(self, edge: int) -> None:
+        self._edge = edge
+        left = max(self._px(18), edge + self._px(4))
+        self.sky.coords(self._cut, edge - self._px(ART_WIDTH), 0)
+        self.search.place(x=left, rely=0.5, anchor="w", relwidth=1, width=-left - self._px(88))
+
+    def _fit_input(self) -> None:
+        # Give the command the full row before the caret reaches its right edge.
+        # Use separate thresholds so backspacing one character never toggles the art.
+        text = self.var.get()
+        sample = text[:96] or str(self.placeholder["text"])
+        needed = int(self.root.tk.call("font", "measure", self.entry["font"], sample))
+        available = self.width - self.run_button.winfo_reqwidth() - self._px(ART_WIDTH + 104)
+        margin = self._px(56 if text and not self._art_target else 20)
+        target = self._px(ART_WIDTH) if needed + margin <= available else 0
+        if target == self._art_target and (self._edge == target or "art" in self.motion.jobs):
+            return
+        self._art_target = target
+        start = self._edge
+
+        def draw(progress: float) -> None:
+            t = 1 - (1 - progress) ** 3
+            self._position_input(round(start + (target - start) * t))
+
+        self.motion.run("art", 155 if self.shown else 0, draw)
+
+    def _move_marker(self, view: PaletteView) -> None:
+        selected = next((i for i, row in enumerate(view.alts) if row.selected), None)
+        if selected is None:
+            self.motion.cancel("marker")
+            self.marker.place_forget()
+            self._marker_y = self._marker_target = None
+            return
+        heights = [row["row"].winfo_reqheight() + 2 for row in self.alt_rows[: selected + 1]]
+        target = sum(heights[:-1]) + heights[-1] // 2
+        if target == self._marker_target and (
+            target == self._marker_y or "marker" in self.motion.jobs
+        ):
+            return
+        self._marker_target = target
+        start = self._marker_y if self._marker_y is not None else target
+
+        def draw(progress: float) -> None:
+            self._marker_y = round(target + (start - target) * (1 - progress) ** 3)
+            self.marker.place(x=0, y=self._marker_y, anchor="w")
+
+        self.motion.run("marker", 110 if self.shown and start != target else 0, draw)
+
     def _sky_button(self, glyph: str, command: Callable[[], object], offset: int) -> int:
         """Keep header controls on the same image plane as the panorama."""
         sky, px = self.sky, self._px
@@ -453,7 +511,7 @@ class Palette:
             return item
 
         label("icon").pack(side="left", padx=(px(10), px(12)))
-        label("hint", "micro").pack(side="right", padx=px(12), pady=px(11))
+        label("hint", "micro").pack(side="right", padx=px(12), pady=px(10))
         label("dot", "body", theme.ICE).pack(side="right")
         label("detail").pack(side="right", padx=px(9))
         parts["title"] = tk.Frame(row, bg=BG)
@@ -667,7 +725,9 @@ class Palette:
                 self.fb_saved.configure(text="Saved: " + view.feedback.split(":", 1)[1])
                 self.fb_saved.pack(side="right")
         self._sync_placeholder(mode)
+        self._fit_input()
         self._resize()
+        self._move_marker(view)
         return view
 
     def _show_choices(self, view: PaletteView) -> None:
@@ -756,7 +816,7 @@ class Palette:
         count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
         box.configure(state="disabled", height=max(1, min(count, 4 if preview else 7)))
         box.yview_moveto(0)
-        wrap.pack(fill="x", padx=self._px(21), pady=(self._px(13), 0))
+        wrap.pack(fill="x", padx=self._px(21), pady=(self._px(10), 0))
 
     def _sync_placeholder(self, mode: str | None = None) -> None:
         if self.var.get():
@@ -775,33 +835,21 @@ class Palette:
     def _resize(self) -> None:
         self.root.update_idletasks()
         target_h = self.root.winfo_reqheight()
-        self._cancel_morph()
-        if (
-            self.shown
-            and self._owns_root
-            and self._current_h > 0
-            and self._current_h != target_h
-            and self._enter_job is None
-            and self._exit_job is None
-        ):
-            start_h = self._current_h
-            t0 = time.monotonic()
-
-            def step() -> None:
-                self._morph_job = None
-                if not self.shown:
-                    return
-                frac = min(1.0, (time.monotonic() - t0) / (MORPH_MS / 1000.0))
-                h = round(start_h + (target_h - start_h) * theme.emphasized_decelerate(frac))
-                self._current_h = h
-                self.root.geometry(f"{self.width}x{h}")
-                if frac < 1.0:
-                    self._morph_job = self.root.after(ANIM_TICK_MS, step)
-
-            step()
+        if target_h == self._height_target and "height" in self.motion.jobs:
             return
-        self._current_h = target_h
-        self.root.geometry(f"{self.width}x{target_h}")
+        self._height_target = target_h
+        start = self._current_h
+        if start == target_h:
+            self.motion.cancel("height")
+            return
+
+        def draw(progress: float) -> None:
+            self._current_h = round(
+                start + (target_h - start) * theme.emphasized_decelerate(progress)
+            )
+            self.root.geometry(f"{self.width}x{self._current_h}")
+
+        self.motion.run("height", MORPH_MS if self.shown and start else 0, draw)
 
     def _set_entry(self, text: str) -> None:
         self._programmatic = True
@@ -848,7 +896,6 @@ class Palette:
         history: list[str] | None = None,
     ) -> None:
         self._cancel_hide()
-        self._cancel_exit()
         self._hidden_for_input = False
         if self.shown and self.model.text and not self.model.status_segments:
             # Re-summoning a visible but unfocused draft should not clear it.
@@ -867,26 +914,32 @@ class Palette:
 
     def _present(self) -> None:
         self._cancel_focus()
-        self._cancel_enter()
-        self._cancel_morph()
-        self._cancel_exit()
+        self.motion.cancel("visibility")
+        self.motion.cancel("height")
+        self.motion.enabled = self._owns_root and animations_enabled()
         self.root.update_idletasks()
         height = self.root.winfo_reqheight()
         left, top, area_w, area_h = theme.work_area(self.root)
         self.width = min(self._px(WIDTH), area_w - self._px(24))
+        self._fit_input()
         x = left + (area_w - self.width) // 2
         target_y = top + max(area_h // 3 - height // 2, 0)
-        start_y = max(top, target_y - self._px(14))
-        self._current_x, self._current_y, self._current_h = x, target_y, height
+        fresh = self._opacity == 0
+        start_y = max(top, target_y - self._px(9)) if fresh else self._current_y
+        start_alpha = 0.24 if fresh else self._opacity
+        self._current_x, self._current_h = x, height
         self.shown = True
 
-        if self._owns_root:
-            self.root.attributes("-alpha", 0.15)
-            self.root.geometry(f"{self.width}x{height}+{x}+{start_y}")
-        else:
-            self.root.attributes("-alpha", 1.0)
-            self.root.geometry(f"{self.width}x{height}+{x}+{target_y}")
+        def enter(progress: float) -> None:
+            t = theme.emphasized_decelerate(progress)
+            # A little horizontal movement on the cutout, with the caret fixed in place.
+            if fresh and self._edge == self._px(ART_WIDTH) and "art" not in self.motion.jobs:
+                self.sky.coords(self._cut, -round(self._px(22) * (1 - progress) ** 3), 0)
+            self._position_window(
+                round(start_y + (target_y - start_y) * t), start_alpha + (1 - start_alpha) * t
+            )
 
+        self.motion.run("visibility", ENTER_MS if start_alpha < 1 else 0, enter)
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
@@ -904,22 +957,10 @@ class Palette:
             self._focus_job = self.root.after(75, self._retry_focus, foreground)
         self._start_watching()
 
-        if self._owns_root:
-            t0 = time.monotonic()
-
-            def step() -> None:
-                self._enter_job = None
-                if not self.shown:
-                    return
-                frac = min(1.0, (time.monotonic() - t0) / (ENTER_MS / 1000.0))
-                eased = theme.emphasized_decelerate(frac)
-                y = round(start_y + (target_y - start_y) * eased)
-                self.root.attributes("-alpha", 0.15 + 0.85 * eased)
-                self.root.geometry(f"{self.width}x{self._current_h}+{x}+{y}")
-                if frac < 1.0:
-                    self._enter_job = self.root.after(ANIM_TICK_MS, step)
-
-            step()
+    def _position_window(self, y: int, opacity: float) -> None:
+        self._current_y, self._opacity = y, opacity
+        self.root.attributes("-alpha", opacity)
+        self.root.geometry(f"{self.width}x{self._current_h}+{self._current_x}+{y}")
 
     def _style_window(self) -> None:
         """Windows 11 rounded corners and matching border; older Windows ignores both."""
@@ -980,58 +1021,30 @@ class Palette:
             self.root.after_cancel(job)
             self._focus_job = None
 
-    def _cancel_enter(self) -> None:
-        job = getattr(self, "_enter_job", None)
-        if job is not None:
-            self.root.after_cancel(job)
-            self._enter_job = None
-
-    def _cancel_morph(self) -> None:
-        job = getattr(self, "_morph_job", None)
-        if job is not None:
-            self.root.after_cancel(job)
-            self._morph_job = None
-
-    def _cancel_exit(self) -> None:
-        job = getattr(self, "_exit_job", None)
-        if job is not None:
-            self.root.after_cancel(job)
-            self._exit_job = None
-
     def hide(self, immediate: bool = False) -> None:
         self._cancel_focus()
         self._cancel_hide()
         self._cancel_debounce()
         self._cancel_blur()
         self._stop_watching()
-        self._cancel_enter()
-        self._cancel_morph()
-        self._cancel_exit()
+        was_shown = getattr(self, "shown", False)
         self.shown = False
-        if immediate or not getattr(self, "_owns_root", False):
-            self.root.withdraw()
+        if not was_shown and not immediate:
             return
-        t0 = time.monotonic()
-        start_y = getattr(self, "_current_y", 0)
-        x = getattr(self, "_current_x", 0)
-        h = getattr(self, "_current_h", self.root.winfo_reqheight())
-        drift = self._px(6)
+        self.motion.stop()
+        self.sky.coords(self._cut, self._edge - self._px(ART_WIDTH), 0)
+        start_y, start_alpha = self._current_y, self._opacity
 
-        def step() -> None:
-            self._exit_job = None
-            if self.shown:
-                return
-            frac = min(1.0, (time.monotonic() - t0) / (EXIT_MS / 1000.0))
-            eased = theme.emphasized_accelerate(frac)
-            self.root.attributes("-alpha", max(0.0, 1.0 - eased))
-            self.root.geometry(f"{self.width}x{h}+{x}+{round(start_y + drift * eased)}")
-            if frac < 1.0:
-                self._exit_job = self.root.after(ANIM_TICK_MS, step)
-            else:
+        def exit_frame(progress: float) -> None:
+            if progress >= 1:
                 self.root.withdraw()
                 self.root.attributes("-alpha", 1.0)
+                self._opacity = 0
+                return
+            t = theme.emphasized_accelerate(progress)
+            self._position_window(round(start_y - self._px(5) * t), start_alpha * (1 - t))
 
-        step()
+        self.motion.run("visibility", 0 if immediate else EXIT_MS, exit_frame)
 
     def _on_focus_out(self, _event: object = None) -> None:
         self._cancel_blur()
@@ -1122,13 +1135,14 @@ class Palette:
     def _on_var(self, *_args: object) -> None:
         if self._programmatic:
             return
-        self._sync_placeholder()
         previous = self.model.text
         seq = self.model.on_text(self.var.get())
         self._cancel_hide()
         if self.model.mode == "idle" and is_paste_like(previous, self.model.text):
             self.on_paste(self.model.text)
         if self.model.mode == "review":
+            self._sync_placeholder()
+            self._fit_input()
             self._cancel_debounce()
             self._debounce_job = self.root.after(DEBOUNCE_MS, self._recompile)
             return
@@ -1266,7 +1280,6 @@ class Palette:
     def show_review(self, draft: WorkflowDraft, existing_templates: set[str]) -> None:
         """Open the palette in review mode for a just-recorded workflow."""
         self._cancel_hide()
-        self._cancel_exit()
         self.model.start_review(draft, existing_templates)
         self.render()
         self._present()
@@ -1339,9 +1352,7 @@ class Palette:
         self._cancel_debounce()
         self._cancel_blur()
         self._stop_watching()
-        self._cancel_enter()
-        self._cancel_morph()
-        self._cancel_exit()
+        self.motion.stop()
         try:
             if self._owns_root:
                 self.root.destroy()

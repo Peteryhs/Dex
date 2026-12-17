@@ -59,7 +59,7 @@ class SettingsWindow:
         self.rail.bind("<Configure>", self._fit_nav)
         main = tk.Frame(win, bg=t.BG)
         main.pack(side="left", fill="both", expand=True)
-        self.banner = Panorama(main, px(129), 0)
+        self.banner = Panorama(main, px(129))
         self.banner.pack(fill="x")
         self.eyebrow = self.banner.create_text(
             px(30), px(39), anchor="w", fill=t.ICE, font=(self.mono, -px(11), "bold")
