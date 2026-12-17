@@ -198,9 +198,13 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         return EXIT_OK
     path = setup_daemon_logging(config)
     logging.getLogger("dex").info("starting daemon (log %s, config %s)", path, config.source)
-    return Daemon(
-        config, ui=not args.no_ui, hotkeys=not args.no_hotkeys, tray=not args.no_tray
-    ).run()
+    daemon = Daemon(config, ui=not args.no_ui, hotkeys=not args.no_hotkeys, tray=not args.no_tray)
+    result = daemon.run()
+    if daemon.restart_requested and result == 0:
+        from dex.launcher import spawn_daemon
+
+        spawn_daemon(config.source, _passthrough(args))
+    return result
 
 
 def _passthrough(args: argparse.Namespace) -> list[str]:
@@ -311,6 +315,22 @@ def _cmd_palette(args: argparse.Namespace) -> int:
         call_daemon(load_config(args.config), "dex.palette")
     except (DaemonUnavailable, DaemonError) as exc:
         print(f"couldn't show the palette: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _cmd_settings(args: argparse.Namespace) -> int:
+    from dex.client import DaemonError, DaemonUnavailable, call_daemon
+
+    try:
+        call_daemon(load_config(args.config), "dex.settings")
+    except DaemonUnavailable:
+        # A first-time setup must be possible before starting background services.
+        from dex.ui.settings import standalone
+
+        return standalone(load_config(args.config))
+    except DaemonError as exc:
+        print(f"couldn't show settings: {exc}", file=sys.stderr)
         return EXIT_FAILED
     return EXIT_OK
 
@@ -653,6 +673,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("palette", help="ask the daemon to show the palette").set_defaults(
         func=_cmd_palette
     )
+    sub.add_parser("settings", help="open Dex settings").set_defaults(func=_cmd_settings)
     sub.add_parser("quit", help="stop the running daemon").set_defaults(func=_cmd_quit)
     sub.add_parser("stop", help="stop the running daemon (alias of quit)").set_defaults(
         func=_cmd_quit

@@ -6,7 +6,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 
 from dex.keys import normalize_combo
 
@@ -262,9 +262,11 @@ def _str_list(value: Any, default: list[str] | None = None) -> list[str]:
 
 
 def _overlay(obj: Any, data: dict[str, Any]) -> None:
+    types = get_type_hints(type(obj))
     for key, value in data.items():
         if hasattr(obj, key) and not key.startswith("_"):
-            setattr(obj, key, type(getattr(obj, key))(value) if value is not None else value)
+            target = types.get(key, type(getattr(obj, key)))
+            setattr(obj, key, target(value) if value is not None else value)
 
 
 def parse_config(data: dict[str, Any], env: Mapping[str, str] | None = None) -> Config:

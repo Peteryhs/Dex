@@ -18,6 +18,7 @@ from dex.storage.db import WorkflowRecord
 from dex.types import Preview, RunResult
 from dex.ui import dismiss, theme
 from dex.ui.app_icons import AppIconCache
+from dex.ui.flight import Panorama, button
 from dex.ui.format import FAIL, INFO, OK, WARN
 from dex.ui.palette_model import (
     MAX_STEP_ROWS,
@@ -33,16 +34,14 @@ from dex.voice import is_paste_like
 from dex.workflows.compile import WorkflowDraft
 
 BG, FG, COLORS = theme.BG, theme.FG, theme.COLORS
-HOVER_ROW = "#162238"
 WIDTH = 720  # design pixels at 100% scaling
-PLACEHOLDER = "What should Dex do?"
+PLACEHOLDER = "Type a command or search"
 WATCH_MS = 60
 DEBOUNCE_MS = 60
 BLUR_CHECK_MS = 100  # lets focus settle (only used where there is no Windows watcher)
 ENTER_MS = 180
 MORPH_MS = 150
 EXIT_MS = 95
-HOVER_MS = 90
 ANIM_TICK_MS = 16
 POST_MS = 40  # Windows: Tk-thread drain interval for cross-thread posts
 
@@ -171,6 +170,7 @@ class Palette:
         on_paste: Callable[[str], None] | None = None,
         workflows: Callable[[], list[WorkflowRecord]] | None = None,
         voice_shortcut: Callable[[], str] = str,
+        on_settings: Callable[[], None] | None = None,
         apps_lookup: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.on_run = on_run
@@ -234,142 +234,116 @@ class Palette:
         self._current_h = 0
         self.scale = theme.scale(self.root)
         self.width = self._px(WIDTH)
-        family = theme.family(self.root)
-        mono = theme.mono_family(self.root)
+        self.on_settings = on_settings
+        self.width = min(self.width, self.root.winfo_screenwidth() - self._px(24))
+        px = self._px
+        face = theme.family(self.root)
         self.fonts: dict[str, Any] = {
-            "brand": (family, 9, "bold"),
-            "ctx": (family, 9),
-            "key": (mono, 8),
-            "mono": (mono, 10),
-            "label": (family, 10),
-            "entry": (theme.display_family(self.root), 17),
-            "body": (family, 11),
-            "body_semi": theme.font_semibold(self.root, 11),
+            "body": (face, -px(15)),
+            "strong": (face, -px(15), "bold"),
+            "input": (theme.display_family(self.root), -px(21)),
+            "caption": (face, -px(13)),
+            "micro": (theme.mono_family(self.root), -px(11)),
         }
         self.icons = theme.load_icons(self.root, self.scale)
-        self._app_icons = AppIconCache(
-            apps_lookup or list, size=24 if self.scale >= 1.35 else 18
+        self._app_icons = AppIconCache(apps_lookup or list, size=px(18))
+        self.frame = tk.Frame(
+            self.root, bg=BG, highlightthickness=1, highlightbackground=theme.BORDER
         )
-
-        self.frame = tk.Frame(self.root, bg=BG, highlightthickness=1)
-        self.frame.configure(highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
         self.frame.pack(fill="both", expand=True)
-
-        self.ctx_left = tk.Label(
-            self.frame, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w"
+        self.sky = Panorama(self.frame, px(86), px(112), fade=True)
+        self.sky.pack(fill="x")
+        self.sky.paint((self.width - 2, px(86)))
+        self.gear = self._sky_button("settings", self._open_settings, 59)
+        self._sky_button("close", self._on_escape, 24)
+        self.search = tk.Frame(self.frame, bg=BG)
+        self.search.pack(fill="x", padx=px(20), pady=px(15))
+        self.search_icon = tk.Label(self.search, bg=BG, image=self.icons.get("search_sm", ""))
+        self.search_icon.pack(side="left", padx=(0, px(12)))
+        self.run_button = button(
+            self.search,
+            "Run   ",
+            self._on_enter,
+            primary=True,
+            icon=self.icons.get("return_sm", ""),
+            scale=self.scale,
         )
-        self.search = search = tk.Frame(self.frame, bg=theme.SURFACE)
-        search.pack(fill="x")
-        if "dex" in self.icons:
-            tk.Label(
-                search, image=self.icons["dex"], bg=theme.SURFACE, bd=0
-            ).pack(side="left", padx=(self._px(16), self._px(12)))
-        else:
-            tk.Label(
-                search, text="\u276f", font=self.fonts["entry"], bg=theme.SURFACE, fg=theme.ACCENT
-            ).pack(side="left", padx=(self._px(18), self._px(12)))
-        self.ctx_right = tk.Label(
-            search, text="", font=self.fonts["ctx"], bg=theme.SURFACE, fg=COLORS[WARN]
-        )
-        self.voice_hint_wrap = tk.Frame(
-            search,
-            bg=theme.BG,
-            highlightthickness=1,
-            highlightbackground=theme.BORDER_SUBTLE,
-        )
-        self.voice_hint = tk.Label(
-            self.voice_hint_wrap,
-            image=self.icons.get("voice_sm", ""),
-            compound="left",
-            font=self.fonts["key"],
-            bg=theme.BG,
-            fg=theme.MUTED,
-            padx=self._px(8),
-            pady=self._px(3),
-        )
-        self.voice_hint.pack()
-        self.var = tk.StringVar(master=self.root)
+        self.run_button.pack(side="right", padx=(px(12), 0))
+        self.var = tk.StringVar(self.root)
         _KEEPALIVE.append(self.var)
         self.entry = tk.Entry(
-            search, textvariable=self.var, font=self.fonts["entry"], bg=theme.SURFACE, fg=FG,
-            insertbackground=theme.ACCENT, insertwidth=self._px(2), relief="flat",
-            borderwidth=0, highlightthickness=0, selectbackground=theme.SELECTED, width=1,
-        )  # fmt: skip
-        self.entry.pack(
-            side="left", fill="x", expand=True, ipady=self._px(14), padx=(0, self._px(8))
+            self.search,
+            textvariable=self.var,
+            font=self.fonts["input"],
+            bg=BG,
+            fg=FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            width=4,
+            insertbackground=theme.ICE,
+            insertwidth=px(2),
+            selectbackground=theme.SELECTED,
+            selectforeground=FG,
         )
+        self.entry.pack(side="left", fill="x", expand=True)
         self.placeholder = tk.Label(
-            self.entry, text=PLACEHOLDER, font=self.fonts["entry"], bg=theme.SURFACE,
-            fg=theme.MUTED, borderwidth=0, padx=0, pady=0, cursor="xterm",
-        )  # fmt: skip
-        self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
-
-        self.divider = tk.Frame(self.frame, bg=theme.BORDER_SUBTLE, height=1)
-        self.tail = tk.Frame(self.frame, bg=BG, height=self._px(12))
-
-        self.preview_wrap = tk.Frame(self.frame, bg=BG)
-        self.preview_icon = tk.Label(self.preview_wrap, bg=BG, bd=0)
-        self.preview_icon.pack(side="left", anchor="center", padx=(0, self._px(10)))
-        self.preview_badge = tk.Label(
-            self.preview_wrap,
-            text="Last run",
-            font=self.fonts["key"],
-            bg=theme.CARD,
+            self.entry,
+            bg=BG,
             fg=theme.MUTED,
+            cursor="xterm",
+            font=self.fonts["input"],
+            padx=0,
+            pady=0,
+            bd=0,
         )
-        self.preview_box = self._text_box(self.preview_wrap, BG)
-        self.preview_box.pack(side="left", anchor="center", fill="x", expand=True)
-
+        self.placeholder.bind("<Button-1>", lambda e: self.entry.focus_set())
+        self.search_icon.bind("<Button-1>", lambda e: self.entry.focus_set())
+        self.foot = tk.Frame(self.frame, bg=theme.CARD)
+        self.foot.pack(side="bottom", fill="x")
+        self.ctx_right = tk.Label(self.foot, bg=theme.CARD, font=self.fonts["caption"])
+        self.ctx_left = tk.Label(self.foot, bg=theme.CARD, anchor="w", font=self.fonts["caption"])
+        self.ctx_right.pack(side="right", padx=px(18), pady=px(8))
+        self.ctx_left.pack(side="left", fill="x", expand=True, padx=(px(18), 0))
+        self.tail = tk.Frame(self.frame, height=px(13), bg=BG)
+        self.divider = tk.Frame(self.frame, height=1, bg=theme.BORDER_SUBTLE)
+        self.preview_wrap, self.preview_box, self.preview_icon = self._readout()
+        self.status_card, self.status_box, self.status_icon = self._readout()
         self.alt_frame = tk.Frame(self.frame, bg=BG)
-        self.alt_rows: list[dict[str, Any]] = [self._alt_row(i) for i in range(MAX_STEP_ROWS)]
-
-        self.status_card = tk.Frame(
-            self.frame,
-            bg=theme.CARD,
-            highlightthickness=1,
-            highlightbackground=theme.BORDER_SUBTLE,
-        )
-        self.status_icon = tk.Label(self.status_card, bg=theme.CARD, bd=0)
-        self.status_icon.pack(
-            side="left", anchor="center", padx=(self._px(14), self._px(10)), pady=self._px(11)
-        )
-        self.status_box = self._text_box(self.status_card, theme.CARD)
-        self.status_box.configure(tabs=(self._px(104),))
-        self.status_box.pack(
-            side="left", anchor="center", fill="x", expand=True,
-            padx=(0, self._px(14)), pady=self._px(11),
-        )
-
+        self.alt_rows = [self._choice(i) for i in range(MAX_STEP_ROWS)]
         self.edit_bar = tk.Frame(self.frame, bg=BG)
-        self.position = tk.Label(self.edit_bar, font=self.fonts["ctx"], fg=theme.MUTED, bg=BG)
+        self.position = tk.Label(self.edit_bar, bg=BG, fg=theme.MUTED, font=self.fonts["caption"])
         self.position.pack(side="left")
-        self.action = self._flat_button(self.edit_bar, "Save", self._on_enter)
-        self.action.configure(bg=theme.SELECTED, fg=FG)
-        self.action.pack(side="right", padx=(self._px(6), 0))
-        for title, command in (
+        self.action = self.run_button
+        for title, fn in (
             ("Undo", self._undo_step),
             ("Remove", self._on_delete),
-            ("Move down", lambda: self._move_step(1)),
-            ("Move up", lambda: self._move_step(-1)),
+            ("Down", lambda: self._move_step(1)),
+            ("Up", lambda: self._move_step(-1)),
         ):
-            self._flat_button(self.edit_bar, title, command).pack(
-                side="right", padx=(self._px(4), 0)
+            button(self.edit_bar, title, fn, scale=self.scale, compact=True).pack(
+                side="right", padx=(px(5), 0)
             )
-
         self.fb_row = tk.Frame(self.frame, bg=BG)
-        self.copy_btn = self._flat_button(
-            self.fb_row, " Copy result", self._copy, icon_key="copy_sm"
+        self.copy_btn = button(self.fb_row, "Copy  ", self._copy, compact=True, scale=self.scale)
+        self.btn_good = button(
+            self.fb_row,
+            "Good  ",
+            lambda: self.rate("good"),
+            icon=self.icons.get("thumb_up_sm", ""),
+            compact=True,
+            scale=self.scale,
         )
-        self.btn_good = self._flat_button(
-            self.fb_row, " Good", lambda: self.rate("good"), icon_key="thumb_up_sm"
+        self.btn_bad = button(
+            self.fb_row,
+            "Bad  ",
+            lambda: self.rate("bad"),
+            icon=self.icons.get("thumb_down_sm", ""),
+            compact=True,
+            scale=self.scale,
         )
-        self.btn_bad = self._flat_button(
-            self.fb_row, " Bad", lambda: self.rate("bad"), icon_key="thumb_down_sm"
-        )
-        self.fb_saved = tk.Label(
-            self.fb_row, text="", font=self.fonts["body_semi"], bg=BG, fg=COLORS[OK]
-        )
-
+        self.fb_saved = tk.Label(self.fb_row, bg=BG, fg=theme.ICE, font=self.fonts["caption"])
+        self.entry.bind("<Control-comma>", self._open_settings)
         self.var.trace_add("write", self._on_var)
         self.entry.bind("<Return>", self._on_enter)
         self.entry.bind("<Escape>", self._on_escape)
@@ -409,26 +383,96 @@ class Palette:
 
         return handler
 
-    # ---- widget factories
     def _px(self, value: int) -> int:
         return round(value * self.scale)
 
-    def _text_box(self, parent: tk.Frame, bg: str) -> tk.Text:
-        box = tk.Text(
-            parent, font=self.fonts["body"], bg=bg, fg=FG, height=1, width=1, wrap="word",
-            relief="flat", borderwidth=0, highlightthickness=0, padx=0, pady=0,
-            state="disabled", cursor="arrow", takefocus=0,
-        )  # fmt: skip
-        for level, color in COLORS.items():
-            box.tag_configure(level, foreground=color)
-        box.tag_configure("semi_ok", foreground=COLORS[OK], font=self.fonts["body_semi"])
-        box.tag_configure("semi_fail", foreground=COLORS[FAIL], font=self.fonts["body_semi"])
-        box.tag_configure("semi_warn", foreground=COLORS[WARN], font=self.fonts["body_semi"])
-        box.tag_configure("semi_text", foreground=FG, font=self.fonts["body_semi"])
-        box.tag_configure("semi_accent", foreground=theme.ACCENT, font=self.fonts["body_semi"])
-        box.tag_configure("metric_val", foreground=FG, font=self.fonts["mono"])
-        box.tag_configure("metric_muted", foreground=theme.MUTED, font=self.fonts["mono"])
-        return box
+    def _sky_button(self, glyph: str, command: Callable[[], object], offset: int) -> int:
+        """Keep header controls on the same image plane as the panorama."""
+        sky, px = self.sky, self._px
+        item = sky.create_image(0, 0, image=self.icons.get(glyph + "_sm", ""))
+        hit = sky.create_oval(0, 0, 0, 0, fill=BG, outline="", activefill=theme.SELECTED)
+        sky.tag_raise(item)
+
+        def place(e: tk.Event[Any]) -> None:
+            x, y, r = e.width - px(offset), e.height // 2, px(15)
+            sky.coords(item, x, y)
+            sky.coords(hit, x - r, y - r, x + r, y + r)
+
+        sky.bind("<Configure>", place, add="+")
+        for target in (hit, item):
+            sky.tag_bind(target, "<Button-1>", lambda e: command())
+            sky.tag_bind(target, "<Enter>", lambda e: sky.configure(cursor="hand2"))
+            sky.tag_bind(target, "<Leave>", lambda e: sky.configure(cursor=""))
+        return item
+
+    def _open_settings(self, _event: object = None) -> str:
+        if self.on_settings:
+            self.on_settings()
+        return "break"
+
+    def _readout(self) -> tuple[tk.Frame, tk.Text, tk.Label]:
+        wrap = tk.Frame(self.frame, bg=BG)
+        icon = tk.Label(wrap, bg=BG, bd=0)
+        icon.pack(side="left", anchor="n", pady=self._px(2), padx=(0, self._px(13)))
+        text = tk.Text(
+            wrap,
+            height=1,
+            width=1,
+            font=self.fonts["body"],
+            fg=FG,
+            bg=BG,
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+            wrap="word",
+            cursor="arrow",
+            takefocus=False,
+            tabs=(self._px(112),),
+            selectbackground=theme.SELECTED,
+            selectforeground=FG,
+        )
+        text.pack(side="left", fill="x", expand=True)
+        for tag, color in COLORS.items():
+            text.tag_configure(tag, foreground=color)
+        text.tag_configure("verb", foreground=theme.ICE)
+        text.tag_configure("metric", foreground=theme.ACCENT)
+        return wrap, text, icon
+
+    def _choice(self, index: int) -> dict[str, Any]:
+        px = self._px
+        row = tk.Frame(self.alt_frame, bg=BG, cursor="hand2")
+        parts: dict[str, Any] = {"row": row}
+
+        def label(key: str, font: str = "caption", fg: str = theme.MUTED) -> tk.Label:
+            parent = parts["title"] if key.startswith("label") else row
+            item = tk.Label(
+                parent, bg=BG, bd=0, padx=0, pady=0, font=self.fonts[font], fg=fg, anchor="w"
+            )
+            parts[key] = item
+            return item
+
+        label("icon").pack(side="left", padx=(px(10), px(12)))
+        label("hint", "micro").pack(side="right", padx=px(12), pady=px(11))
+        label("dot", "body", theme.ICE).pack(side="right")
+        label("detail").pack(side="right", padx=px(9))
+        parts["title"] = tk.Frame(row, bg=BG)
+        parts["title"].pack(side="left", fill="x", expand=True)
+        for key in ("label", "label_pre", "label_hit", "label_post"):
+            label(key, "body", FG)
+
+        def tint(color: str) -> None:
+            if not parts.get("selected"):
+                for part in parts.values():
+                    if isinstance(part, (tk.Frame, tk.Label)):
+                        part.configure(bg=color)
+
+        for widget in parts.values():
+            widget.bind("<Button-1>", self._alt_binder(index))
+            widget.bind("<Double-Button-1>", self._alt_double_binder(index))
+            widget.bind("<Enter>", lambda e: tint(theme.CARD))
+            widget.bind("<Leave>", lambda e: tint(BG))
+        return parts
 
     def _icon_for_command(self, text: str, kind: str = "") -> str:
         low = text.lower()
@@ -447,8 +491,14 @@ class Palette:
         if "system status" in low or "system_status" in low:
             return "system_sm"
         if kind in (
-            "app_open", "app_focus", "proc_close", "proc_kill", "proc_restart",
-            "agent_open", "agent_focus", "agent_send",
+            "app_open",
+            "app_focus",
+            "proc_close",
+            "proc_kill",
+            "proc_restart",
+            "agent_open",
+            "agent_focus",
+            "agent_send",
         ):
             return "app_sm"
         if kind in ("url_open", "page_goto", "page_click"):
@@ -487,142 +537,16 @@ class Palette:
                 # Strip trailing `[Context]` or `: "..."` if present.
                 target = tail.split(" [", 1)[0].split(":", 1)[0].strip()
                 break
-        if target and "." not in target.split()[0] and kind not in ("url_open", "page_goto"):
+        if (
+            target.split()
+            and "." not in target.split()[0]
+            and kind not in ("url_open", "page_goto")
+        ):
             photo = self._app_icons.get(self.root, target)
             if photo is not None:
                 return photo
         key = self._icon_for_command(text, kind) or default_key
         return self.icons.get(key, "")
-
-    def _alt_row(self, index: int) -> dict[str, Any]:
-        row = tk.Frame(self.alt_frame, bg=BG, cursor="hand2")
-        font = self.fonts["body"]
-        bar = tk.Frame(row, bg=BG, width=self._px(3), cursor="hand2")
-        icon = tk.Label(row, bg=BG, bd=0, cursor="hand2")
-        tag = tk.Label(
-            row, text="", font=self.fonts["key"], bg=BG, fg=COLORS[INFO],
-            width=7, anchor="w", cursor="hand2",
-        )
-        dot = tk.Label(row, text="", font=font, bg=BG, fg=theme.ACCENT, width=1, cursor="hand2")
-        label_wrap = tk.Frame(row, bg=BG, cursor="hand2")
-        label = tk.Label(
-            label_wrap, text="", font=font, bg=BG, fg=FG, anchor="w",
-            padx=0, pady=0, bd=0, cursor="hand2",
-        )
-        label_pre = tk.Label(
-            label_wrap, text="", font=font, bg=BG, fg=FG, padx=0, pady=0, bd=0, cursor="hand2"
-        )
-        label_hit = tk.Label(
-            label_wrap, text="", font=self.fonts["body_semi"], bg=BG, fg=theme.ACCENT,
-            padx=0, pady=0, bd=0, cursor="hand2",
-        )
-        label_post = tk.Label(
-            label_wrap, text="", font=font, bg=BG, fg=FG, padx=0, pady=0, bd=0, cursor="hand2"
-        )
-        detail = tk.Label(
-            row, text="", font=self.fonts["ctx"], bg=BG, fg=COLORS[INFO], anchor="w", cursor="hand2"
-        )
-        hint = tk.Label(
-            row, text="", font=self.fonts["key"], bg=BG, fg=theme.MUTED, anchor="e", cursor="hand2"
-        )
-        bar.pack(side="left", fill="y")
-        icon.pack(side="left", padx=(self._px(10), 0))
-        tag.pack(side="left", padx=(self._px(6), 0), pady=self._px(7))
-        dot.pack(side="left")
-        label_wrap.pack(side="left", padx=(self._px(4), 0))
-        label.pack(side="left")
-        detail.pack(side="left", padx=(self._px(10), 0))
-        hint.pack(side="right", padx=(self._px(8), self._px(14)))
-        parts: dict[str, Any] = {
-            "row": row, "bar": bar, "icon": icon, "tag": tag, "dot": dot,
-            "label_wrap": label_wrap, "label": label,
-            "label_pre": label_pre, "label_hit": label_hit, "label_post": label_post,
-            "detail": detail, "hint": hint, "selected": False,
-        }
-        widgets = (
-            row, bar, icon, tag, dot, label_wrap,
-            label, label_pre, label_hit, label_post, detail, hint,
-        )
-
-        def set_hover(active: bool) -> None:
-            if parts["selected"]:
-                return
-            c = HOVER_ROW if active else BG
-            for w in widgets:
-                w.configure(bg=c)
-
-        for widget in widgets:
-            widget.bind("<Button-1>", self._alt_binder(index))
-            widget.bind("<Double-Button-1>", self._alt_double_binder(index))
-            widget.bind("<Enter>", lambda _e: set_hover(True))
-            widget.bind("<Leave>", lambda _e: set_hover(False))
-        return parts
-
-    def _flat_button(
-        self,
-        parent: tk.Frame,
-        text: str,
-        command: Callable[[], object],
-        base_bg: str = theme.SURFACE,
-        hover_bg: str = theme.SELECTED,
-        icon_key: str | None = None,
-    ) -> tk.Label:
-        icon = self.icons.get(icon_key, "") if icon_key else ""
-        label = tk.Label(
-            parent,
-            text=text,
-            image=icon,
-            compound="left",
-            font=self.fonts["label"],
-            bg=base_bg,
-            fg=COLORS[INFO],
-            cursor="hand2",
-            padx=self._px(10),
-            pady=self._px(4),
-            highlightthickness=1,
-            highlightbackground=theme.BORDER_SUBTLE,
-        )
-        hover_job: list[str | None] = [None]
-        hovered = [False]
-
-        def animate_hover(target_in: bool) -> None:
-            if hovered[0] == target_in:
-                return
-            hovered[0] = target_in
-            if hover_job[0] is not None:
-                try:
-                    label.after_cancel(hover_job[0])
-                except tk.TclError:
-                    pass
-                hover_job[0] = None
-            start_bg = str(label.cget("bg"))
-            end_bg = hover_bg if target_in else base_bg
-            label.configure(
-                fg=FG if target_in else COLORS[INFO],
-                highlightbackground=theme.BORDER if target_in else theme.BORDER_SUBTLE,
-            )
-            if not self._owns_root:
-                label.configure(bg=end_bg)
-                return
-            t0 = time.monotonic()
-
-            def step() -> None:
-                hover_job[0] = None
-                frac = min(1.0, (time.monotonic() - t0) / (HOVER_MS / 1000.0))
-                eased = theme.emphasized_decelerate(frac)
-                try:
-                    label.configure(bg=theme.lerp_color(start_bg, end_bg, eased))
-                    if frac < 1.0:
-                        hover_job[0] = label.after(ANIM_TICK_MS, step)
-                except tk.TclError:
-                    pass
-
-            step()
-
-        label.bind("<Button-1>", lambda e: command())
-        label.bind("<Enter>", lambda e: animate_hover(True))
-        label.bind("<Leave>", lambda e: animate_hover(False))
-        return label
 
     # ---- cross-thread
     def post(self, fn: Callable[[], None]) -> None:
@@ -665,199 +589,174 @@ class Palette:
     # ---- rendering
     def render(self) -> PaletteView:
         view = self.model.view()
-        idle = view.mode == "idle"
-        empty = not self.model.text.strip()
-        self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, FG))
-        self.ctx_right.configure(text=view.notice, fg=COLORS.get(view.notice_level, FG))
-        self.ctx_left.pack_forget()
-        if view.mode in ("review", "choose"):
-            self.ctx_left.pack(
-                fill="x", padx=self._px(20), pady=(self._px(8), 0), before=self.search
-            )
         if view.entry_text is not None:
             self._set_entry(view.entry_text)
-
-        self.ctx_right.pack_forget()
-        self.voice_hint_wrap.pack_forget()
-        if view.notice:
-            self.ctx_right.pack(
-                side="right", padx=(self._px(8), self._px(18)), before=self.entry
-            )
-        elif idle and empty and not view.status:
-            voice_key = self.voice_shortcut()
-            if voice_key:
-                self.voice_hint.configure(text=f" {voice_key}")
-                self.voice_hint_wrap.pack(
-                    side="right",
-                    padx=(self._px(8), self._px(16)),
-                    pady=self._px(10),
-                    before=self.entry,
-                )
-
-        segments = view.preview if (not view.status or view.mode == "review") else []
-        preview_steps = (
-            self.model.preview.steps
-            if (self.model.preview and self.model.preview_text == self.model.text)
-            else []
+        px = self._px
+        mode = view.mode
+        idle = mode == "idle"
+        action = {
+            "note": "Save note",
+            "confirm": "Confirm",
+            "choose": "Continue",
+            "running": "Running",
+            "listening": "Listening",
+            "review": "Save",
+        }.get(mode, "Run")
+        if mode == "review" and self.model.review and self.model.review.confirm_replace:
+            action = "Replace"
+        self.run_button.configure(
+            text=action if mode == "review" else action + "   ",
+            image="" if mode == "review" else self.icons.get("return_sm", ""),
+            state="disabled" if mode in ("listening", "running") else "normal",
         )
-        if (
-            not view.preview_dim
-            and preview_steps
-            and preview_steps[0].kind in ("agent_open", "agent_focus")
-            and len(segments) == 1
-        ):
-            verb, sep, rest = segments[0][0].partition(" ")
-            if sep and rest and rest[0].islower():
-                segments = [(f"{verb} {rest[0].upper() + rest[1:]}", segments[0][1])]
-        p_lines = self._fill(self.preview_box, segments, dim=view.preview_dim)
-        self._fill_status(view.status)
-
-        for w in (
+        self.ctx_left.configure(text=view.context, fg=COLORS.get(view.context_level, theme.MUTED))
+        hint = ""
+        if mode == "review":
+            hint = "Tab   Select    /    Del   Remove    /    Esc   Discard"
+        elif view.alts:
+            hint = "Tab   Next    /    Enter   Select"
+        elif key := self.voice_shortcut():
+            hint = "   " + key
+        voice = bool(hint and hint.startswith("   ") and not view.notice)
+        self.ctx_right.configure(
+            text=view.notice or hint,
+            fg=COLORS.get(view.notice_level, theme.MUTED) if view.notice else theme.MUTED,
+            compound="left",
+            image=self.icons.get("voice_sm", "") if voice else "",
+            font=self.fonts["caption" if view.notice else "micro"],
+        )
+        for widget in (
             self.divider,
             self.preview_wrap,
-            self.alt_frame,
-            self.edit_bar,
             self.status_card,
+            self.edit_bar,
+            self.alt_frame,
             self.fb_row,
             self.tail,
+            self.fb_saved,
+            self.copy_btn,
+            self.btn_good,
+            self.btn_bad,
         ):
-            w.pack_forget()
-        for btn in (self.copy_btn, self.btn_good, self.btn_bad, self.fb_saved, self.preview_badge):
-            btn.pack_forget()
-
-        has_body = bool(
-            segments or view.alts or view.status
-            or view.feedback != "hidden" or view.mode == "review"
-        )
-        if has_body:
-            self.divider.pack(fill="x")
-
-        if segments:
-            if view.preview_dim:
-                first = segments[0][0]
-                if first.startswith("\u2717 "):
-                    p_icon: tk.PhotoImage | str = self.icons.get("fail_sm", "")
-                elif first.startswith("! "):
-                    p_icon = self.icons.get("warn_sm", "")
-                else:
-                    p_icon = self._resolve_icon(first, default_key="ok_sm")
-                p_bg = theme.CARD
-                self.preview_wrap.configure(
-                    bg=p_bg,
-                    highlightthickness=1,
-                    highlightbackground=theme.BORDER_SUBTLE,
-                    padx=self._px(14),
-                    pady=self._px(10),
-                )
-                self.preview_badge.pack(
-                    side="right", anchor="center", padx=(self._px(10), 0), before=self.preview_box
-                )
-            else:
-                step_kind = preview_steps[0].kind if preview_steps else ""
-                step_text = preview_steps[0].text if preview_steps else segments[0][0]
-                p_icon = self._resolve_icon(step_text, step_kind, "info_sm")
-                p_bg = BG
-                self.preview_wrap.configure(bg=p_bg, highlightthickness=0, padx=0, pady=0)
-            if p_lines <= 1:
-                self.preview_icon.pack_configure(anchor="center", pady=0)
-                self.preview_box.pack_configure(anchor="center")
-            else:
-                self.preview_icon.pack_configure(anchor="n", pady=(self._px(3), 0))
-                self.preview_box.pack_configure(anchor="n")
-            self.preview_icon.configure(image=p_icon, bg=p_bg)
-            self.preview_box.configure(bg=p_bg)
-            self.preview_wrap.pack(fill="x", padx=self._px(16), pady=(self._px(12), 0))
-
-        raw_alts = self.model._alts() if view.mode == "idle" else []
-        keyword = _query_keyword(self.model.text) if view.mode == "idle" else ""
+            widget.pack_forget()
+        preview = view.preview if not view.status or mode == "review" else []
+        if preview or view.alts or view.status or view.feedback != "hidden" or mode == "review":
+            self.divider.pack(fill="x", padx=px(20))
+            self.tail.pack(side="bottom", fill="x")
+        if preview:
+            self._show_lines(preview, preview=True, muted=view.preview_dim)
         if view.alts:
-            self.alt_frame.pack(fill="x", padx=self._px(14), pady=(self._px(10), 0))
+            self.alt_frame.pack(fill="x", padx=px(10), pady=(px(10), 0))
+        self._show_choices(view)
+        if view.status:
+            self._show_lines(view.status)
+        if mode == "review" and self.model.review:
+            n = len(self.model.review.draft.steps)
+            current = self.model.review.selected + 1
+            self.position.configure(text=f"Step {current} of {n}" if n else "No steps")
+            self.edit_bar.pack(fill="x", padx=px(20), pady=(px(12), 0))
+        if view.feedback != "hidden" or (idle and view.status):
+            self.fb_row.pack(fill="x", padx=px(20), pady=(px(12), 0))
+            if idle and view.status:
+                self.copy_btn.configure(text="Copy   ", image=self.icons.get("copy_sm", ""), fg=FG)
+                self.copy_btn.pack(side="left")
+            if view.feedback == "buttons":
+                self.btn_bad.pack(side="right", padx=(px(8), 0))
+                self.btn_good.pack(side="right")
+            elif view.feedback != "hidden":
+                self.fb_saved.configure(text="Saved: " + view.feedback.split(":", 1)[1])
+                self.fb_saved.pack(side="right")
+        self._sync_placeholder(mode)
+        self._resize()
+        return view
+
+    def _show_choices(self, view: PaletteView) -> None:
+        raw = self.model._alts() if view.mode == "idle" else []
+        keyword = _query_keyword(self.model.text) if raw else ""
         for i, parts in enumerate(self.alt_rows):
             row = parts["row"]
             if i >= len(view.alts):
                 row.pack_forget()
                 continue
             alt = view.alts[i]
-            raw_val = raw_alts[i].value if i < len(raw_alts) else alt.label
             bg = theme.SELECTED if alt.selected else BG
             parts["selected"] = alt.selected
-            row.configure(bg=bg)
-            row.pack(fill="x")
-            parts["bar"].configure(bg=theme.ACCENT if alt.selected else BG)
-            alt_icon: tk.PhotoImage | str = self.icons.get(f"{alt.kind}_sm", "")
-            if alt.kind == "app":
-                alt_icon = (
-                    self._app_icons.get(self.root, alt.label or raw_val)
-                    or self._app_icons.get(self.root, raw_val)
-                    or alt_icon
-                )
-            elif alt.kind == "file":
-                alt_icon = self._app_icons.get_for_file(self.root, raw_val) or alt_icon
-            parts["icon"].configure(image=alt_icon, bg=bg)
-            parts["tag"].configure(text=alt.kind, bg=bg)
-            parts["dot"].configure(text="\u2022" if alt.chosen else "", bg=bg)
-            parts["label_wrap"].configure(bg=bg)
-            label_fg = COLORS.get(alt.level, FG)
-            label_font = self.fonts["body_semi" if alt.selected else "body"]
-            parts["label"].configure(text=alt.label, bg=bg, fg=label_fg, font=label_font)
-            for lw in (parts["label"], parts["label_pre"], parts["label_hit"], parts["label_post"]):
-                lw.pack_forget()
-            split = _split_highlight(alt.label, keyword) if view.mode == "idle" else None
-            if split is not None:
-                pre, hit, post = split
-                if pre:
-                    parts["label_pre"].configure(text=pre, bg=bg, fg=label_fg, font=label_font)
-                    parts["label_pre"].pack(side="left")
-                parts["label_hit"].configure(text=hit, bg=bg, fg=theme.ACCENT)
-                parts["label_hit"].pack(side="left")
-                if post:
-                    parts["label_post"].configure(text=post, bg=bg, fg=label_fg, font=label_font)
-                    parts["label_post"].pack(side="left")
+            for widget in parts.values():
+                if isinstance(widget, (tk.Frame, tk.Label)):
+                    widget.configure(bg=bg)
+            row.pack(fill="x", pady=1)
+            glyph = self.icons.get(alt.kind + "_sm", self.icons.get("app_sm"))
+            if i < len(raw):
+                target = raw[i].value
+                if alt.kind == "app":
+                    glyph = self._app_icons.get(self.root, alt.label or target) or glyph
+                elif alt.kind == "file":
+                    glyph = self._app_icons.get_for_file(self.root, target) or glyph
+            parts["icon"].configure(image=glyph or "")
+            parts["dot"].configure(text="•" if alt.chosen else "")
+            parts["kind"] = alt.kind
+            parts["hint"].configure(
+                text="↵" if alt.selected else f"Alt+{i + 1}" if i < 9 else "",
+                fg=theme.ICE if alt.selected else theme.MUTED,
+            )
+            detail = alt.detail + ("   remembered" if alt.remembered else "")
+            parts["detail"].configure(text=detail if len(detail) <= 38 else detail[:35] + "…")
+            parts["label"].configure(text=alt.label, fg=COLORS.get(alt.level, FG))
+            for key in ("label", "label_pre", "label_hit", "label_post"):
+                parts[key].pack_forget()
+            split = _split_highlight(alt.label, keyword)
+            if split:
+                for key, value in zip(("label_pre", "label_hit", "label_post"), split, strict=True):
+                    parts[key].configure(text=value, fg=theme.ICE if key == "label_hit" else FG)
+                    if value:
+                        parts[key].pack(side="left")
             else:
                 parts["label"].pack(side="left")
-            detail = alt.detail + ("   remembered" if alt.remembered else "")
-            parts["detail"].configure(text=detail, bg=bg)
-            if view.mode == "review":
-                hint_txt, hint_fg = "", theme.MUTED
-            elif alt.selected:
-                hint_txt, hint_fg = "\u21b5", theme.ACCENT
-            elif i < 9:
-                hint_txt, hint_fg = f"Alt+{i + 1}", theme.MUTED
-            else:
-                hint_txt, hint_fg = "", theme.MUTED
-            parts["hint"].configure(text=hint_txt, fg=hint_fg, bg=bg)
 
-        review = self.model.review
-        if view.mode == "review" and review:
-            n = len(review.draft.steps)
-            self.position.configure(text=f"Step {review.selected + 1} of {n}" if n else "No steps")
-            self.action.configure(text="Replace" if review.confirm_replace else "Save")
-            self.edit_bar.pack(fill="x", padx=self._px(18), pady=(self._px(10), 0))
-
-        if view.status:
-            self.status_card.pack(fill="x", padx=self._px(16), pady=(self._px(12), 0))
-
-        if view.feedback != "hidden" or (idle and view.status):
-            self.fb_row.pack(fill="x", padx=self._px(16), pady=(self._px(10), 0))
-            if idle and view.status:
-                self.copy_btn.configure(
-                    text=" Copy result",
-                    image=self.icons.get("copy_sm", ""),
-                    fg=COLORS[INFO],
-                )
-                self.copy_btn.pack(side="left")
-            if view.feedback == "buttons":
-                self.btn_bad.pack(side="right", padx=(self._px(8), 0))
-                self.btn_good.pack(side="right")
-            elif view.feedback != "hidden":
-                self.fb_saved.configure(text=f"Saved: {view.feedback.split(':', 1)[1]}")
-                self.fb_saved.pack(side="right")
-
-        if has_body:
-            self.tail.pack(side="bottom", fill="x")
-        self._sync_placeholder(view.mode)
-        self._resize()
-        return view
+    def _show_lines(
+        self, segments: list[tuple[str, str]], *, preview: bool = False, muted: bool = False
+    ) -> None:
+        wrap, box, icon = (
+            (self.preview_wrap, self.preview_box, self.preview_icon)
+            if preview
+            else (self.status_card, self.status_box, self.status_icon)
+        )
+        levels = {level for _, level in segments}
+        kind = ""
+        if preview and self.model.preview and self.model.preview.steps:
+            kind = self.model.preview.steps[0].kind
+        if FAIL in levels or WARN in levels:
+            glyph = self.icons.get("fail_sm" if FAIL in levels else "warn_sm", "")
+        else:
+            glyph = self._resolve_icon(
+                segments[0][0], kind, "history_sm" if muted else ("info_sm" if preview else "ok_sm")
+            )
+        icon.configure(image=glyph)
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        for index, (text, level) in enumerate(segments):
+            if index and not preview:
+                box.insert("end", "\n")
+            if level == "metrics":
+                for j, line in enumerate(text.splitlines()):
+                    name, _, value = line.partition(" ")
+                    label = "CPU" if name.lower() == "cpu" else name.capitalize()
+                    box.insert("end", ("\n" if j else "") + label + "\t", "metric")
+                    box.insert("end", value, "text")
+                continue
+            if not index and text.startswith(("✓ ", "✗ ", "! ")):
+                text = text[2:]
+            if self.model.mode == "running" and text == "…":
+                text = "Running…"
+            verb, rest = _split_action_keyword(text) if not index else ("", text)
+            if verb:
+                box.insert("end", verb, "info" if muted else "verb")
+            box.insert("end", rest, "info" if muted else ("text" if level == OK else level))
+        lines = box.get("1.0", "end-1c").splitlines()
+        count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
+        box.configure(state="disabled", height=max(1, min(count, 4 if preview else 7)))
+        box.yview_moveto(0)
+        wrap.pack(fill="x", padx=self._px(21), pady=(self._px(13), 0))
 
     def _sync_placeholder(self, mode: str | None = None) -> None:
         if self.var.get():
@@ -872,101 +771,6 @@ class Palette:
             text = prompts.get(mode or self.model.mode, PLACEHOLDER)
             self.placeholder.configure(text=text)
             self.placeholder.place(x=self._px(4), rely=0.5, anchor="w")
-
-    def _fill(self, box: tk.Text, segments: list[tuple[str, str]], dim: bool = False) -> int:
-        box.configure(state="normal")
-        box.delete("1.0", "end")
-        for i, (text, level) in enumerate(segments):
-            strip_prefix = dim and i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! "))
-            clean = text[2:] if strip_prefix else text
-            is_action = i == 0 and (dim or level == "text") and not clean.startswith("template:")
-            verb, rest = _split_action_keyword(clean) if is_action else ("", clean)
-            if verb:
-                box.insert("end", verb, "semi_accent")
-                box.insert("end", rest, "semi_text" if dim else "text")
-            elif dim and i == 0 and text.startswith(("\u2713 ", "\u2717 ", "! ")):
-                box.insert("end", clean, "semi_text")
-            else:
-                box.insert("end", text, "info" if dim else level)
-        lines = str(box.get("1.0", "end-1c")).split("\n")
-        count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
-        h = min(count, 3)
-        box.configure(height=h, state="disabled")
-        box.yview_moveto(0)
-        return h
-
-    def _fill_status(self, segments: list[tuple[str, str]]) -> None:
-        box = self.status_box
-        box.configure(state="normal")
-        box.delete("1.0", "end")
-        if not segments:
-            box.configure(height=1, state="disabled")
-            return
-
-        levels = [lvl for _, lvl in segments]
-        combined = " ".join(t for t, _ in segments)
-        if "metrics" in levels:
-            status_icon: tk.PhotoImage | str = self.icons.get("system_sm", "")
-        elif FAIL in levels:
-            status_icon = self.icons.get("fail_sm", "")
-        elif WARN in levels:
-            status_icon = self.icons.get("warn_sm", "")
-        elif OK in levels:
-            status_icon = self._resolve_icon(f"{self.model.text} {combined}", default_key="ok_sm")
-        else:
-            status_icon = self.icons.get("info_sm", "")
-
-        self.status_icon.configure(image=status_icon)
-
-        for i, (text, level) in enumerate(segments):
-            if i:
-                box.insert("end", "\n")
-            if level == "metrics":
-                for j, line in enumerate(text.splitlines()):
-                    if j:
-                        box.insert("end", "\n")
-                    name, _, value = line.partition(" ")
-                    label = "CPU" if name.lower() == "cpu" else name[:1].upper() + name[1:]
-                    box.insert("end", label + "\t", "semi_accent")
-                    val_tag = "metric_muted" if "unavailable" in value else "metric_val"
-                    box.insert("end", value, val_tag)
-            else:
-                display = (
-                    "Running\u2026"
-                    if (self.model.mode == "running" and text == "\u2026")
-                    else text
-                )
-                if i == 0 and display.startswith(("\u2713 ", "\u2717 ", "! ")):
-                    display = display[2:]
-                verb, rest = (
-                    _split_action_keyword(display)
-                    if (i == 0 and level == OK)
-                    else ("", display)
-                )
-                if verb:
-                    box.insert("end", verb, "semi_accent")
-                    box.insert("end", rest, "semi_text")
-                else:
-                    tag = {
-                        OK: "semi_text",
-                        FAIL: "semi_fail",
-                        WARN: "semi_warn",
-                    }.get(level, level)
-                    box.insert("end", display, tag)
-
-        lines = str(box.get("1.0", "end-1c")).split("\n")
-        count = sum(max(1, -(-len(line) // CHARS_PER_LINE)) for line in lines)
-        h = min(count, 7)
-        multi = h > 1 or "metrics" in levels
-        sp = self._px(3) if multi else 0
-        box.configure(height=h, spacing1=sp, spacing3=sp, state="disabled")
-        if multi:
-            self.status_icon.pack_configure(anchor="n", pady=(self._px(14), 0))
-            box.pack_configure(anchor="n", pady=self._px(10))
-        else:
-            self.status_icon.pack_configure(anchor="center", pady=self._px(11))
-            box.pack_configure(anchor="center", pady=self._px(11))
-        box.yview_moveto(0)
 
     def _resize(self) -> None:
         self.root.update_idletasks()
@@ -1016,7 +820,7 @@ class Palette:
             if parts["row"].winfo_manager():
                 out.append(
                     (
-                        str(parts["tag"].cget("text")),
+                        str(parts["kind"]),
                         str(parts["label"].cget("text")),
                         str(parts["detail"].cget("text")),
                         str(parts["row"].cget("bg")) == theme.SELECTED,

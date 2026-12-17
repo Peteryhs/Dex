@@ -4,6 +4,12 @@ Dex plans desktop commands locally and runs them through OS, browser and agent a
 It uses no generative LLM. An optional small embedding model breaks ties. Public GitHub
 file lookups can access the network when you run a command.
 
+![Dex launcher with app, site and file matches](docs/design/launcher.png)
+
+Open **Settings** from the gear, press **Ctrl+,** in the launcher, or run `uv run dex settings`.
+**About Dex** shows the version and active configuration path.
+
+- [Flight design kit and screenshots](docs/design/README.md)
 - Setup and daily use: [docs/LOCAL_QUICKSTART.md](docs/LOCAL_QUICKSTART.md)
 - [Go straight to a website section or GitHub file](docs/DEEP_LINKS.md)
 - Design and spec: [docs/DESIGN.md](docs/DESIGN.md)

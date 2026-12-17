@@ -1,8 +1,4 @@
-"""Colours, fonts, Material 3 motion, icons and screen geometry shared by the palette and badge.
-
-Everything here adapts to the machine it runs on: fonts fall back when missing, pixel sizes
-follow the display scaling, and windows are placed on the monitor the pointer is on.
-"""
+"""Flight color tokens and native display metrics."""
 
 from __future__ import annotations
 
@@ -14,19 +10,20 @@ from typing import Any
 
 from dex.ui.format import FAIL, INFO, OK, WARN
 
-BG = "#0d1321"
-CARD = "#11192b"
-SURFACE = "#151e32"
-SELECTED = "#1f3052"
-BORDER = "#283a5e"
-BORDER_SUBTLE = "#1e2c48"
-FG = "#edf2fc"
-MUTED = "#8da0c4"
-ACCENT = "#64a8ff"
+BG = "#0A1120"
+CARD = "#101C30"
+SURFACE = "#172942"
+SELECTED = "#203E61"
+BORDER = "#2A405E"
+BORDER_SUBTLE = "#1A2A43"
+FG = "#EDF6FF"
+MUTED = "#A4BAD4"
+ACCENT = "#8CCBFF"
+ICE = "#95F1DE"
 COLORS = {
-    OK: "#5ce0b8",
-    WARN: "#f6bd60",
-    FAIL: "#ff7b89",
+    OK: ICE,
+    WARN: "#FFCA84",
+    FAIL: "#FF90A1",
     INFO: MUTED,
     "text": FG,
     "accent": ACCENT,
@@ -42,7 +39,14 @@ COLORS = {
 }
 
 # First installed family wins; Tk's own default is used if none are.
-TEXT_FAMILIES = ("Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Inter", "Cantarell")
+TEXT_FAMILIES = (
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "SF Pro Text",
+    "Inter",
+    "Liberation Sans",
+    "DejaVu Sans",
+)
 DISPLAY_FAMILIES = ("Segoe UI Variable Display", "Segoe UI Variable Text", *TEXT_FAMILIES)
 SEMIBOLD_FAMILIES = ("Segoe UI Variable Text Semibold", "Segoe UI Semibold")
 MONO_FAMILIES = ("Cascadia Mono", "Cascadia Code", "Consolas", "SF Mono", "DejaVu Sans Mono")
@@ -67,6 +71,20 @@ ICON_NAMES = (
     "clock",
     "volume",
     "brightness",
+    "settings",
+    "browser",
+    "shortcuts",
+    "files",
+    "behavior",
+    "apps",
+    "sites",
+    "agents",
+    "contexts",
+    "about",
+    "return",
+    "close",
+    "search",
+    "history",
 )
 SMALL_ICON_NAMES = ICON_NAMES[1:]
 
@@ -115,22 +133,31 @@ def lerp_color(c1: str, c2: str, t: float) -> str:
 
 def load_icons(root: tk.Misc, display_scale: float) -> dict[str, tk.PhotoImage]:
     """Slice the theme sprite sheet into named Tk PhotoImages (empty dict if unavailable)."""
+    import io
+
+    from PIL import Image
+
     size = 48 if display_scale >= 1.35 else 32
     path = Path(__file__).resolve().parents[1] / "assets" / f"palette-{size}.png"
     if not path.is_file():
         return {}
     try:
-        sheet = tk.PhotoImage(master=root, file=str(path))
-        sheet_w = sheet.width()
         icons: dict[str, tk.PhotoImage] = {}
+        # Resize the entire sheet once. Tk subsampling drops thin strokes at 125% DPI.
+        with Image.open(path) as sheet:
+            side = round(20 * display_scale)
+            raster = sheet.convert("RGBA").resize(
+                (side * len(ICON_NAMES), side), Image.Resampling.LANCZOS
+            )
+            buffer = io.BytesIO()
+            raster.save(buffer, format="PNG")
+        source = tk.PhotoImage(master=root, data=buffer.getvalue(), format="png")
         for i, name in enumerate(ICON_NAMES):
-            if (i + 1) * size > sheet_w:
-                break
-            icon = tk.PhotoImage(master=root, width=size, height=size)
-            icon.tk.call(str(icon), "copy", str(sheet), "-from", i * size, 0, (i + 1) * size, size)
+            icon = tk.PhotoImage(master=root, width=side, height=side)
+            icon.tk.call(str(icon), "copy", str(source), "-from", i * side, 0, (i + 1) * side, side)
             icons[name] = icon
             if name in SMALL_ICON_NAMES:
-                icons[f"{name}_sm"] = icon.subsample(2)
+                icons[name + "_sm"] = icon
         return icons
     except tk.TclError:
         return {}

@@ -65,6 +65,8 @@ def build_menu(status: TrayStatus) -> list[MenuItem]:
         MenuItem("record_workflow", "Record a workflow\u2026"),
         SEPARATOR,
         MenuItem("extension_status", f"Browser extension: {extension}", enabled=False),
+        MenuItem("settings", "Settings…"),
+        MenuItem("about", "About Dex"),
         MenuItem("open_config", "Open config file"),
         MenuItem("open_log", "Open log"),
         MenuItem("run_doctor", "Run doctor"),

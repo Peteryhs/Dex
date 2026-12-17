@@ -84,8 +84,7 @@ through its command line.
   text is Hex's latest dictation and submits it. Typing or pasting something else does nothing.
 - Without Dex voice setup the legacy push-to-talk shortcut can start Hex once if needed.
 
-Change the hotkeys under `[hotkeys]` and the timing under `[voice]` (`hold_ms`, `max_s`, `idle_s`,
-`submit_hex_paste`, `auto_start_hex`) in `dex.toml`.
+Change the hotkeys in **Settings → Shortcuts** and the timing in **Settings → Voice**.
 
 ## Desktop commands
 
@@ -117,6 +116,29 @@ the updated code. Use `uv run dex install --no-startup` if you keep login startu
 The Windows foreground policy can still deny focus, especially for elevated windows.
 
 ## 6. Configure
+
+Click the gear in the launcher or press **Ctrl+,**. You can also open **Settings** or **About Dex** from the Windows tray. Run `uv run dex settings` to open the editor even when Dex is stopped.
+
+![Voice settings](design/settings.png)
+
+| Page | What you can change |
+| --- | --- |
+| Voice | Wake phrase detection, transcription, transcripts, speaker checks and timing |
+| Browser & search | Browser profile, connection, timeouts, URL templates and confirmation |
+| Shortcuts | Global hotkeys and named key combinations |
+| Files | Search roots, excluded folders and limits |
+| Behavior | Desktop input, history sync, learning and ranking |
+| Apps | Executables, aliases, process names, app IDs and browser behavior |
+| Sites | Addresses, aliases, contexts and named links to subpages |
+| Agents | Strategies, launch arguments, windows and sessions |
+| Contexts & folders | Browser containers and named folder paths |
+
+Edits stay in memory across pages. **Ctrl+Tab** moves to the next page. **Ctrl+S** saves.
+When Dex is running, **Save and restart** applies the changes by restarting Dex. With Dex stopped, **Save changes** writes the file for the next launch. **Revert** reloads the file from disk and discards pending edits. The editor checks for outside changes before writing and preserves comments and unrecognized settings. The built-in Zen and Hermes entries can be edited. Their names are fixed because Dex supplies them by default.
+
+**About Dex** shows the active configuration path and lets you copy it. The editor follows the running daemon’s configuration. A process-level `DEX_PORT` override still takes precedence over the port saved on disk. Voice model installation and speaker enrollment are separate steps in the [voice guide](HEY_DEX.md).
+
+### Editing TOML directly
 
 Copy keys from `dex.example.toml`. Run `uv run dex init` to create the file at
 `%APPDATA%\dex\dex.toml` (or put `dex.toml` in the folder you run from, or pass `--config`).
@@ -249,7 +271,7 @@ workspace. Enable Zen's "Switch to workspace where container is set as default"
 (`zen.workspaces.force-container-workspace` in `about:config`). Also, a workspace with no
 container can't be targeted: Dex warns and opens in the current space.
 
-**Wrong app or site picked.** Add an alias in `dex.toml`. Aliases match exactly, before any
+**Wrong app or site picked.** Add an alias in **Settings → Apps** or **Sites**. Aliases match exactly, before any
 fuzzy matching.
 
 **Close / kill does nothing.** Set `process` on the app. Dex never touches its own process or

@@ -42,9 +42,9 @@ def test_texts() -> None:
         'recording "exam 115" \u00b7 3 steps \u00b7 Ctrl+Alt+Space to finish'
     )
     assert "1 step \u00b7" in recording_text("x", 1, "F9")
-    assert LISTENING_HOLD == "listening\u2026 release to run"
-    assert LISTENING_LOCKED == "listening\u2026 press again to run"
-    assert TRANSCRIBING == "transcribing\u2026"
+    assert LISTENING_HOLD == "Listening... release to run"
+    assert LISTENING_LOCKED == "Listening... pauses automatically"
+    assert TRANSCRIBING == "Transcribing..."
     assert truncate("a  b\nc") == "a b c"
     assert len(truncate("x" * 200)) == 90 and truncate("x" * 200).endswith("\u2026")
 
@@ -148,7 +148,7 @@ def test_transcript_disappears_when_cue_returns(badge: Badge, tk_root: Any) -> N
     badge.set_awake(True)
     badge.flash("Volume down 5%", ms=30)
     badge.show_transcript("Another  five.")
-    assert badge.heard.cget("text") == "“Another five.”"
+    assert badge.heard.cget("text") == '"Another five."'
     pump(tk_root, 0.1)
     assert badge.heard.cget("text") == ""
     assert badge.mode == "awake"

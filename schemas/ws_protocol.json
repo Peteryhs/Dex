@@ -296,6 +296,12 @@
       "result": { "type": "object", "properties": { "shown": { "type": "boolean" } } },
       "errors": ["unsupported"]
     },
+    "dex.settings": {
+      "direction": "client->daemon",
+      "params": { "type": "object" },
+      "result": { "type": "object", "properties": { "shown": { "type": "boolean" } } },
+      "errors": ["unsupported"]
+    },
     "dex.quit": {
       "direction": "client->daemon",
       "params": { "type": "object" },

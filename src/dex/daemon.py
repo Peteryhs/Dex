@@ -54,6 +54,7 @@ from dex.workflows.store import to_dict as workflow_dict
 
 if TYPE_CHECKING:
     from dex.ui.palette import Palette
+    from dex.ui.settings import SettingsWindow
 
 log = logging.getLogger("dex.daemon")
 
@@ -139,6 +140,8 @@ class Daemon:
         self.db.sweep_choices()
         self.engine.on_input_start = self._hide_palette_for_input
         self.palette: Palette | None = None
+        self.settings: SettingsWindow | None = None
+        self.restart_requested = False
         self.preview_sched: PreviewScheduler | None = None
         self.preview_sched = PreviewScheduler(
             lambda text: self.engine.preview(text, self._origin), self._deliver_preview
@@ -249,6 +252,11 @@ class Daemon:
                 raise BridgeError("unsupported", "daemon is running without a UI")
             self.capture_origin()
             self.palette.post(self._show_palette)
+            return {"shown": True}
+        if method == "dex.settings":
+            if self.palette is None:
+                raise BridgeError("unsupported", "daemon is running without a UI")
+            self.palette.post(self._show_settings)
             return {"shown": True}
         if method == "dex.quit":
             assert self.loop is not None
@@ -425,6 +433,7 @@ class Daemon:
                     self._palette_feedback,
                     self._palette_preview,
                     self._palette_cancel_listen,
+                    on_settings=self._show_settings,
                     on_save_workflow=self._palette_save_workflow,
                     on_resume=self._palette_resume,
                     on_paste=self._palette_paste,
@@ -492,6 +501,8 @@ class Daemon:
         if self.tray is not None:
             self.tray.stop()
         thread.join(5)
+        if self.settings is not None:
+            self.settings.destroy()
         self.palette.destroy()
         log.info("dex daemon stopped")
         return 0
@@ -520,6 +531,38 @@ class Daemon:
             return 1
         return 0
 
+    def _show_settings(self, section: str = "voice") -> None:
+        if self.palette is None:
+            return
+        if self.recorder.active:
+            if self.badge:
+                self.badge.flash("Finish recording before opening Settings", "warn", 2500)
+            return
+        if self.palette.shown and self.palette.model.mode in (
+            "review",
+            "choose",
+            "running",
+            "confirm",
+        ):
+            if self.badge:
+                self.badge.flash("Finish this command before opening Settings", "warn", 2500)
+            return
+        self.wake.interrupt()
+        self.voice.cancel()
+        if self.palette.shown:
+            self.palette.hide(immediate=True)
+        if self.settings is None:
+            from dex.ui.settings import SettingsWindow
+
+            self.settings = SettingsWindow(self.palette.root, self.config, on_restart=self._restart)
+        self.settings.show(section)
+
+    def _restart(self) -> None:
+        if self.recorder.active:
+            return
+        self.restart_requested = True
+        self.request_stop()
+
     # ---- palette glue
     def _hotkey_bindings(self) -> dict[str, tuple[str, Any]]:
         defaults = default_hotkeys()
@@ -531,6 +574,8 @@ class Daemon:
         }
 
     def _on_palette_hotkey(self) -> None:
+        if self.settings and self.settings.shown:
+            return
         assert self.palette is not None
         was_awake = self.wake.status == "listening"
         self.wake.interrupt()
@@ -543,6 +588,8 @@ class Daemon:
         self.palette.post(self._toggle_palette)
 
     def _on_voice_hotkey(self) -> None:
+        if self.settings and self.settings.shown:
+            return
         self.wake.interrupt()
         if self.voice.state == IDLE:
             self.capture_origin()  # before anything can take the focus
@@ -638,6 +685,8 @@ class Daemon:
         )
 
     def _show_palette(self) -> None:
+        if self.settings and self.settings.shown:
+            return
         assert self.palette is not None
         if self.recorder.active:
             self._finish_recording_ui()
@@ -679,6 +728,7 @@ class Daemon:
         return (
             self.voice.state != IDLE
             or self.recorder.active
+            or bool(self.settings and self.settings.shown)
             or bool(self.palette and self.palette.shown)
         )
 
@@ -837,7 +887,7 @@ class Daemon:
     def _run_voice(self, text: str) -> None:
         """Run a transcript straight away; the palette opens only if it needs the user."""
         pal = self.palette
-        if self.loop is None:
+        if self.loop is None or (self.settings and self.settings.shown):
             return
         fut = asyncio.run_coroutine_threadsafe(
             self.run_utterance(text, False, False, self._origin), self.loop
@@ -934,10 +984,18 @@ class Daemon:
                 self.wake.start()
             else:
                 self.wake.stop()
-        elif command == "record_workflow" and pal is not None:
+        elif (
+            command == "record_workflow"
+            and pal is not None
+            and not (self.settings and self.settings.shown)
+        ):
             self.capture_origin()
             self._plain_show()
             pal.set_text("learn workflow ")
+        elif command == "settings":
+            self._show_settings()
+        elif command == "about":
+            self._show_settings("about")
         elif command == "open_config":
             path = self.config.source or platform_config_path()
             _open_file(path)

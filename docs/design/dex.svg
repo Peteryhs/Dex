@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 293 86" fill="#edf6ff">
+  <title>Dex Flight</title>
+  <g transform="translate(55 43) rotate(-27)">
+    <ellipse rx="57" ry="20" stroke="#95f1de" stroke-width="3" fill="none"/>
+    <path d="M-52-10Q-78 8-35 18Q-61 10-52-10" fill="#95f1de"/>
+    <ellipse cx="45" cy="12.4" rx="4.8" ry="4.8" fill="#95f1de"/>
+  </g>
+  <path d="M64 4C52 37 50 38 17 44C47 45 51 46 45 82C58 49 60 47 92 42C61 41 58 38 64 4"/>
+  <g transform="translate(124 0) skewX(-13)" fill-rule="evenodd">
+    <path d="M46 13H60V66H45V62Q39 67 26 67H23Q3 67 3 49V45Q3 28 23 28H32Q42 28 46 32ZM29 38Q18 38 18 46V49Q18 56 28 56H35Q46 56 46 49V45Q46 38 35 38Z"/>
+    <path d="M87 28H97Q116 28 116 44V51H79Q79 57 88 57H98Q102 57 103 55H116Q115 67 98 67H85Q64 67 64 50V45Q64 28 87 28ZM79 43H102Q102 37 95 37H87Q79 37 79 43Z"/>
+    <path d="M113 29H132L142 40L153 29H171L151 47L171 66H152L141 54L129 66H111L132 47Z"/>
+  </g>
+</svg>

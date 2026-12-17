@@ -71,7 +71,7 @@ def test_menu_layout_and_labels() -> None:
     items = build_menu(TrayStatus(extension_connected=True, palette_hotkey="Ctrl+Alt+Space"))
     assert [("---" if i.separator else i.id) for i in items] == [
         "open_palette", "toggle_listening", "record_workflow", "---", "extension_status",
-        "open_config", "open_log", "run_doctor", "startup", "---", "quit",
+        "settings", "about", "open_config", "open_log", "run_doctor", "startup", "---", "quit",
     ]  # fmt: skip
     ids = by_id(TrayStatus(extension_connected=True, palette_hotkey="Ctrl+Alt+Space"))
     assert ids["open_palette"].label == "Open palette\tCtrl+Alt+Space"
@@ -131,25 +131,15 @@ def test_icon_files_are_valid_icos_with_three_sizes(name: str) -> None:
 
 
 def test_icons_use_the_idle_listening_and_recording_accents() -> None:
-    import zlib
+    from io import BytesIO
 
-    def center_ring_pixel(name: str) -> tuple[int, ...]:
-        payload = parse_ico(ASSETS / name)[1][3]  # 32 px
-        pos, idat = 8, b""
-        while pos < len(payload):
-            length = struct.unpack(">I", payload[pos : pos + 4])[0]
-            kind = payload[pos + 4 : pos + 8]
-            if kind == b"IDAT":
-                idat += payload[pos + 8 : pos + 8 + length]
-            pos += 12 + length
-        raw = zlib.decompress(idat)
-        stride = 1 + 32 * 4
-        row = raw[16 * stride + 1 : 17 * stride]  # a middle row: its left edge is the ring
-        return tuple(row[1 * 4 : 1 * 4 + 4])
+    from PIL import Image
 
-    assert center_ring_pixel("dex.ico")[:3] == (0x7F, 0xD1, 0x8B)
-    assert center_ring_pixel("dex-listening.ico")[:3] == (0xF0, 0x6A, 0x6A)
-    assert center_ring_pixel("dex-recording.ico")[:3] == (0xF0, 0xB2, 0x4A)
+    for name, color in zip(ICONS, ("95F1DE", "8CCBFF", "FF90A1"), strict=True):
+        with Image.open(BytesIO(parse_ico(ASSETS / name)[1][3])) as icon:
+            corner, center = icon.getpixel((0, 0)), icon.getpixel((16, 16))
+            assert isinstance(corner, tuple) and corner[3] == 0
+            assert isinstance(center, tuple) and center[:3] == tuple(bytes.fromhex(color))
 
 
 def test_install_win_points_at_the_packaged_icon() -> None:
@@ -173,6 +163,6 @@ def test_icons_are_in_the_built_wheel(tmp_path: Path) -> None:
     wheels = list(out.glob("dex-*.whl"))
     assert len(wheels) == 1
     names = zipfile.ZipFile(wheels[0]).namelist()
-    for icon in (*ICONS, "palette-32.png", "palette-48.png"):
+    for icon in (*ICONS, "palette-32.png", "palette-48.png", "wordmark.png", "flight.jpg"):
         assert f"dex/assets/{icon}" in names, names
     assert "dex/__main__.py" in names and sys.platform

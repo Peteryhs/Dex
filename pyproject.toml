@@ -9,6 +9,8 @@ dependencies = [
     "websockets>=15",
     "comtypes>=1.4; sys_platform == 'win32'",
     "pycaw>=20251023; sys_platform == 'win32'",
+    "pillow>=11.1",
+    "tomlkit>=0.13",
 ]
 
 [project.optional-dependencies]

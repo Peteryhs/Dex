@@ -10,16 +10,16 @@ from typing import Any
 
 from dex.ui import dismiss, theme
 from dex.ui.format import FAIL, INFO, OK, WARN
-from dex.ui.theme import COLORS, FG, SURFACE
+from dex.ui.theme import COLORS, FG
 
 NO_ACTIVATE = 0x08000000
 TOOL_WINDOW = 0x00000080
 GWL_EXSTYLE = -20
 FLASH_MAX_CHARS = 90
 
-LISTENING_HOLD = "listening\u2026 release to run"
-LISTENING_LOCKED = "listening\u2026 press again to run"
-TRANSCRIBING = "transcribing\u2026"
+LISTENING_HOLD = "Listening... release to run"
+LISTENING_LOCKED = "Listening... pauses automatically"
+TRANSCRIBING = "Transcribing..."
 
 
 def recording_text(name: str, steps: int, hotkey: str) -> str:
@@ -51,39 +51,66 @@ class Badge:
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
-        self.window.configure(bg=SURFACE, highlightthickness=1, highlightbackground=theme.BORDER)
+        edge = "#010203" if sys.platform == "win32" else theme.BG
+        self.window.configure(bg=edge)
+        if sys.platform == "win32":
+            self.window.attributes("-transparentcolor", edge)
         self.scale = theme.scale(root)
         family = theme.family(root)
         px = self._px
-        self.dot = tk.Label(
-            self.window, text="\u25cf", bg=SURFACE, fg=COLORS[FAIL], font=(family, 11)
+        # The canvas supplies the capsule edge; the content itself stays native Tk.
+        self.canvas = tk.Canvas(self.window, bg=edge, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.content = tk.Frame(self.canvas, bg=theme.CARD)
+        self.wave = tk.Canvas(
+            self.content, width=px(32), height=px(28), bg=theme.CARD, highlightthickness=0, bd=0
         )
-        lines = tk.Frame(self.window, bg=SURFACE)
+        heights = (5, 10, 17, 24, 14, 20, 9, 5)
+        for i, height in enumerate(heights):
+            x = px(2 + i * 4)
+            self.wave.create_line(
+                x,
+                px(14) - px(height) / 2,
+                x,
+                px(14) + px(height) / 2,
+                fill=COLORS[OK],
+                width=max(1, px(2)),
+                capstyle="round",
+            )
+        self.wave.pack(side="left", padx=(0, px(12)))
+        # Keep the status label available for inspection and accessibility of state.
+        self.dot = tk.Label(
+            self.content, text="●", bg=theme.CARD, fg=COLORS[FAIL], font=(family, 9)
+        )
+        self.live = tk.Label(
+            self.content, text="Listening", bg=theme.CARD, fg=theme.ICE, font=(family, -px(12))
+        )
+        lines = tk.Frame(self.content, bg=theme.CARD)
         self.heard = tk.Label(
             lines,
             text="",
-            bg=SURFACE,
+            bg=theme.CARD,
             fg=theme.MUTED,
             font=(family, 9),
-            wraplength=min(px(540), self.window.winfo_screenwidth() - px(60)),
+            wraplength=min(px(540), self.window.winfo_screenwidth() - px(100)),
             justify="left",
         )
         self.label = tk.Label(
             lines,
             text="",
-            bg=SURFACE,
+            bg=theme.CARD,
             fg=FG,
             font=(family, 10),
-            wraplength=min(px(650), self.window.winfo_screenwidth() - px(60)),
+            wraplength=min(px(650), self.window.winfo_screenwidth() - px(100)),
             justify="left",
         )
-        self.dot.pack(side="left", padx=(px(14), px(6)), pady=px(8))
-        lines.pack(side="left", padx=(0, px(16)), pady=px(8))
+        lines.pack(side="left")
         self.label.pack(anchor="w")
+        self._content_item = self.canvas.create_window(0, 0, anchor="nw", window=self.content)
 
     def show_transcript(self, text: str) -> None:
         if self.mode == "flash" and text.strip():
-            self.heard.configure(text=f"“{truncate(text, 115)}”")
+            self.heard.configure(text=f'"{truncate(text, 115)}"')
             self.heard.pack(anchor="w")
             self._place()
 
@@ -222,8 +249,50 @@ class Badge:
 
     # ---- window
     def _place(self) -> None:
+        if self.mode == "flash" and self._awake:
+            self.live.pack(side="left", padx=(self._px(14), 0))
+        else:
+            self.live.pack_forget()
+        self.wave.itemconfigure(
+            "all", fill=theme.ICE if self.mode in ("listening", "awake") else self.dot_color()
+        )
         self.window.update_idletasks()
-        width = self.window.winfo_reqwidth()
+        width = self.content.winfo_reqwidth() + self._px(36)
+        height = max(self._px(52), self.content.winfo_reqheight() + self._px(20))
+        self.canvas.configure(width=width, height=height)
+        self.canvas.delete("shell")
+        r = height / 2
+        self.canvas.create_polygon(
+            r,
+            1,
+            width - r,
+            1,
+            width - 1,
+            1,
+            width - 1,
+            r,
+            width - 1,
+            height - 1,
+            width - r,
+            height - 1,
+            r,
+            height - 1,
+            1,
+            height - 1,
+            1,
+            r,
+            1,
+            1,
+            smooth=True,
+            fill=theme.CARD,
+            outline=theme.BORDER,
+            width=1,
+            tags="shell",
+        )
+        self.canvas.tag_lower("shell")
+        self.canvas.coords(
+            self._content_item, self._px(18), (height - self.content.winfo_reqheight()) / 2
+        )
         left, top, area_w, _area_h = theme.work_area(self.window)
         x = left + (area_w - width) // 2
         self.window.geometry(f"+{x}+{top + self._px(12)}")
