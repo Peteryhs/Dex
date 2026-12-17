@@ -44,6 +44,7 @@ MORPH_MS = 150
 EXIT_MS = 95
 HOVER_MS = 90
 ANIM_TICK_MS = 16
+POST_MS = 40  # Windows: Tk-thread drain interval for cross-thread posts
 
 log = logging.getLogger("dex.ui.palette")
 CHARS_PER_LINE = 74
@@ -200,7 +201,7 @@ class Palette:
         if sys.platform == "win32":  # set before first shown: changing it later hides the window
             self.root.attributes("-toolwindow", True)  # not in Alt+Tab
         self._wake: tuple[socket.socket, socket.socket] | None = None
-        self._win_wake: Any = None
+        self._pump_job: str | None = None
         self._queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         if hasattr(self.root.tk, "createfilehandler"):
             # Unix Tcl builds may not marshal cross-thread Tk calls. Wake
@@ -210,15 +211,12 @@ class Palette:
             self._wake = reader, writer
             self.root.tk.createfilehandler(reader, tk.READABLE, self._drain)
         elif sys.platform == "win32":
-            # Windows Tk has no createfilehandler, and a Tk call from another thread (or
-            # from inside a WndProc) can crash Tcl. A message-only window on this thread
-            # lets other threads wake the message pump without touching Tk.
-            try:
-                from dex.ui.winwake import WinWake
-
-                self._win_wake = WinWake(self._drain_wake)
-            except OSError as exc:
-                log.warning("cross-thread wake window unavailable (%s)", exc)
+            # Windows Tk has neither createfilehandler nor thread-safe calls. Posting
+            # to a message-only window ran the Tk work inside DispatchMessage, i.e.
+            # nested in Tcl's event dispatch, which clobbers _tkinter's tcl_tstate and
+            # aborts the next Tcl callback (PyEval_RestoreThread, NULL thread state).
+            # A Tk timer drains the queue on the Tk thread instead.
+            self._pump_job = self.root.after(POST_MS, self._pump)
         self._hide_job: str | None = None
         self._focus_job: str | None = None
         self._debounce_job: str | None = None
@@ -629,9 +627,8 @@ class Palette:
     # ---- cross-thread
     def post(self, fn: Callable[[], None]) -> None:
         self._queue.put(fn)
-        if self._win_wake is not None:
-            self._win_wake.post()
-            return
+        if self._pump_job is not None:
+            return  # the Tk-thread pump picks it up within POST_MS
         wake = self._wake
         if wake is not None:
             try:
@@ -641,6 +638,15 @@ class Palette:
             return
         try:
             self.root.event_generate("<<DexWake>>", when="tail")
+        except tk.TclError:
+            pass
+
+    def _pump(self) -> None:
+        """Drain cross-thread posts on the Tk thread (Windows timer)."""
+        self._pump_job = None
+        self._drain_wake()
+        try:
+            self._pump_job = self.root.after(POST_MS, self._pump)
         except tk.TclError:
             pass
 
@@ -1509,9 +1515,12 @@ class Palette:
         self.root.quit()
 
     def destroy(self) -> None:
-        if self._win_wake is not None:
-            self._win_wake.close()
-            self._win_wake = None
+        if self._pump_job is not None:
+            try:
+                self.root.after_cancel(self._pump_job)
+            except tk.TclError:
+                pass
+            self._pump_job = None
         self._queue.put(lambda: None)  # release any queued closures holding Tk objects
         while not self._queue.empty():
             self._queue.get_nowait()

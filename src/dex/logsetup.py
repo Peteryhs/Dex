@@ -44,7 +44,23 @@ def setup_daemon_logging(config: Config, level: int = logging.INFO) -> Path:
         setattr(handler, _TAG, True)
         root.addHandler(handler)
     install_excepthooks()
+    install_fatal_log(path.parent / "fatal.log")
     return path
+
+
+def install_fatal_log(path: Path) -> None:
+    """Write fatal Python errors and their tracebacks to a file.
+
+    A `Py_FatalError` (abort from a C callback, broken thread state) bypasses the logging
+    module and dies silently under pythonw, where stderr is None.
+    """
+    try:
+        import faulthandler
+
+        fatal = open(path, "a", encoding="utf-8")  # noqa: SIM115 - owned by faulthandler
+        faulthandler.enable(file=fatal, all_threads=True)
+    except (OSError, RuntimeError, ValueError):
+        log.exception("fatal error log unavailable")
 
 
 def install_excepthooks() -> None:
