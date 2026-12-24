@@ -27,6 +27,7 @@ from dex.logsetup import asyncio_exception_handler, log_path
 from dex.manual_voice import ManualVoice
 from dex.nlp.embeddings import load_embedder
 from dex.offline_voice import Transcriber, dex_capture
+from dex.power_win import PowerWatcher
 from dex.storage import zen_discovery
 from dex.storage.db import Database
 from dex.types import Preview, RunResult, StepKind, WindowRef
@@ -410,13 +411,16 @@ class Daemon:
         if started:
             started.set()
         self.kick_sync()
+        power = PowerWatcher(self.wake.on_power)
         if self.config.voice.wake_enabled and not self._closing:
+            power.start()
             self.wake.start()
         log.info("dex daemon %s listening on 127.0.0.1:%s", version_string(), self.bridge.port)
         try:
             await self._stop.wait()
         finally:
             self._closing = True
+            await asyncio.to_thread(power.stop)
             self.wake.stop()
             await self.bridge.stop()
             if self.wake.thread:

@@ -127,7 +127,8 @@ local extension to pick up the page targeting changes.
   processes the command. The legacy Hex CLI shortcut only shows recording status
   because Hex controls the microphone directly.
 - If microphone callbacks stop, Dex clears the listening state and attempts to reopen
-  the microphone. The tray offers “Retry Hey Dex” if the listener becomes unavailable.
+  the microphone, waiting longer between attempts up to one minute. After three failures
+  in a row the tray offers “Retry Hey Dex”, and Dex keeps trying in the background.
   Dropped audio is discarded to prevent an incomplete command from being replayed.
 - Pause between utterances. After a wake or successful action, Dex waits five
   seconds for speech. Set `idle_s` to change that delay (1–120 seconds). The
@@ -149,6 +150,9 @@ local extension to pick up the page targeting changes.
   a conversation returns to wake detection. A confirmation or failed action normally
   ends the conversation. If a single click matches several visible controls, Dex
   waits for a fresh, explicit click command during the follow-up window. Actions already running can finish.
+- On Windows, Dex releases the microphone when the display turns off or the PC sleeps, and
+  reopens it about three seconds after the display turns on. “Hey Dex” does not work
+  while the display is off.
 - **Pause Hey Dex** in the tray releases the microphone until you resume or restart.
   Set `wake_enabled = false` and restart for a persistent opt-out. A visible palette,
   workflow recording or manual Hex dictation suppresses hands-free commands.

@@ -332,6 +332,21 @@ class Segmenter:
         return None
 
 
+RESUME_DELAY = 3.0  # Let the audio driver finish waking before reopening the microphone.
+RETRY_DELAYS = (0.5, 2.0, 5.0, 15.0, 30.0, 60.0)
+HEALTHY_S = 60.0
+
+
+class _MicGate:
+    """Looks like a stop event to the capture loop: set when stopping or held for sleep."""
+
+    def __init__(self, stop: threading.Event, holds: set[str]) -> None:
+        self.stop, self.holds = stop, holds
+
+    def is_set(self) -> bool:
+        return self.stop.is_set() or bool(self.holds)
+
+
 class HandsFree:
     def __init__(
         self,
@@ -353,9 +368,21 @@ class HandsFree:
         self.phase = ""
         self.valid_until = 0.0
         self.transcript = ""
+        self._holds: set[str] = set()
+        self._hold_count = 0
+        self._gate = _MicGate(self.stop_event, self._holds)
+        self._changed = threading.Event()
+        self._retry = False
+        self.released = threading.Event()
+        self.released.set()
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
+            if self.status == "error" and not self.stop_event.is_set():
+                self.error = ""
+                self._state("starting")
+                self._retry = True
+                self._changed.set()
             return
         self.stop_event.clear()
         self.error = ""
@@ -370,7 +397,35 @@ class HandsFree:
 
     def stop(self) -> None:
         self.stop_event.set()
+        self._changed.set()
         self.interrupt()
+
+    def on_power(self, event: str) -> None:
+        """Close the microphone before sleep. Called on a Windows notification thread."""
+        if event in ("display_off", "suspend"):
+            if event not in self._holds:
+                self._holds.add(event)
+                self._hold_count += 1
+                self._changed.set()
+                self.interrupt()
+            if event == "suspend":
+                self.released.wait(1.5)
+        else:
+            # A background wake resumes the system with the display still off.
+            self._holds.discard("suspend")
+            if event == "display_on":
+                self._holds.discard("display_off")
+            self._changed.set()
+
+    def _wait(self, seconds: float) -> None:
+        """Sleep, but return early to stop, release the microphone or retry now."""
+        deadline = time.monotonic() + seconds
+        while not self._gate.is_set() and not self._retry:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._changed.wait(remaining)
+            self._changed.clear()
 
     def _state(self, status: str) -> None:
         if status not in ("unrecognized", "nothing_to_restore"):
@@ -387,21 +442,54 @@ class HandsFree:
             model = OfflineVoice(
                 self.root, self.config.speaker_only, self.config.speaker_threshold, self.config
             )
-            for attempt in range(3):
-                try:
-                    self.consume(model, make_vad(self.root), microphone(self.stop_event))
-                    break
-                except MicrophoneLost:
-                    if attempt == 2:
-                        raise
-                    self._state("starting")
-                    if self.stop_event.wait(0.5):
+            failures = 0
+            while not self.stop_event.is_set():
+                if self._holds:
+                    self._state("asleep")
+                    while self._holds and not self.stop_event.is_set():
+                        self._changed.wait()
+                        self._changed.clear()
+                    if self.stop_event.is_set():
                         break
+                    self._state("starting")
+                    self._wait(RESUME_DELAY)
+                    continue
+                self._retry = False
+                count = self._hold_count
+                is_speech = make_vad(self.root)
+                self.released.clear()
+                if self._holds:  # Sleep began while the models loaded.
+                    self.released.set()
+                    continue
+                opened = time.monotonic()
+                blocks = microphone(self._gate)
+                try:
+                    self.consume(model, is_speech, blocks)
+                    if self._hold_count == count:
+                        break
+                except MicrophoneLost as exc:
+                    lost: MicrophoneLost | None = exc
+                else:
+                    lost = None
                 finally:
+                    if close := getattr(blocks, "close", None):
+                        close()
+                    self.released.set()
                     self.capturing = False
                     model.release()
                     if self.feed_manual:
                         self.feed_manual(b"", True)
+                if lost is None or self._hold_count != count:
+                    continue
+                failures = 1 if time.monotonic() - opened >= HEALTHY_S else failures + 1
+                delay = RETRY_DELAYS[min(failures, len(RETRY_DELAYS)) - 1]
+                log.warning("%s; retrying in %gs", lost, delay)
+                if failures < 3:
+                    self._state("starting")
+                else:
+                    self.error = str(lost)
+                    self._state("error")
+                self._wait(delay)
         except Exception as exc:
             log.exception("Hey Dex unavailable")
             self.error = str(exc)
@@ -427,10 +515,11 @@ class HandsFree:
         epoch = self.epoch
         ready = False
         for chunk, gap in blocks:
-            if self.stop_event.is_set():
+            if self._gate.is_set():
                 break
             if not ready:
                 self.capturing = True
+                self.error = ""
                 self._state("armed")
                 ready = True
             if self.feed_manual:

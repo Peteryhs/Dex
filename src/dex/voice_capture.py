@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import queue
-import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Any
+from contextlib import closing
+from typing import Any, Protocol
 
 from dex.offline_voice import RATE
 
@@ -19,7 +19,11 @@ MAX_AUDIO_AGE = 3.0
 
 
 class MicrophoneLost(RuntimeError):
-    """The input stream disconnected or stopped producing callbacks."""
+    """The input would not open, disconnected or stopped producing callbacks."""
+
+
+class StopSignal(Protocol):
+    def is_set(self) -> bool: ...
 
 
 def _input_candidates(sd: Any) -> list[int | None]:
@@ -100,7 +104,7 @@ def _open_input(sd: Any, callback: Callable[..., None]) -> Any:
                 else:
                     log.info("microphone: %s at %s Hz", _device_label(sd, device), rate)
                     return stream
-    raise RuntimeError(
+    raise MicrophoneLost(
         "Unable to open microphone: " + ("; ".join(errors) if errors else "no input device")
     )
 
@@ -159,7 +163,7 @@ class _Resampler:
         return result
 
 
-def microphone(stop: threading.Event) -> Iterator[tuple[bytes, bool]]:
+def microphone(stop: StopSignal) -> Iterator[tuple[bytes, bool]]:
     import sounddevice as sd
 
     blocks: queue.Queue[tuple[int, float, bytes]] = queue.Queue(maxsize=24)
@@ -182,7 +186,13 @@ def microphone(stop: threading.Event) -> Iterator[tuple[bytes, bool]]:
                 pass
 
     expected = 1
-    with _open_input(sd, capture) as stream:
+    stream = _open_input(sd, capture)
+    try:
+        stream.start()
+    except Exception as exc:
+        stream.close()
+        raise MicrophoneLost(f"Unable to start microphone: {exc}") from exc
+    with closing(stream):
         converter = _Resampler(round(getattr(stream, "samplerate", RATE)))
         last_callback = time.monotonic()
         discontinuity = False
